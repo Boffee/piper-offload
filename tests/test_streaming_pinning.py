@@ -666,9 +666,9 @@ def test_permanent_merge_leases_sources_during_apply(pins, monkeypatch) -> None:
 
 
 @CUDA
-def test_rotating_mapped_models_promotes_between_tier2a_and_tier2b(pins, tmp_path, monkeypatch) -> None:
+def test_rotating_mapped_models_promotes_between_tier2a_and_tier2b(tmp_path, monkeypatch) -> None:
     """Two streamed checkpoints over a budget that holds one rotate via Tier 2b without re-reading disk."""
-    manager, backend = pins
+    backend = RecordingBackend()
     disk_reads: list[int] = []
     orig_read_into = DirectFileReader.read_into
 
@@ -677,7 +677,7 @@ def test_rotating_mapped_models_promotes_between_tier2a_and_tier2b(pins, tmp_pat
         orig_read_into(self, requests)
 
     monkeypatch.setattr(DirectFileReader, "read_into", recording_read_into)
-    rotation = []
+    loaded_models: list[tuple[dict[str, torch.Tensor], torch.Tensor, torch.Tensor, _BlockModel]] = []
     for name in ("first", "second"):
         model = _BlockModel(num_blocks=2, width=64)
         inputs = torch.randn(2, 64)
@@ -685,19 +685,33 @@ def test_rotating_mapped_models_promotes_between_tier2a_and_tier2b(pins, tmp_pat
         path = tmp_path / f"{name}.safetensors"
         _write_safetensors(Path(path), model.state_dict())
         reader = MappedCheckpoint(path)
-        names = reader.keys()
-        model.load_state_dict({name: reader.get_tensor(name) for name in names}, assign=True)
-        rotation.append((_make_offloader(model), inputs, expected))
+        loaded = {key: reader.get_tensor(key) for key in tuple(reader.keys())}
+        model.load_state_dict(loaded, assign=True)
+        loaded_models.append((loaded, inputs, expected, model))
+
+    page = mmap.PAGESIZE
+    first_storages = {
+        t.untyped_storage().data_ptr(): t.untyped_storage().nbytes()
+        for t in loaded_models[0][0].values()
+    }
+    one_model = sum(((n + page - 1) // page) * page for n in first_storages.values())
+    manager = PinManager(
+        one_model,
+        max_private_bytes=2 * one_model,
+        slab_bytes=one_model,
+        bounce_slots=0,
+        backend=backend,
+    )
+    monkeypatch.setattr(pin_module, "host_pin_manager", manager)
+    monkeypatch.setattr(merge_module, "host_pin_manager", manager)
+
+    rotation = [(_make_offloader(model), inputs, expected) for _loaded, inputs, expected, model in loaded_models]
     try:
         cold_reads_after_round0 = 0
         for round_index in range(3):
-            for idx, (offloader, inputs, expected) in enumerate(rotation):
+            for offloader, inputs, expected in rotation:
                 with activated_model(offloader, "cuda"), torch.inference_mode():
                     actual = offloader.value(inputs.cuda()).cpu()
-                    if round_index == 0 and idx == 0:
-                        one_model = manager.stats.copy_bytes
-                        manager.max_pinned_bytes = one_model
-                        manager.max_host_bytes = 3 * one_model
                 torch.testing.assert_close(actual, expected)
             if round_index == 0:
                 cold_reads_after_round0 = len(disk_reads)
@@ -705,9 +719,12 @@ def test_rotating_mapped_models_promotes_between_tier2a_and_tier2b(pins, tmp_pat
         # Steady-state rotations promote from Tier 2b in RAM with zero extra disk reads or unregistrations.
         assert len(disk_reads) == cold_reads_after_round0
         assert manager.stats.private_copy_bytes > 0
-        assert manager.stats.copy_bytes <= manager.max_pinned_bytes
+        assert manager.stats.copy_bytes <= one_model
         assert len(backend.registrations) == 1
         assert not backend.unregistrations
     finally:
         for offloader, _inputs, _expected in rotation:
             offloader.deactivate()
+        manager.clear()
+        assert manager.stats.active_leases == 0
+        assert manager.stats.pinned_bytes == 0

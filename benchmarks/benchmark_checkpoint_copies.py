@@ -11,7 +11,7 @@ time are split by instrumenting the manager and backend; the kernel's read
 counter shows which phases read, and process memory shows Tier 2a/2b slab
 memory arriving and leaving.
 
-``--host-gib`` adds Tier 2a <-> Tier 2b demotion/promotion phases right after
+``--private-gib`` adds Tier 2a <-> Tier 2b demotion/promotion phases right after
 the free-and-refill pair so both run against the same page cache: lowering
 ``max_pinned_bytes`` to zero demotes idle copies into Tier 2b private slabs,
 and reacquiring them promotes the copies back into Tier 2a in RAM without
@@ -140,16 +140,16 @@ def _transfer_all(manager: PinManager, tensors: list[torch.Tensor], device: torc
     return ok
 
 
-def _host_overflow_phases(
+def _private_overflow_phases(
     manager: PinManager,
     phases: _Phases,
     tensors: list[torch.Tensor],
-    host_bytes: int,
+    private_bytes: int,
 ) -> None:
     """Demote Tier 2a copies into Tier 2b on pin pressure and promote them back in RAM."""
     budget = manager.max_pinned_bytes
-    orig_host = manager.max_host_bytes
-    manager.max_host_bytes = host_bytes
+    orig_private = manager.max_private_bytes
+    manager.max_private_bytes = private_bytes
     try:
         started = phases.start()
         manager.max_pinned_bytes = 0
@@ -160,13 +160,13 @@ def _host_overflow_phases(
         with manager.acquire(tensors):
             phases.stop("promote_ram", started)
     finally:
-        manager.max_host_bytes = 0
+        manager.max_private_bytes = 0
         manager.clear()
         manager.max_pinned_bytes = budget
-        manager.max_host_bytes = orig_host
+        manager.max_private_bytes = orig_private
 
 
-def _run(path: Path, device: torch.device, host_gib: float) -> dict[str, object]:
+def _run(path: Path, device: torch.device, private_gib: float) -> dict[str, object]:
     # Before the file is mapped: Windows keeps the pages a mapping covers.
     process_memory.drop_from_cache(path)
     reader = MappedCheckpoint(path)
@@ -181,7 +181,7 @@ def _run(path: Path, device: torch.device, host_gib: float) -> dict[str, object]
         tensors=len(tensors),
         selected_bytes=sum(t.numel() * t.element_size() for t in tensors),
         budget_bytes=manager.max_pinned_bytes,
-        host_budget_bytes=manager.max_host_bytes,
+        private_budget_bytes=manager.max_private_bytes,
         commit_limit_bytes=limit,
         available_commit_bytes=available,
     )
@@ -208,8 +208,8 @@ def _run(path: Path, device: torch.device, host_gib: float) -> dict[str, object]
         with manager.acquire(tensors):
             phases.stop("refill_warm", started)
 
-        if host_gib > 0:
-            _host_overflow_phases(manager, phases, tensors, int(host_gib * 2**30))
+        if private_gib > 0:
+            _private_overflow_phases(manager, phases, tensors, int(private_gib * 2**30))
         else:
             manager.clear()
 
@@ -228,10 +228,10 @@ def _main() -> None:
     parser.add_argument("checkpoints", nargs="+", type=Path)
     parser.add_argument("--device", default="cuda:0")
     parser.add_argument(
-        "--host-gib",
+        "--private-gib",
         type=float,
         default=0.0,
-        help="combined Tier 2a + Tier 2b host ceiling in GiB to benchmark Tier 2b demotion/promotion",
+        help="Tier 2b private overflow ceiling in GiB to benchmark Tier 2b demotion/promotion",
     )
     parser.add_argument("--output", type=Path)
     args = parser.parse_args()
@@ -240,7 +240,7 @@ def _main() -> None:
     results = []
     for path in args.checkpoints:
         print(f"=== {path.name}", flush=True)
-        results.append(_run(path, device, args.host_gib))
+        results.append(_run(path, device, args.private_gib))
     if args.output:
         args.output.write_text(json.dumps(results, indent=2))
 

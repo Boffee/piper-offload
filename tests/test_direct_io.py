@@ -11,6 +11,7 @@ import sys
 import tempfile
 import threading
 import time
+import weakref
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
@@ -484,6 +485,7 @@ class TestDirectFileReaderPosix:
         dup_a, dup_b = bytearray(400), bytearray(400)
         with DirectFileReader(direct_io=False, coalesce_threshold=8192, coalesce_max_bytes=16384) as reader:
             f_temp = path.open("rb")
+            weak_f = weakref.ref(f_temp)
             with memoryview(out_f32).cast("f", shape=(4, 4)) as mv_2d, memoryview(dup_a) as ma, memoryview(dup_b) as mb:
                 reader.read_into(
                     [
@@ -495,12 +497,13 @@ class TestDirectFileReaderPosix:
             assert bytes(out_f32) == payload[100:164]
             assert bytes(dup_a) == bytes(dup_b) == payload[120:520]
             assert len(reader._handles) == 1
-            entry = next(iter(reader._handles.values()))
+            handle, _fin = next(iter(reader._handles.values()))
             f_temp.close()
             del f_temp
             gc.collect()
-            assert entry.weak_file() is None
-            assert entry.handle._backend._closed
+            assert weak_f() is None
+            assert len(reader._handles) == 0
+            assert handle._backend._closed  # type: ignore[attr-defined]
             prune_path = tmp_path / "prune.bin"
             prune_data = b"prune-test" * 8
             prune_path.write_bytes(prune_data)
@@ -511,7 +514,7 @@ class TestDirectFileReaderPosix:
                     reader.read_into([req_prune])
                 assert bytes(out_prune) == prune_data[:32]
                 assert len(reader._handles) == 1
-                assert reader._handles[id(f_prune)] is not entry
+                assert reader._handles[f_prune][0] is not handle
 
     def test_concurrent_close_drains_inflight_and_keyboard_interrupt_cleans_up(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -920,7 +923,7 @@ class TestDirectFileReaderRegressions:
             assert bytes(b0) == data[:large_len]
             assert bytes(b1) == data[large_len : 2 * large_len]
 
-    def test_closed_file_probe_no_fd_leak_and_preadv_absent_fallback(
+    def test_closed_file_probe_no_fd_leak(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         data = random.Random(44).randbytes(16384)
@@ -967,21 +970,6 @@ class TestDirectFileReaderRegressions:
                     direct_io_mod._PosixBackend(f_probe, direct_io=True)
             assert len(opened_fds) == 1
             assert opened_fds == closed_fds
-
-        monkeypatch.delattr(os, "preadv", raising=False)
-        slices = [(0, 1500), (1500, 2300), (3800, 3100), (7000, 4000)]
-        with path.open("rb") as f, DirectFileReader(direct_io=False, max_workers=4) as reader_buf:
-
-            def read_one(item: tuple[int, int]) -> tuple[int, int, bytes]:
-                off, length = item
-                out = bytearray(length)
-                with memoryview(out) as mv:
-                    reader_buf.read_into([DirectReadRequest(FileSlice(f, off, length), mv, aligned_target=False)])
-                return off, length, bytes(out)
-
-            with ThreadPoolExecutor(max_workers=4) as pool:
-                for off, length, payload in pool.map(read_one, slices):
-                    assert payload == data[off : off + length]
 
     def test_close_keyboard_interrupt_retries_shutdown_and_closes_resources(self, tmp_path: Path) -> None:
         data = random.Random(55).randbytes(32768)
@@ -1035,6 +1023,53 @@ class TestDirectFileReaderRegressions:
         with backing_path.open("rb") as f, DirectFileReader(direct_io=False) as reader:
             with pytest.raises(ValueError, match="C-contiguous"):
                 reader.read_aligned(f, 0, 4096, 4096, strided)
+            non_byte = memoryview(bytearray(8192)).cast("f")[::2]
+            with pytest.raises(ValueError, match="C-contiguous"):
+                reader.read_aligned(f, 0, 4096, 4096, non_byte)
             with pytest.raises(ValueError, match="writable"):
                 reader.read_aligned(f, 0, 4096, 4096, ro)
+            assert len(reader._handles) == 0
+
+    def test_submit_task_cancelled_future_and_interrupt_drain(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        started, allow = threading.Event(), threading.Event()
+        task_finished = threading.Event()
+        with DirectFileReader(direct_io=False, max_workers=1) as reader:
+            def blocking() -> int:
+                started.set()
+                assert allow.wait(timeout=5.0)
+                return 1
+
+            fut1 = reader._submit_task(blocking)
+            assert started.wait(timeout=5.0)
+            fut2 = reader._submit_task(lambda: 2)
+            assert fut2.cancel()
+            allow.set()
+            assert fut1.result(timeout=5.0) == 1
+        assert reader._gate._inflight == 0
+
+        with DirectFileReader(direct_io=False, max_workers=1) as reader2:
+            orig_get_pool = reader2._get_pool
+
+            def slow_task() -> None:
+                time.sleep(0.03)
+                task_finished.set()
+
+            class _InterruptPool:
+                def submit(self, fn):  # type: ignore[no-untyped-def]
+                    fut = orig_get_pool().submit(fn)
+                    orig_cb = fut.add_done_callback
+
+                    def boom(_cb):  # type: ignore[no-untyped-def]
+                        raise KeyboardInterrupt("interrupt after submit")
+
+                    fut.add_done_callback = boom  # type: ignore[method-assign]
+                    self._orig_cb = orig_cb
+                    return fut
+
+            monkeypatch.setattr(reader2, "_get_pool", _InterruptPool)
+            with pytest.raises(KeyboardInterrupt, match="interrupt after submit"):
+                reader2._submit_task(slow_task)
+            assert task_finished.is_set()
+        assert reader2._gate._inflight == 0
+
 

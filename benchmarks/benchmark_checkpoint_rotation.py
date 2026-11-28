@@ -6,7 +6,7 @@ file is pulled fully into the page cache first, then fully evicted, to bound the
 refill from both sides. Rotation then gives two checkpoints one manager whose
 pin budget holds only one, so admitting either must evict the other in LRU order.
 
-``--host-gib`` repeats the rotation with Tier 2b private overflow enabled,
+``--private-gib`` repeats the rotation with Tier 2b private overflow enabled,
 which demotes evicted Tier 2a copies into private pageable slabs and promotes
 them back in RAM without reading disk. Both rotations run in the same process
 against the same page-cache state, so their times, working sets, and commitment
@@ -81,7 +81,7 @@ def _rotate(
     first: Path,
     second: Path,
     budget: int,
-    host_bytes: int,
+    private_bytes: int,
     rounds: int,
     cold: bool,
     out: dict,
@@ -95,14 +95,14 @@ def _rotate(
         else:
             process_memory.fill_cache(path)
     selected = {"A": _selected(first), "B": _selected(second)}
-    manager = PinManager(budget, max_host_bytes=host_bytes)
-    suffix = "tier2b" if host_bytes else "freed"
+    manager = PinManager(budget, max_private_bytes=private_bytes)
+    suffix = "tier2b" if private_bytes else "freed"
     out[f"rotation_{suffix}_budget_bytes"] = budget
-    out[f"rotation_{suffix}_host_budget_bytes"] = host_bytes
+    out[f"rotation_{suffix}_private_budget_bytes"] = private_bytes
     for index in range(rounds):
         for name, tensors in selected.items():
             _acquire(manager, tensors, f"rotate_{suffix}_{name}_round{index}", out)
-    manager.max_host_bytes = 0
+    manager.max_private_bytes = 0
     manager.clear()
 
 
@@ -112,10 +112,10 @@ def _main() -> None:
     parser.add_argument("--device", default="cuda:0")
     parser.add_argument("--budget-gib", type=float, default=40.0)
     parser.add_argument(
-        "--host-gib",
+        "--private-gib",
         type=float,
         default=0.0,
-        help="combined Tier 2a + Tier 2b host ceiling in GiB for overflow rotation",
+        help="independent Tier 2b private overflow budget in GiB for overflow rotation",
     )
     parser.add_argument("--rounds", type=int, default=2)
     parser.add_argument("--cold", action="store_true", help="evict both checkpoints from the page cache first")
@@ -132,10 +132,10 @@ def _main() -> None:
         _refill(args.checkpoints[0], out)
     print("=== rotation over a budget that holds one checkpoint, freeing on eviction", flush=True)
     _rotate(args.checkpoints[0], args.checkpoints[1], budget, 0, args.rounds, args.cold, out)
-    if args.host_gib > 0:
+    if args.private_gib > 0:
         print("=== the same rotation, demoting evicted copies into Tier 2b", flush=True)
-        host_bytes = int(args.host_gib * 2**30)
-        _rotate(args.checkpoints[0], args.checkpoints[1], budget, host_bytes, args.rounds, args.cold, out)
+        private_bytes = int(args.private_gib * 2**30)
+        _rotate(args.checkpoints[0], args.checkpoints[1], budget, private_bytes, args.rounds, args.cold, out)
     if args.output:
         args.output.write_text(json.dumps(out, indent=2))
 

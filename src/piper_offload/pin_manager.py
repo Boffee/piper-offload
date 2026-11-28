@@ -2,14 +2,16 @@
 
 Use the process-wide ``host_pin_manager`` for application registrations. Its
 default budgets are derived from physical RAM (and on Linux the tightest cgroup
-memory limit), rounded down to whole OS pages: 70% pinned / 80% total host
-memory on Linux, and 45% pinned / 75% total host memory on Windows WDDM. Set
+memory limit), rounded down to whole OS pages: 70% pinned / 10% private
+overflow on Linux, and 45% pinned / 30% private overflow on Windows WDDM. Set
 ``max_pinned_bytes`` to zero to disable registration or ``None`` to remove the
 budget cap and register up to the CUDA/HIP runtime's capacity. Set
-``max_host_bytes`` to bound combined Tier 2a (pinned) + Tier 2b (private
-pageable) slab reservations, or ``None`` for no private host ceiling.
-Construction and configuration perform no CUDA initialization. Isolated
-``PinManager`` instances can use an injected backend for testing.
+``max_private_bytes`` to independently bound Tier 2b private pageable overflow
+slabs, ``0`` to disable overflow retention, or ``None`` for an unbounded
+overflow pool. Total managed host memory is bounded by ``max_pinned_bytes +
+max_private_bytes``. Construction and configuration perform no CUDA
+initialization. Isolated ``PinManager`` instances can use an injected backend
+for testing.
 
 Every host transfer runs under a lease, so nothing is read or written while
 it could be evicted, and only transfers that repeat ask the lease to pin:
@@ -24,7 +26,7 @@ page cache, and pinning allocates an owned span inside a pre-pinned Tier 2a
 ``HostSlabArena`` filled via ``DirectFileReader`` (``O_DIRECT`` /
 ``FILE_FLAG_NO_BUFFERING`` with buffered fallback). Evicting an idle Tier 2a
 copy under pin pressure demotes it to a Tier 2b private pageable
-``HostSlabArena`` when ``max_host_bytes`` allows, and a later pinning
+``HostSlabArena`` when ``max_private_bytes`` allows, and a later pinning
 acquisition promotes it back in RAM without re-reading disk. Dropping the last
 tensor owner retires the entry and releases empty slabs once active leases
 close.
@@ -32,10 +34,10 @@ close.
 Transfers go through :func:`transfer_`, which reuses pre-resolved views on
 open leases without acquiring the manager lock when pinned, or streams
 Tier 2b / uncached checkpoint / pageable CUDA copies through a lazily
-initialized ``PinnedBounceRing`` when eligible (direct ``Disk -> Bounce Ring
--> GPU`` leaves zero extra bytes in host RAM). An asynchronous transfer of
-pinned storage outside a lease raises, while a synchronous transfer completes
-cleanly.
+initialized fixed-geometry ``PinnedBounceRing`` when eligible (direct
+``Disk -> Bounce Ring -> GPU`` leaves zero extra bytes in host RAM). An
+asynchronous transfer of pinned storage outside a lease raises, while a
+synchronous transfer completes cleanly.
 """
 
 from __future__ import annotations
@@ -62,6 +64,7 @@ from ._direct_io import (
     DirectReadRequest,
     align_span,
 )
+from ._host_region import _align_up
 from ._host_registration import (
     HostRegistrationBackend,
     HostRegistrationRefusedError,
@@ -69,22 +72,21 @@ from ._host_registration import (
 )
 from .checkpoint import FileSlice, file_slice
 from .host_arena import (
-    _MIN_BOUNCE_SLOT_BYTES,
     DEFAULT_BOUNCE_SLOT_BYTES,
     DEFAULT_BOUNCE_SLOTS,
     DEFAULT_MIN_BOUNCE_BYTES,
     DEFAULT_SLAB_BYTES,
+    AllocFailure,
     ArenaAllocation,
     HostSlabArena,
     PinnedBounceRing,
-    _align_down,
-    _align_up,
+    is_bounce_transfer_eligible,
 )
 
 logger = logging.getLogger(__name__)
 
 _DEFAULT_PIN_BUDGET = host_memory.default_pin_budget()
-_DEFAULT_HOST_BUDGET = host_memory.default_host_budget()
+_DEFAULT_PRIVATE_BUDGET = host_memory.default_private_budget()
 
 
 def _validate_non_negative_int(value: int, name: str) -> None:
@@ -106,10 +108,10 @@ class PinStats:
     """Registration counts and host memory accounting across Tier 2a, Tier 2b, and bounce ring.
 
     ``pinned_bytes`` equals in-place pinned OS pages plus ``copy_bytes``
-    (Tier 2a pinned slab reservation) plus ``bounce_bytes`` (active/retained
+    (Tier 2a pinned slab reservation) plus ``bounce_bytes`` (active
     ``PinnedBounceRing`` reservation). ``private_copy_bytes`` counts Tier 2b
-    private pageable slab reservations under the combined ``max_host_bytes``
-    ceiling.
+    private pageable slab reservations under the independent
+    ``max_private_bytes`` budget.
     """
 
     max_pinned_bytes: int | None
@@ -120,7 +122,7 @@ class PinStats:
     registration_failures: int
     unregistration_failures: int
     copy_bytes: int
-    max_host_bytes: int | None
+    max_private_bytes: int | None
     private_copy_bytes: int
     bounce_bytes: int
 
@@ -198,13 +200,6 @@ class _Candidate:
     private_source: _PrivateCopy | None = None
 
 
-@dataclass(frozen=True, slots=True)
-class _CandidateRun:
-    candidates: Sequence[_Candidate]
-    start: int
-    end: int
-
-
 @dataclass(slots=True)
 class _PreparedCopy:
     pointer: int
@@ -213,33 +208,10 @@ class _PreparedCopy:
     alloc: ArenaAllocation
     head_pad: int
     use_direct_aligned: bool
-    private_source: _PrivateCopy | None = None
     filled: bool = False
     promoted_owners: dict[int, weakref.ReferenceType[torch.Tensor]] | None = None
     promoted_tracker: _OwnerTracker | None = None
     error: str | None = None
-
-
-class _Tier2aBackendProxy:
-    """Backend wrapper tracking ``HostRegistrationRefusedError`` for Tier 2a per-range classification."""
-
-    __slots__ = ("_backend", "_lock", "refused_count")
-
-    def __init__(self, backend: HostRegistrationBackend) -> None:
-        self._backend = backend
-        self._lock = threading.Lock()
-        self.refused_count = 0
-
-    def register(self, pointer: int, size: int) -> bool:
-        try:
-            return self._backend.register(pointer, size)
-        except HostRegistrationRefusedError:
-            with self._lock:
-                self.refused_count += 1
-            raise
-
-    def unregister(self, pointer: int) -> None:
-        self._backend.unregister(pointer)
 
 
 @dataclass(slots=True)
@@ -250,29 +222,15 @@ class _ManagerResources:
     tier2a: HostSlabArena
     tier2b: HostSlabArena
     bounce_ring: PinnedBounceRing | None = None
-    creating_ring: PinnedBounceRing | None = None
-    closing_rings: list[PinnedBounceRing] = field(default_factory=list)
-    retaining_rings: list[PinnedBounceRing] = field(default_factory=list)
 
 
 def _finalize_manager_resources(res: _ManagerResources) -> None:
     with contextlib.suppress(Exception):
         res.reader.close()
-    rings: list[PinnedBounceRing] = [
-        *res.retaining_rings,
-        *res.closing_rings,
-    ]
-    res.retaining_rings.clear()
-    res.closing_rings.clear()
-    if res.creating_ring is not None:
-        rings.append(res.creating_ring)
-        res.creating_ring = None
     if res.bounce_ring is not None:
-        rings.append(res.bounce_ring)
-        res.bounce_ring = None
-    for ring in rings:
         with contextlib.suppress(Exception):
-            ring.close()
+            res.bounce_ring.close()
+        res.bounce_ring = None
     with contextlib.suppress(Exception):
         res.tier2b.close()
     with contextlib.suppress(Exception):
@@ -474,9 +432,9 @@ class PinManager:
     A finite ``max_pinned_bytes`` bounds pinned pages in this process across
     in-place registrations, Tier 2a checkpoint slabs, and the lazy
     ``PinnedBounceRing``; ``None`` removes the ceiling and evicts idle
-    registrations when the CUDA/HIP runtime refuses capacity. A finite
-    ``max_host_bytes`` bounds total managed host RAM (``pinned_bytes +
-    private_copy_bytes``) for Tier 2b demotion retention.
+    registrations when the CUDA/HIP runtime refuses capacity. An independent
+    ``max_private_bytes`` bounds Tier 2b private pageable overflow slabs
+    (``0`` disables Tier 2b, ``None`` removes its cap).
 
     Strict lock ordering: ``self._lock`` protects only metadata transitions and
     never wraps ``HostSlabArena``, ``ArenaAllocation.release()``,
@@ -486,15 +444,15 @@ class PinManager:
     @staticmethod
     def _validate_init_args(
         max_pinned_bytes: int | None,
-        max_host_bytes: int | None,
+        max_private_bytes: int | None,
         slab_bytes: int,
-        bounce_bytes: int | None,
+        bounce_slots: int,
         bounce_slot_bytes: int,
         min_bounce_bytes: int,
     ) -> None:
         _validate_optional_non_negative_int(max_pinned_bytes, "max_pinned_bytes")
-        _validate_optional_non_negative_int(max_host_bytes, "max_host_bytes")
-        _validate_optional_non_negative_int(bounce_bytes, "bounce_bytes")
+        _validate_optional_non_negative_int(max_private_bytes, "max_private_bytes")
+        _validate_non_negative_int(bounce_slots, "bounce_slots")
         _validate_non_negative_int(min_bounce_bytes, "min_bounce_bytes")
         for value, name in ((slab_bytes, "slab_bytes"), (bounce_slot_bytes, "bounce_slot_bytes")):
             if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
@@ -506,21 +464,26 @@ class PinManager:
         self,
         max_pinned_bytes: int | None = _DEFAULT_PIN_BUDGET,
         *,
-        max_host_bytes: int | None = _DEFAULT_HOST_BUDGET,
+        max_private_bytes: int | None = _DEFAULT_PRIVATE_BUDGET,
         slab_bytes: int = DEFAULT_SLAB_BYTES,
-        bounce_bytes: int | None = None,
+        bounce_slots: int = DEFAULT_BOUNCE_SLOTS,
         bounce_slot_bytes: int = DEFAULT_BOUNCE_SLOT_BYTES,
         min_bounce_bytes: int = DEFAULT_MIN_BOUNCE_BYTES,
         backend: HostRegistrationBackend | None = None,
     ) -> None:
         self._validate_init_args(
-            max_pinned_bytes, max_host_bytes, slab_bytes, bounce_bytes, bounce_slot_bytes, min_bounce_bytes
+            max_pinned_bytes,
+            max_private_bytes,
+            slab_bytes,
+            bounce_slots,
+            bounce_slot_bytes,
+            min_bounce_bytes,
         )
 
         self._max_pinned_bytes = max_pinned_bytes
-        self._max_host_bytes = max_host_bytes
+        self._max_private_bytes = max_private_bytes
         self._slab_bytes = slab_bytes
-        self._bounce_bytes_config = bounce_bytes
+        self._bounce_slots = bounce_slots
         self._bounce_slot_bytes = bounce_slot_bytes
         self._min_bounce_bytes = min_bounce_bytes
         self._backend = backend if backend is not None else RuntimeHostRegistration()
@@ -544,29 +507,22 @@ class PinManager:
         self._next_lease = 0
 
         self._bounce_users = 0
-        self._bounce_creating = False
-        self._bounce_closing = False
-        self._bounce_publishing = False
-        self._pin_reserving = 0
-        self._lease_close_seq = 0
+        self._bounce_busy = False
         self._bounce_cv = threading.Condition(self._lock)
-        self._pin_budget_epoch = 0
-        self._host_budget_epoch = 0
         self._retired_bounce_reg_failures = 0
         self._retired_bounce_unreg_failures = 0
 
-        self._tier2a_backend = _Tier2aBackendProxy(self._backend)
         self._resources = _ManagerResources(
             reader=DirectFileReader(),
             tier2a=HostSlabArena(
                 pinned=True,
-                max_bytes=max_pinned_bytes,
+                max_bytes=None,
                 slab_bytes=slab_bytes,
-                backend=self._tier2a_backend,
+                backend=self._backend,
             ),
             tier2b=HostSlabArena(
                 pinned=False,
-                max_bytes=max_host_bytes,
+                max_bytes=None,
                 slab_bytes=slab_bytes,
             ),
         )
@@ -578,47 +534,27 @@ class PinManager:
         )
         self._finalizer.atexit = False
 
-    def _desired_bounce_bytes(self, pin_budget: int | None) -> int | None:
-        """Compute target bounce-ring bytes under ``pin_budget``, ``0`` when disabled, or ``None`` if unbounded."""
-        if pin_budget == 0 or self._bounce_bytes_config == 0:
+    def _fixed_bounce_bytes(self, pin_budget: int | None) -> int:
+        ring_bytes = self._bounce_slots * self._bounce_slot_bytes
+        if ring_bytes == 0 or pin_budget == 0:
             return 0
-        if self._bounce_bytes_config is not None:
-            target = (
-                self._bounce_bytes_config
-                if pin_budget is None
-                else min(self._bounce_bytes_config, pin_budget)
-            )
-            aligned = _align_down(target, mmap.PAGESIZE)
-            return 0 if aligned < _MIN_BOUNCE_SLOT_BYTES else aligned
-        if pin_budget is None:
-            return None
-        if pin_budget < 4 * self._min_bounce_bytes:
+        if pin_budget is not None and ring_bytes > pin_budget:
             return 0
-        quarter = _align_down(pin_budget // 4, mmap.PAGESIZE)
-        target = min(DEFAULT_BOUNCE_SLOTS * self._bounce_slot_bytes, quarter)
-        return 0 if target < _MIN_BOUNCE_SLOT_BYTES else target
+        return ring_bytes
 
     def _active_bounce_bytes_off_lock(self) -> tuple[int, int, int]:
-        """Return ``(reserved, reg_fails, unreg_fails)`` across live, creating, closing, and retained rings."""
+        """Return ``(reserved, reg_fails, unreg_fails)`` across live and retired bounce rings."""
         with self._lock:
-            rings: list[PinnedBounceRing] = [
-                *self._resources.retaining_rings,
-                *self._resources.closing_rings,
-            ]
-            if self._resources.creating_ring is not None:
-                rings.append(self._resources.creating_ring)
-            if self._resources.bounce_ring is not None:
-                rings.append(self._resources.bounce_ring)
+            ring = self._resources.bounce_ring
             retired_reg = self._retired_bounce_reg_failures
             retired_unreg = self._retired_bounce_unreg_failures
-        reserved = 0
-        reg_fails = retired_reg
-        unreg_fails = retired_unreg
-        for ring in rings:
-            reserved += ring.reserved_bytes
-            reg_fails += ring.registration_failures
-            unreg_fails += ring.unregistration_failures
-        return reserved, reg_fails, unreg_fails
+        if ring is None:
+            return 0, retired_reg, retired_unreg
+        return (
+            ring.reserved_bytes,
+            retired_reg + ring.registration_failures,
+            retired_unreg + ring.unregistration_failures,
+        )
 
     @property
     def max_pinned_bytes(self) -> int | None:
@@ -631,28 +567,27 @@ class PinManager:
         _validate_optional_non_negative_int(value, "max_pinned_bytes")
         with self._lock:
             self._max_pinned_bytes = value
-            self._pin_budget_epoch += 1
         self._enforce_pin_budget()
 
     @property
-    def max_host_bytes(self) -> int | None:
+    def max_private_bytes(self) -> int | None:
         with self._lock:
-            return self._max_host_bytes
+            return self._max_private_bytes
 
-    @max_host_bytes.setter
-    def max_host_bytes(self, value: int | None) -> None:
-        """Set the combined Tier 2a + Tier 2b host ceiling, or ``None`` for unbounded Tier 2b."""
-        _validate_optional_non_negative_int(value, "max_host_bytes")
+    @max_private_bytes.setter
+    def max_private_bytes(self, value: int | None) -> None:
+        """Set the Tier 2b private overflow budget, ``0`` to disable, or ``None`` for unbounded."""
+        _validate_optional_non_negative_int(value, "max_private_bytes")
         with self._lock:
-            self._max_host_bytes = value
-            self._host_budget_epoch += 1
-        self._enforce_host_budget()
+            self._max_private_bytes = value
+        if value is not None:
+            self._evict_private_to_fit(value)
 
     @property
     def stats(self) -> PinStats:
         with self._lock:
             max_pinned = self._max_pinned_bytes
-            max_host = self._max_host_bytes
+            max_private = self._max_private_bytes
             in_place = self._in_place_pinned_bytes
             registrations = len(self._registrations)
             idle = len(self._idle)
@@ -676,7 +611,7 @@ class PinManager:
                 in_place_unreg_fails + tier2a_stats.unregistration_failures + bounce_unreg_fails
             ),
             copy_bytes=copy_bytes,
-            max_host_bytes=max_host,
+            max_private_bytes=max_private,
             private_copy_bytes=private_bytes,
             bounce_bytes=bounce_reserved,
         )
@@ -692,13 +627,10 @@ class PinManager:
         candidate_list: list[_Candidate] = []
         prepared_copies: list[_PreparedCopy] = []
         deferred_2a: list[ArenaAllocation] = []
-        deferred_2b: list[ArenaAllocation] = []
-        start_pin_epoch = 0
 
         try:
             early_ready = False
             with self._lock:
-                start_pin_epoch = self._pin_budget_epoch
                 early_lease, early_ready = self._prepare_acquire_locked(
                     requests,
                     pin=pin,
@@ -723,7 +655,7 @@ class PinManager:
                 pending_keys,
             )
             self._fill_prepared_copies(prepared_copies)
-            lease, pin_epoch_changed = self._commit_acquire(
+            lease = self._commit_acquire(
                 requests,
                 prepared_copies,
                 held,
@@ -732,8 +664,6 @@ class PinManager:
                 pageable,
                 pending_keys,
                 deferred_2a,
-                deferred_2b,
-                start_pin_epoch,
             )
         except BaseException:
             self._rollback_acquire(
@@ -745,32 +675,17 @@ class PinManager:
                 held_private,
                 pageable,
                 deferred_2a,
-                deferred_2b,
-                start_pin_epoch,
             )
             raise
 
         try:
-            if deferred_2a or deferred_2b:
-                self._drop_detached_allocations(
-                    deferred_2a,
-                    deferred_2b,
-                    trim_2a=bool(deferred_2a),
-                    trim_2b=bool(deferred_2b),
-                )
-            if pin_epoch_changed:
-                self._enforce_pin_budget()
-            else:
-                self._enforce_host_budget()
+            if deferred_2a:
+                self._drop_detached_allocations(deferred_2a, trim_2a=True)
+            self._enforce_budgets_if_exceeded()
         except BaseException:
             try:
-                if deferred_2a or deferred_2b:
-                    self._drop_detached_allocations(
-                        deferred_2a,
-                        deferred_2b,
-                        trim_2a=bool(deferred_2a),
-                        trim_2b=bool(deferred_2b),
-                    )
+                if deferred_2a:
+                    self._drop_detached_allocations(deferred_2a, trim_2a=True)
             finally:
                 lease.close()
             raise
@@ -866,16 +781,13 @@ class PinManager:
         pageable: list[int],
         pending_keys: list[int],
         deferred_2a: list[ArenaAllocation],
-        deferred_2b: list[ArenaAllocation],
-        start_pin_epoch: int,
-    ) -> tuple[PinLease, bool]:
+    ) -> PinLease:
         with self._lock:
             self._commit_prepared_copies_locked(
                 prepared_copies,
                 held,
                 created,
                 deferred_2a,
-                deferred_2b,
             )
             unheld_pageable = [p for p in pageable if p not in held]
             self._hold_warm_private_copies_locked(unheld_pageable, requests, held_private)
@@ -884,17 +796,20 @@ class PinManager:
         try:
             self._build_lease_views_off_lock(requests, held, held_private, built_views)
             with self._lock:
-                lease = self._commit_lease_locked(
+                return self._commit_lease_locked(
                     requests,
                     held,
                     held_private,
                     built_views,
                     pending_keys=pending_keys,
                 )
-                return lease, self._pin_budget_epoch != start_pin_epoch
         except BaseException:
             built_views.clear()
             raise
+
+    @staticmethod
+    def _candidate_alignment(candidate: _Candidate) -> int:
+        return max(candidate.sector, mmap.PAGESIZE) if candidate.use_direct_aligned else mmap.PAGESIZE
 
     def _plan_candidates(
         self,
@@ -904,13 +819,14 @@ class PinManager:
         """Compute alignment metadata, pin warm Tier 2b promotion sources, and determine headroom."""
         with self._lock:
             budget = self._max_pinned_bytes
-            held_in_place = sum(
-                self._page_reservation(reg.pointer, reg.size)
+            held_approx = sum(
+                (
+                    ((reg.pointer + reg.size - 1) // mmap.PAGESIZE - reg.pointer // mmap.PAGESIZE + 1)
+                    * mmap.PAGESIZE
+                    if reg.copy is None and reg.size > 0
+                    else _page_rounded(reg.size)
+                )
                 for reg in held.values()
-                if reg.copy is None
-            )
-            held_copy_approx = sum(
-                _page_rounded(reg.size) for reg in held.values() if reg.copy is not None
             )
             for candidate in candidates:
                 if candidate.source is None:
@@ -934,18 +850,18 @@ class PinManager:
                 and (budget is None or span.aligned_length <= budget)
             )
             candidate.head_pad = span.head_pad if candidate.use_direct_aligned else 0
-            sub_align = max(sector, mmap.PAGESIZE)
+            sub_align = self._candidate_alignment(candidate)
             candidate.aligned_size = _align_up(candidate.head_pad + candidate.source.length, sub_align)
 
         if budget is None:
             return None
         if ring_active:
             return budget
-        auto_bounce = self._desired_bounce_bytes(budget)
+        auto_bounce = self._fixed_bounce_bytes(budget)
         if not auto_bounce:
             return budget
 
-        total_demand = held_in_place + held_copy_approx + sum(
+        total_demand = held_approx + sum(
             _page_rounded(c.size) if c.source is None else c.aligned_size for c in candidates
         )
         # Reserve bounce headroom only when the pinning request would overflow the pin budget.
@@ -986,52 +902,6 @@ class PinManager:
             if removed:
                 self._pending_changed.notify_all()
 
-    @staticmethod
-    def _apply_host_ceiling(
-        pin_ceiling: int | None,
-        host_budget: int | None,
-        private_bytes: int,
-    ) -> tuple[int | None, bool]:
-        """Clamp ``pin_ceiling`` to remaining combined host headroom when Tier 2b holds pages."""
-        if host_budget is None or host_budget == 0 or private_bytes == 0:
-            return pin_ceiling, False
-        host_pin_cap = max(0, host_budget - private_bytes)
-        if pin_ceiling is None or host_pin_cap < pin_ceiling:
-            return host_pin_cap, True
-        return pin_ceiling, False
-
-    def _reserve_host_headroom_for_pinned(
-        self,
-        host_budget: int | None,
-        required_pinned_total: int,
-    ) -> bool:
-        """Evict idle Tier 2b copies to make room for ``required_pinned_total`` under ``host_budget``."""
-        if host_budget is None or host_budget == 0:
-            return False
-        target_2b = max(0, host_budget - required_pinned_total)
-        before_2b = self._tier2b.stats.reserved_bytes
-        if before_2b <= target_2b:
-            return False
-        self._evict_private_to_fit(target_2b)
-        return self._tier2b.stats.reserved_bytes < before_2b
-
-    def _effective_candidate_ceiling_locked(
-        self, effective_ceiling: int | None
-    ) -> tuple[int, int, bool, int | None, int | None, int]:
-        """Return ``(pin_epoch, host_epoch, budget_open, active_ceiling, host_budget, in_place)``."""
-        cur_epoch = self._pin_budget_epoch
-        cur_host_epoch = self._host_budget_epoch
-        cur_budget = self._max_pinned_bytes
-        host_budget = self._max_host_bytes
-        in_place = self._in_place_pinned_bytes
-        if cur_budget is None:
-            active_ceiling = None
-        elif effective_ceiling is None:
-            active_ceiling = cur_budget
-        else:
-            active_ceiling = min(effective_ceiling, cur_budget)
-        return cur_epoch, cur_host_epoch, cur_budget != 0, active_ceiling, host_budget, in_place
-
     def _allocate_and_reserve_candidates(
         self,
         candidates: list[_Candidate],
@@ -1041,29 +911,19 @@ class PinManager:
         prepared_copies: list[_PreparedCopy],
         pending_keys: list[int],
     ) -> None:
-        batched_hint = True
         held_set = set(held)
-        run_end = 0
         for idx, candidate in enumerate(candidates):
             if candidate.source is None:
                 exhausted = self._acquire_in_place_candidate(
                     candidate, effective_ceiling, held, created, held_set
                 )
             else:
-                if idx >= run_end:
-                    run_end = idx + 1
-                    while run_end < len(candidates) and candidates[run_end].source is not None:
-                        run_end += 1
-                run_tail = _CandidateRun(candidates, idx + 1, run_end if batched_hint else idx + 1)
-                exhausted, used_fallback = self._acquire_tier2a_candidate(
+                exhausted = self._acquire_tier2a_candidate(
                     candidate,
                     effective_ceiling,
-                    run_tail,
                     prepared_copies,
                     held_set,
                 )
-                if used_fallback:
-                    batched_hint = False
 
             # Pop already-settled / skipped non-copy candidates so waiters proceed promptly.
             if candidate.source is None or (
@@ -1086,12 +946,9 @@ class PinManager:
         held: dict[int, _Registration],
         created: list[_Registration],
         protected: set[int],
-        *,
-        retired: bool = False,
     ) -> None:
         pointer = candidate.pointer
         reg = _Registration(pointer, candidate.size, candidate.request.storage)
-        reg.retired = retired
         self._register_owners_locked(pointer, candidate.request, reg.owners, reg.tracker)
         self._registrations[pointer] = reg
         created.append(reg)
@@ -1102,78 +959,11 @@ class PinManager:
         del self._pageable[pointer]
         _live_managers.add(self)
 
-    def _enter_in_place_reserve_locked(
-        self,
-        pointer: int,
-        size: int,
-        expected_epoch: int,
-        expected_host_epoch: int,
-    ) -> str:
-        if (
-            self._pin_budget_epoch != expected_epoch
-            or self._host_budget_epoch != expected_host_epoch
-            or self._bounce_publishing
-        ):
-            return "retry"
-        if self._max_pinned_bytes == 0:
-            return "disabled"
-        self._reserve_range_locked(pointer, size)
-        self._pin_reserving += 1
-        return "ok"
-
-    def _attempt_in_place_registration(
-        self,
-        candidate: _Candidate,
-        cur_epoch: int,
-        held: dict[int, _Registration],
-        created: list[_Registration],
-        protected: set[int],
-    ) -> str:
-        pointer = candidate.pointer
-        size = candidate.size
-        reserving = True
-        try:
-            if not self._register_in_place_with_retry(pointer, size, protected=protected):
-                return "exhausted"
-            with self._lock:
-                if self._max_pinned_bytes != 0 and self._pin_budget_epoch == cur_epoch:
-                    self._commit_in_place_locked(candidate, held, created, protected)
-                    reserving = False
-                    self._pin_reserving -= 1
-                    self._bounce_cv.notify_all()
-                    return "committed"
-                action = "disabled" if self._max_pinned_bytes == 0 else "retry"
-                try:
-                    self._backend.unregister(pointer)
-                except BaseException as error:
-                    # Cancellation failed: retain the still-registered pointer, storage, and budget charge.
-                    self._commit_in_place_locked(candidate, held, created, protected, retired=True)
-                    reserving = False
-                    self._pin_reserving -= 1
-                    self._bounce_cv.notify_all()
-                    if isinstance(error, Exception):
-                        self._unregistration_failures += 1
-                        logger.warning(
-                            "Host unregistration failed while cancelling an in-place registration; "
-                            "retaining storage and budget reservation: %s",
-                            str(error),
-                        )
-                        return "committed"
-                    raise
-                self._unreserve_range_locked(pointer, size)
-                reserving = False
-                self._pin_reserving -= 1
-                self._bounce_cv.notify_all()
-                self._drop_lifetime_root_if_empty_locked()
-                return action
-        except HostRegistrationRefusedError:
-            return "disabled"
-        finally:
-            if reserving:
-                with self._lock:
-                    self._pin_reserving -= 1
-                    self._bounce_cv.notify_all()
-                    self._unreserve_range_locked(pointer, size)
+    @staticmethod
+    def _merge_ceilings(a: int | None, b: int | None) -> int | None:
+        if a is None:
+            return b
+        return a if b is None else min(a, b)
 
     def _acquire_in_place_candidate(
         self,
@@ -1188,50 +978,43 @@ class PinManager:
         size = candidate.size
         while True:
             with self._lock:
-                while self._bounce_publishing:
-                    self._bounce_cv.wait()
-                (
-                    cur_epoch,
-                    cur_host_epoch,
-                    budget_open,
-                    active_ceiling,
-                    host_budget,
-                    in_place,
-                ) = self._effective_candidate_ceiling_locked(effective_ceiling)
+                cur_budget = self._max_pinned_bytes
+                ceiling = self._merge_ceilings(effective_ceiling, cur_budget)
+                in_place = self._in_place_pinned_bytes
                 needed = self._page_reservation(pointer, size)
-            if not budget_open or (active_ceiling is not None and needed > active_ceiling):
-                return False
-
-            bounce_bytes, _, _ = self._active_bounce_bytes_off_lock()
-            private_bytes = self._tier2b.stats.reserved_bytes
-            combined_ceiling, host_capped = self._apply_host_ceiling(
-                active_ceiling, host_budget, private_bytes
-            )
-            if combined_ceiling is not None and needed > combined_ceiling:
-                if host_capped and self._reserve_host_headroom_for_pinned(host_budget, needed):
-                    continue
-                return False
-
-            tier2a_bytes = self._tier2a.stats.reserved_bytes
-            if combined_ceiling is not None and in_place + tier2a_bytes + bounce_bytes + needed > combined_ceiling:
-                required = in_place + tier2a_bytes + bounce_bytes + needed
-                if host_capped and self._reserve_host_headroom_for_pinned(host_budget, required):
-                    continue
-                target_total = max(0, combined_ceiling - needed)
-                if not self._evict_idle_for_budget(target_total, protected=protected, close_bounce_last=True):
+                if cur_budget == 0 or (ceiling is not None and needed > ceiling):
+                    return False
+                if ceiling is None:
+                    self._reserve_range_locked(pointer, size)
+                    break
+            bounce_bytes = self._active_bounce_bytes_off_lock()[0]
+            tier2a_bytes = self._tier2a.reserved_bytes
+            if in_place + tier2a_bytes + bounce_bytes + needed > ceiling:
+                if not self._evict_idle_for_budget(
+                    max(0, ceiling - needed), protected=protected, close_bounce_last=True
+                ):
                     return False
                 continue
-
             with self._lock:
-                gate = self._enter_in_place_reserve_locked(pointer, size, cur_epoch, cur_host_epoch)
-            if gate == "retry":
-                continue
-            if gate == "disabled":
-                return False
+                if self._max_pinned_bytes != cur_budget or self._in_place_pinned_bytes != in_place:
+                    continue
+                self._reserve_range_locked(pointer, size)
+                break
 
-            outcome = self._attempt_in_place_registration(candidate, cur_epoch, held, created, protected)
-            if outcome != "retry":
-                return outcome == "exhausted"
+        reserved = True
+        try:
+            if not self._register_in_place_with_retry(pointer, size, protected=protected):
+                return True
+            with self._lock:
+                self._commit_in_place_locked(candidate, held, created, protected)
+                reserved = False
+            return False
+        except HostRegistrationRefusedError:
+            return False
+        finally:
+            if reserved:
+                with self._lock:
+                    self._unreserve_range_locked(pointer, size)
 
     def _register_in_place_with_retry(
         self, pointer: int, size: int, *, protected: set[int]
@@ -1255,23 +1038,13 @@ class PinManager:
             if not self._evict_idle_for_runtime_retry(target, protected=protected):
                 return False
 
-    def _plan_tier2a_slab_hint(
-        self,
-        candidate: _Candidate,
-        run_tail: _CandidateRun,
-        max_2a_bytes: int | None,
-    ) -> int:
-        # Must not be called while holding self._lock (Lock order: PinManager._lock before arena locks).
-        sub_align = max(candidate.sector, mmap.PAGESIZE)
-        following = (
-            (run_tail.candidates[j].aligned_size, max(run_tail.candidates[j].sector, mmap.PAGESIZE))
-            for j in range(run_tail.start, run_tail.end)
-        )
-        return self._tier2a.plan_slab_bytes(
-            candidate.aligned_size,
-            sub_align,
-            following,
-            max_bytes=max_2a_bytes,
+    @classmethod
+    def _candidate_min_slab_bytes(cls, candidate: _Candidate) -> int:
+        data_length = candidate.source.length if candidate.source is not None else candidate.size
+        return HostSlabArena.min_slab_bytes(
+            data_length,
+            head_pad=candidate.head_pad,
+            alignment=cls._candidate_alignment(candidate),
         )
 
     def _finish_prepared_tier2a_copy(
@@ -1282,7 +1055,6 @@ class PinManager:
     ) -> None:
         assert candidate.source is not None
         priv = candidate.private_source
-        candidate.private_source = None
         item = _PreparedCopy(
             pointer=candidate.pointer,
             request=candidate.request,
@@ -1290,363 +1062,89 @@ class PinManager:
             alloc=alloc,
             head_pad=candidate.head_pad,
             use_direct_aligned=candidate.use_direct_aligned,
-            private_source=priv,
         )
-        prepared_copies.append(item)
-        if priv is None:
-            return
-        item.alloc.as_uint8_tensor().copy_(priv.alloc.as_uint8_tensor())
-        retired_2b: list[ArenaAllocation] = []
-        try:
-            with self._lock:
-                item.private_source = None
-                item.filled = True
-                priv.leases -= 1
-                if self._private_copies.get(candidate.pointer) is priv and priv.leases == 0:
-                    del self._private_copies[candidate.pointer]
-                    retired_2b.append(priv.alloc)
-                    if not priv.tracker.retired:
-                        item.promoted_owners = priv.owners
-                        item.promoted_tracker = priv.tracker
-                self._drop_lifetime_root_if_empty_locked()
-        finally:
-            if retired_2b:
-                try:
-                    self._drop_detached_allocations(allocs_2b=retired_2b, trim_2b=True)
-                finally:
-                    with self._lock:
-                        self._drop_lifetime_root_if_empty_locked()
-
-    def _reconcile_tier2a_host_epoch(
-        self,
-        alloc: ArenaAllocation,
-        cur_host_budget: int | None,
-        cur_in_place: int,
-    ) -> bool:
-        """Keep ``alloc`` only if concurrent Tier 2b growth still fits under ``cur_host_budget``."""
-        if cur_host_budget is None or cur_host_budget == 0:
-            return True
-        cur_tier2b = self._tier2b.stats.reserved_bytes
-        if cur_tier2b == 0:
-            return True
-        cur_pinned = (
-            cur_in_place + self._tier2a.stats.reserved_bytes + self._active_bounce_bytes_off_lock()[0]
-        )
-        if cur_pinned + cur_tier2b <= cur_host_budget:
-            return True
-        self._evict_private_to_fit(max(0, cur_host_budget - cur_pinned))
-        if (
-            self._tier2b.stats.reserved_bytes == 0
-            or cur_pinned + self._tier2b.stats.reserved_bytes <= cur_host_budget
-        ):
-            return True
-        try:
-            alloc.release()
-        finally:
-            self._tier2a.trim_empty(0)
-        self._enforce_host_budget()
-        return False
-
-    def _finalize_tier2a_span_alloc(
-        self,
-        alloc: ArenaAllocation | None,
-        *,
-        disabled: bool,
-        epoch_changed: bool,
-        host_epoch_changed: bool,
-        cur_host_budget: int | None,
-        cur_in_place: int,
-        reg_failed: bool,
-        refused: bool,
-    ) -> tuple[ArenaAllocation | None, bool, bool, str]:
-        try:
-            if (disabled or epoch_changed) and alloc is not None:
-                released_alloc = alloc
-                alloc = None
-                try:
-                    released_alloc.release()
-                finally:
-                    self._tier2a.trim_empty(0)
-            elif alloc is not None and host_epoch_changed:
-                checked = alloc
-                alloc = None
-                if self._reconcile_tier2a_host_epoch(checked, cur_host_budget, cur_in_place):
-                    alloc = checked
-                else:
-                    return None, reg_failed, refused, "retry"
-            if epoch_changed:
-                self._enforce_pin_budget()
-            if disabled or epoch_changed:
-                return None, reg_failed, refused, ("disabled" if disabled else "retry")
-            return alloc, reg_failed, refused, "ok"
-        except BaseException:
-            if alloc is not None:
-                leaked = alloc
-                alloc = None
-                try:
-                    leaked.release()
-                finally:
-                    self._tier2a.trim_empty(0)
-            raise
-
-    def _try_alloc_tier2a_span(
-        self,
-        candidate: _Candidate,
-        avail_2a: int | None,
-        slab_hint_bytes: int,
-        cur_epoch: int,
-        cur_host_epoch: int,
-    ) -> tuple[ArenaAllocation | None, bool, bool, str]:
-        with self._lock:
-            if (
-                self._pin_budget_epoch != cur_epoch
-                or self._host_budget_epoch != cur_host_epoch
-                or self._bounce_publishing
-            ):
-                return None, False, False, "retry"
-            if self._max_pinned_bytes == 0:
-                return None, False, False, "disabled"
-            self._pin_reserving += 1
-
-        alloc: ArenaAllocation | None = None
-        fails_before = self._tier2a.stats.registration_failures
-        refused_before = self._tier2a_backend.refused_count
-        try:
+        if priv is not None:
+            item.alloc.as_uint8_tensor().copy_(priv.alloc.as_uint8_tensor())
+            retired_2b: list[ArenaAllocation] = []
             try:
-                self._tier2a.max_bytes = avail_2a
-                alloc = self._tier2a.allocate(
-                    candidate.source.length if candidate.source is not None else candidate.size,
-                    head_pad=candidate.head_pad,
-                    alignment=max(candidate.sector, mmap.PAGESIZE),
-                    slab_hint_bytes=max(candidate.aligned_size, slab_hint_bytes),
-                )
-                fails_after = self._tier2a.stats.registration_failures
-                refused_after = self._tier2a_backend.refused_count
-            finally:
                 with self._lock:
-                    self._pin_reserving -= 1
-                    self._bounce_cv.notify_all()
-                    disabled = self._max_pinned_bytes == 0
-                    epoch_changed = self._pin_budget_epoch != cur_epoch
-                    host_epoch_changed = self._host_budget_epoch != cur_host_epoch
-                    cur_host_budget = self._max_host_bytes
-                    cur_in_place = self._in_place_pinned_bytes
-                    if alloc is not None and not disabled and not epoch_changed:
-                        self._host_budget_epoch += 1
-
-            taken_alloc = alloc
-            alloc = None
-            return self._finalize_tier2a_span_alloc(
-                taken_alloc,
-                disabled=disabled,
-                epoch_changed=epoch_changed,
-                host_epoch_changed=host_epoch_changed,
-                cur_host_budget=cur_host_budget,
-                cur_in_place=cur_in_place,
-                reg_failed=fails_after > fails_before,
-                refused=refused_after > refused_before,
-            )
-        except BaseException:
-            if alloc is not None:
-                leaked = alloc
-                alloc = None
-                try:
-                    leaked.release()
-                finally:
-                    self._tier2a.trim_empty(0)
-            raise
-
-    def _evict_for_tier2a_headroom(
-        self,
-        candidate: _Candidate,
-        *,
-        host_budget: int | None,
-        host_capped: bool,
-        required_pinned: int,
-        evict_target_pinned: int | None,
-        protected: set[int],
-    ) -> bool:
-        if host_capped and self._reserve_host_headroom_for_pinned(host_budget, required_pinned):
-            return True
-        if evict_target_pinned is not None and self._evict_idle_for_budget(
-            evict_target_pinned, protected=protected, close_bounce_last=True
-        ):
-            return True
-        if host_capped and candidate.private_source is not None:
-            self._release_private_candidate_holds([candidate])
-            return self._reserve_host_headroom_for_pinned(host_budget, required_pinned)
-        return False
-
-    def _prepare_tier2a_headroom(
-        self,
-        candidate: _Candidate,
-        run_tail: _CandidateRun,
-        *,
-        budget_open: bool,
-        active_ceiling: int | None,
-        host_budget: int | None,
-        pinned_2b_floor: int,
-        in_place: int,
-        protected: set[int],
-    ) -> tuple[str, int | None, int | None, int, bool]:
-        if not budget_open or (active_ceiling is not None and candidate.aligned_size > active_ceiling):
-            return "stop", None, None, 0, False
-        bounce_bytes, _, _ = self._active_bounce_bytes_off_lock()
-        private_bytes = self._tier2b.stats.reserved_bytes
-        combined_ceiling, host_capped = self._apply_host_ceiling(
-            active_ceiling, host_budget, private_bytes
-        )
-        post_evict_ceiling, _ = self._apply_host_ceiling(
-            active_ceiling, host_budget, pinned_2b_floor
-        )
-        post_evict_avail_2a = (
-            None
-            if post_evict_ceiling is None
-            else max(0, post_evict_ceiling - in_place - bounce_bytes)
-        )
-        avail_2a = (
-            None if combined_ceiling is None else max(0, combined_ceiling - in_place - bounce_bytes)
-        )
-        if combined_ceiling is not None and candidate.aligned_size > combined_ceiling:
-            action = "retry" if self._evict_for_tier2a_headroom(
-                candidate,
-                host_budget=host_budget,
-                host_capped=host_capped,
-                required_pinned=candidate.aligned_size,
-                evict_target_pinned=None,
-                protected=protected,
-            ) else "stop"
-            return action, avail_2a, post_evict_avail_2a, bounce_bytes, host_capped
-        if host_capped and avail_2a is not None and self._tier2a.stats.reserved_bytes == 0:
-            growth = self._plan_tier2a_slab_hint(candidate, run_tail, post_evict_avail_2a)
-            if avail_2a < growth and self._reserve_host_headroom_for_pinned(
-                host_budget, in_place + bounce_bytes + growth
-            ):
-                return "retry", avail_2a, post_evict_avail_2a, bounce_bytes, host_capped
-        if avail_2a is not None and avail_2a < candidate.aligned_size:
-            assert combined_ceiling is not None
-            action = "retry" if self._evict_for_tier2a_headroom(
-                candidate,
-                host_budget=host_budget,
-                host_capped=host_capped,
-                required_pinned=in_place + bounce_bytes + candidate.aligned_size,
-                evict_target_pinned=max(0, combined_ceiling - candidate.aligned_size),
-                protected=protected,
-            ) else "stop"
-            return action, avail_2a, post_evict_avail_2a, bounce_bytes, host_capped
-        return "ready", avail_2a, post_evict_avail_2a, bounce_bytes, host_capped
-
-    def _evict_for_tier2a_miss(
-        self,
-        candidate: _Candidate,
-        run_tail: _CandidateRun,
-        *,
-        avail_2a: int | None,
-        post_evict_avail_2a: int | None,
-        host_budget: int | None,
-        host_capped: bool,
-        in_place: int,
-        bounce_bytes: int,
-        protected: set[int],
-    ) -> bool:
-        tier2a_reserved = 0
-        if host_capped:
-            tier2a_reserved = self._tier2a.stats.reserved_bytes
-            growth = self._plan_tier2a_slab_hint(candidate, run_tail, post_evict_avail_2a)
-            planned_2a = tier2a_reserved + growth
-            if post_evict_avail_2a is not None:
-                planned_2a = min(planned_2a, post_evict_avail_2a)
-            if self._reserve_host_headroom_for_pinned(host_budget, in_place + bounce_bytes + planned_2a):
-                return True
-        if self._evict_one_for_tier2a(avail_2a, protected=protected):
-            return True
-        if host_capped and candidate.private_source is not None:
-            self._release_private_candidate_holds([candidate])
-            return self._reserve_host_headroom_for_pinned(
-                host_budget, in_place + bounce_bytes + tier2a_reserved + candidate.aligned_size
-            )
-        return False
+                    candidate.private_source = None
+                    item.filled = True
+                    priv.leases -= 1
+                    if self._private_copies.get(candidate.pointer) is priv and priv.leases == 0:
+                        del self._private_copies[candidate.pointer]
+                        retired_2b.append(priv.alloc)
+                        if not priv.tracker.retired:
+                            item.promoted_owners = priv.owners
+                            item.promoted_tracker = priv.tracker
+                    self._drop_lifetime_root_if_empty_locked()
+            finally:
+                if retired_2b:
+                    try:
+                        self._drop_detached_allocations(allocs_2b=retired_2b, trim_2b=True)
+                    finally:
+                        with self._lock:
+                            self._drop_lifetime_root_if_empty_locked()
+        prepared_copies.append(item)
 
     def _acquire_tier2a_candidate(
         self,
         candidate: _Candidate,
         effective_ceiling: int | None,
-        run_tail: _CandidateRun,
         prepared_copies: list[_PreparedCopy],
         protected: set[int],
-    ) -> tuple[bool, bool]:
-        """Allocate a Tier 2a span for one checkpoint candidate; return ``(capacity_exhausted, used_fallback)``."""
+    ) -> bool:
+        """Allocate a Tier 2a span for one checkpoint candidate; return whether runtime capacity ran out."""
         assert candidate.source is not None
-        if effective_ceiling is not None and candidate.aligned_size > effective_ceiling:
-            return False, False
+        min_slab = self._candidate_min_slab_bytes(candidate)
+        data_length = candidate.source.length
+        alignment = self._candidate_alignment(candidate)
 
-        used_fallback = False
         while True:
             with self._lock:
-                while self._bounce_publishing:
-                    self._bounce_cv.wait()
-                (
-                    cur_epoch,
-                    cur_host_epoch,
-                    budget_open,
-                    active_ceiling,
-                    host_budget,
-                    in_place,
-                ) = self._effective_candidate_ceiling_locked(effective_ceiling)
-                pinned_2b_floor = (
-                    sum(_page_rounded(priv.size) for priv in self._private_copies.values() if priv.leases > 0)
-                    if host_budget is not None and host_budget > 0 and self._private_copies
-                    else 0
-                )
-            state, avail_2a, post_evict_avail_2a, bounce_bytes, host_capped = (
-                self._prepare_tier2a_headroom(
-                    candidate,
-                    run_tail,
-                    budget_open=budget_open,
-                    active_ceiling=active_ceiling,
-                    host_budget=host_budget,
-                    pinned_2b_floor=pinned_2b_floor,
-                    in_place=in_place,
-                    protected=protected,
-                )
-            )
-            if state == "retry":
-                continue
-            if state == "stop":
-                break
-
-            slab_hint_bytes = self._plan_tier2a_slab_hint(candidate, run_tail, avail_2a)
-            alloc, reg_failed, refused, status = self._try_alloc_tier2a_span(
-                candidate, avail_2a, slab_hint_bytes, cur_epoch, cur_host_epoch
-            )
-            if reg_failed:
-                used_fallback = True
-            if status == "retry":
-                continue
-            if alloc is not None:
-                self._finish_prepared_tier2a_copy(candidate, alloc, prepared_copies)
-                return False, used_fallback
-            if status == "disabled" or refused:
-                break
-            if reg_failed:
-                if self._evict_idle_for_runtime_retry(
-                    max(mmap.PAGESIZE, candidate.aligned_size), protected=protected
+                cur_budget = self._max_pinned_bytes
+                in_place = self._in_place_pinned_bytes
+            ceiling = self._merge_ceilings(effective_ceiling, cur_budget)
+            if cur_budget == 0 or (ceiling is not None and min_slab > ceiling):
+                return False
+            bounce_bytes = self._active_bounce_bytes_off_lock()[0]
+            avail_2a = None if ceiling is None else max(0, ceiling - in_place - bounce_bytes)
+            if avail_2a is not None and avail_2a < min_slab:
+                assert ceiling is not None
+                if not self._evict_idle_for_budget(
+                    max(0, ceiling - min_slab), protected=protected, close_bounce_last=True
                 ):
+                    return False
+                continue
+
+            result = self._tier2a.try_allocate(
+                data_length,
+                head_pad=candidate.head_pad,
+                alignment=alignment,
+                max_bytes=avail_2a,
+            )
+            if result.allocation is not None:
+                alloc = result.allocation
+                try:
+                    self._finish_prepared_tier2a_copy(candidate, alloc, prepared_copies)
+                except BaseException:
+                    try:
+                        alloc.release()
+                    finally:
+                        self._tier2a.trim_empty(0)
+                    raise
+                return False
+            if result.failure in (AllocFailure.REFUSED, AllocFailure.OS_OOM):
+                return False
+            if result.failure is AllocFailure.CAPACITY:
+                if self._evict_idle_for_runtime_retry(min_slab, protected=protected):
                     continue
-                return True, used_fallback
-            if not self._evict_for_tier2a_miss(
-                candidate,
-                run_tail,
-                avail_2a=avail_2a,
-                post_evict_avail_2a=post_evict_avail_2a,
-                host_budget=host_budget,
-                host_capped=host_capped,
-                in_place=in_place,
-                bounce_bytes=bounce_bytes,
-                protected=protected,
-            ):
-                break
-        return False, used_fallback
+                return True
+            if self._evict_one_for_tier2a(avail_2a, protected=protected):
+                continue
+            if bounce_bytes > 0 and self._close_bounce_ring(wait_for_users=False)[0]:
+                continue
+            return False
 
     def _fill_prepared_copies(self, prepared_copies: list[_PreparedCopy]) -> None:
         if not prepared_copies:
@@ -1700,35 +1198,17 @@ class PinManager:
         held: dict[int, _Registration],
         created: list[_Registration],
         deferred_2a: list[ArenaAllocation],
-        deferred_2b: list[ArenaAllocation],
     ) -> None:
         while prepared_copies:
             item = prepared_copies.pop(0)
             pointer = item.pointer
-            priv = item.private_source
-            item.private_source = None
 
             if item.error is not None:
                 logger.warning("Could not fill a pinned copy from the checkpoint; it stays pageable: %s", item.error)
                 deferred_2a.append(item.alloc)
-                if priv is not None:
-                    self._release_private_copies_locked(deque([priv]), deferred_2b)
                 continue
 
-            if priv is not None:
-                priv.leases -= 1
-                promoted_out = False
-                if self._private_copies.get(pointer) is priv and priv.leases == 0:
-                    del self._private_copies[pointer]
-                    deferred_2b.append(priv.alloc)
-                    promoted_out = True
-                if promoted_out and not priv.tracker.retired:
-                    owners = priv.owners
-                    tracker = priv.tracker
-                else:
-                    owners = {}
-                    tracker = _OwnerTracker()
-            elif item.promoted_tracker is not None and not item.promoted_tracker.retired:
+            if item.promoted_tracker is not None and not item.promoted_tracker.retired:
                 owners = item.promoted_owners if item.promoted_owners is not None else {}
                 tracker = item.promoted_tracker
             else:
@@ -1761,23 +1241,14 @@ class PinManager:
         held_private: dict[int, _PrivateCopy],
         pageable: list[int],
         deferred_2a: list[ArenaAllocation],
-        deferred_2b: list[ArenaAllocation],
-        start_pin_epoch: int,
     ) -> None:
         retired_2a: list[ArenaAllocation] = []
         retired_2b: list[ArenaAllocation] = []
-        priv_from_prepared: deque[_PrivateCopy] = deque()
-        pin_epoch_changed = False
         try:
             with self._lock:
                 for item in prepared_copies:
                     retired_2a.append(item.alloc)
-                    if item.private_source is not None:
-                        priv_from_prepared.append(item.private_source)
-                        item.private_source = None
                 prepared_copies.clear()
-                if priv_from_prepared:
-                    self._release_private_copies_locked(priv_from_prepared, retired_2b)
                 self._release_private_candidate_holds_locked(candidates, retired_2b)
                 self._release_pageable_locked(deque(p for p in pageable if p not in held))
                 self._release_private_copies_locked(deque(held_private.values()), retired_2b)
@@ -1795,13 +1266,10 @@ class PinManager:
                 if pending_keys:
                     pending_keys.clear()
                     self._pending_changed.notify_all()
-                pin_epoch_changed = self._pin_budget_epoch != start_pin_epoch
                 self._drop_lifetime_root_if_empty_locked()
         finally:
             retired_2a.extend(deferred_2a)
             deferred_2a.clear()
-            retired_2b.extend(deferred_2b)
-            deferred_2b.clear()
             if retired_2a or retired_2b:
                 self._drop_detached_allocations(
                     retired_2a,
@@ -1809,10 +1277,7 @@ class PinManager:
                     trim_2a=bool(retired_2a),
                     trim_2b=bool(retired_2b),
                 )
-        if pin_epoch_changed:
-            self._enforce_pin_budget()
-        else:
-            self._enforce_host_budget()
+        self._enforce_budgets_if_exceeded()
         with self._lock:
             self._drop_lifetime_root_if_empty_locked()
 
@@ -1873,13 +1338,7 @@ class PinManager:
         bool,
         _Registration | None,
         _PrivateCopy | None,
-        int,
-        int,
-        int,
     ]:
-        pin_epoch = self._pin_budget_epoch
-        host_epoch = self._host_budget_epoch
-        close_seq = self._lease_close_seq
         ptr = source.untyped_storage().data_ptr()
 
         entry = self._leased_views.get(id(source))
@@ -1900,7 +1359,7 @@ class PinManager:
                     priv.leases += 1
                     self._private_copies.move_to_end(ptr)
                     held_priv = priv
-            return view, None, is_pinned, from_private, held_reg, held_priv, pin_epoch, host_epoch, close_seq
+            return view, None, is_pinned, from_private, held_reg, held_priv
 
         registration = self._registrations.get(ptr)
         if registration is not None:
@@ -1913,29 +1372,23 @@ class PinManager:
             registration.leases += 1
             self._idle.pop(ptr, None)
             if registration.copy is None:
-                return source, None, True, False, registration, None, pin_epoch, host_epoch, close_seq
-            return None, registration.copy, True, False, registration, None, pin_epoch, host_epoch, close_seq
+                return source, None, True, False, registration, None
+            return None, registration.copy, True, False, registration, None
 
         priv = self._private_copies.get(ptr)
         if priv is not None and priv.size == source.untyped_storage().nbytes() and not priv.retired:
             priv.leases += 1
             self._private_copies.move_to_end(ptr)
-            return None, priv.alloc, False, True, None, priv, pin_epoch, host_epoch, close_seq
-        return source, None, False, False, None, None, pin_epoch, host_epoch, close_seq
+            return None, priv.alloc, False, True, None, priv
+        return source, None, False, False, None, None
 
     def _release_transient_transfer_hold(
         self,
         held_reg: _Registration | None,
         held_priv: _PrivateCopy | None,
-        *,
-        pin_epoch: int,
-        host_epoch: int,
-        close_seq: int,
     ) -> None:
         retired_2a: list[ArenaAllocation] = []
         retired_2b: list[ArenaAllocation] = []
-        enforce_pin = False
-        enforce_host = False
         had_retired = False
         try:
             with self._lock:
@@ -1944,13 +1397,6 @@ class PinManager:
                     self._pop_retired_registrations_locked(retired_regs, retired_2a)
                 if held_priv is not None:
                     self._release_private_copies_locked(deque([held_priv]), retired_2b)
-                lease_closed = self._lease_close_seq != close_seq
-                enforce_pin = self._max_pinned_bytes is not None and (
-                    self._pin_budget_epoch != pin_epoch or (lease_closed and held_reg is not None)
-                )
-                enforce_host = self._max_host_bytes is not None and (
-                    self._host_budget_epoch != host_epoch or (lease_closed and held_priv is not None)
-                )
                 self._drop_lifetime_root_if_empty_locked()
         finally:
             had_retired = bool(retired_2a or retired_2b)
@@ -1961,10 +1407,7 @@ class PinManager:
                     trim_2a=bool(retired_2a),
                     trim_2b=bool(retired_2b),
                 )
-        if enforce_pin:
-            self._enforce_pin_budget()
-        elif enforce_host:
-            self._enforce_host_budget()
+        self._enforce_budgets_if_exceeded()
         if had_retired:
             with self._lock:
                 self._drop_lifetime_root_if_empty_locked()
@@ -1982,9 +1425,6 @@ class PinManager:
         source_alloc: ArenaAllocation | None = None
         held_reg: _Registration | None = None
         held_priv: _PrivateCopy | None = None
-        pin_epoch = 0
-        host_epoch = 0
-        close_seq = 0
         try:
             with self._lock:
                 (
@@ -1994,9 +1434,6 @@ class PinManager:
                     from_private,
                     held_reg,
                     held_priv,
-                    pin_epoch,
-                    host_epoch,
-                    close_seq,
                 ) = self._acquire_transfer_hold_locked(source, asynchronous=asynchronous)
             if view is None:
                 view = source if source_alloc is None else source_alloc.tensor_view(source)
@@ -2023,19 +1460,14 @@ class PinManager:
             view = None
             source_alloc = None
             if held_reg is not None or held_priv is not None:
-                self._release_transient_transfer_hold(
-                    held_reg,
-                    held_priv,
-                    pin_epoch=pin_epoch,
-                    host_epoch=host_epoch,
-                    close_seq=close_seq,
-                )
+                self._release_transient_transfer_hold(held_reg, held_priv)
 
     def clear(self) -> None:
         """Release all idle registrations, Tier 2a/2b slabs, and the bounce ring.
 
-        Active leases stay valid. Failed unregistrations retain their storage
-        and budget charges so callers can retry cleanly.
+        Active leases stay valid. Failed in-place unregistrations retain their
+        storage and budget charges for retry; failed slab or bounce-ring
+        unregistrations retain their backing mappings without further retries.
         """
         failed = 0
         to_release_2a: list[ArenaAllocation] = []
@@ -2081,8 +1513,8 @@ class PinManager:
             failed += self._tier2a.trim_empty(0)
         finally:
             self._tier2b.trim_empty(0)
-        _closed_rings, failed_rings = self._close_bounce_rings(wait_for_users=True)
-        failed += failed_rings
+        _closed_ring, ring_failed = self._close_bounce_ring(wait_for_users=True)
+        failed += int(ring_failed)
 
         with self._lock:
             self._drop_lifetime_root_if_empty_locked()
@@ -2151,7 +1583,6 @@ class PinManager:
 
     def _reserve_range_locked(self, pointer: int, size: int) -> None:
         self._in_place_pinned_bytes += self._page_reservation(pointer, size)
-        self._host_budget_epoch += 1
         for page in self._boundaries(pointer, size):
             self._boundary_pages[page] = self._boundary_pages.get(page, 0) + 1
 
@@ -2336,9 +1767,7 @@ class PinManager:
             if pageable_pointers
             else 0
         )
-        prepared: list[
-            tuple[int, tuple[torch.Tensor, int, bool] | None, tuple[torch.Tensor, int, bool]]
-        ] = []
+        prepared: list[tuple[int, tuple[torch.Tensor, int, bool]]] = []
         view_ids: deque[int] = deque()
         for pointer, request in requests.items():
             is_pinned = pointer in held
@@ -2350,7 +1779,7 @@ class PinManager:
                 else:
                     view = built_views.get(tid, tensor)
                     nxt = (view, 1, is_pinned)
-                prepared.append((tid, prev, nxt))
+                prepared.append((tid, nxt))
                 view_ids.append(tid)
         state = _LeaseState(
             deque(held.values()),
@@ -2360,7 +1789,7 @@ class PinManager:
             view_ids,
         )
         lease = PinLease(self, key, registered, pageable_bytes)
-        for tid, _prev, committed_entry in prepared:
+        for tid, committed_entry in prepared:
             self._leased_views[tid] = committed_entry
         built_views.clear()
         self._leases[key] = state
@@ -2452,8 +1881,6 @@ class PinManager:
     def _close_lease(self, key: int) -> None:
         retired_2a: list[ArenaAllocation] = []
         retired_2b: list[ArenaAllocation] = []
-        budget: int | None = None
-        host_budget: int | None = None
         closed = False
         try:
             with self._lock:
@@ -2469,9 +1896,6 @@ class PinManager:
                     )
                     self._pop_retired_registrations_locked(state.retired_registrations, retired_2a)
                     del self._leases[key]
-                    self._lease_close_seq += 1
-                    budget = self._max_pinned_bytes
-                    host_budget = self._max_host_bytes
                     closed = True
                 finally:
                     self._drop_lifetime_root_if_empty_locked()
@@ -2487,10 +1911,7 @@ class PinManager:
                     self._drop_lifetime_root_if_empty_locked()
 
         if closed:
-            if budget is not None:
-                self._enforce_pin_budget()
-            elif host_budget is not None:
-                self._enforce_host_budget()
+            self._enforce_budgets_if_exceeded()
             with self._lock:
                 self._drop_lifetime_root_if_empty_locked()
 
@@ -2499,9 +1920,7 @@ class PinManager:
             not self._registrations
             and not self._leases
             and not self._private_copies
-            and not self._resources.retaining_rings
-            and not self._resources.closing_rings
-            and self._resources.creating_ring is None
+            and not self._bounce_busy
         ):
             _live_managers.discard(self)
 
@@ -2554,70 +1973,62 @@ class PinManager:
         self._drop_lifetime_root_if_empty_locked()
         return True
 
+    def _evict_one_private_copy(self) -> bool:
+        popped: _PrivateCopy | None = None
+        with self._lock:
+            for ptr, priv in self._private_copies.items():
+                if priv.leases == 0:
+                    popped = self._private_copies.pop(ptr)
+                    break
+            self._drop_lifetime_root_if_empty_locked()
+        if popped is None:
+            return False
+        popped.alloc.release()
+        return True
+
     def _allocate_demotion_slot(
         self,
         reg: _Registration,
-        alloc: ArenaAllocation,
-        host_epoch: int,
-        host_budget: int | None,
-        in_place: int,
+        priv_budget: int | None,
     ) -> ArenaAllocation | None:
         needed_2b = _page_rounded(reg.size)
-        if host_budget is not None:
-            bounce_bytes, _, _ = self._active_bounce_bytes_off_lock()
-            avail_2b = max(0, host_budget - (in_place + self._tier2a.stats.reserved_bytes + bounce_bytes))
-            if needed_2b > avail_2b or not self._evict_private_to_fit(max(0, avail_2b - needed_2b)):
-                return None
-            new_limit: int | None = avail_2b
-        else:
-            new_limit = None
-
-        with self._lock:
-            if self._host_budget_epoch != host_epoch:
-                return None
-        self._tier2b.max_bytes = new_limit
-        with self._lock:
-            if self._host_budget_epoch != host_epoch:
-                return None
-
-        priv_alloc = self._tier2b.allocate(
-            reg.size, head_pad=0, alignment=mmap.PAGESIZE, slab_hint_bytes=needed_2b
-        )
-        if priv_alloc is None:
+        if priv_budget is not None and needed_2b > priv_budget:
             return None
-        try:
-            priv_alloc.as_uint8_tensor().copy_(alloc.as_uint8_tensor())
-            return priv_alloc
-        except BaseException:
-            priv_alloc.release()
-            self._tier2b.trim_empty(0)
-            raise
+        while True:
+            priv_alloc = self._tier2b.allocate(
+                reg.size, head_pad=0, alignment=mmap.PAGESIZE, max_bytes=priv_budget
+            )
+            if priv_alloc is not None:
+                return priv_alloc
+            if not self._evict_one_private_copy():
+                return None
 
     def _demote_tier2a_copy(self, reg: _Registration) -> None:
-        """Demote one popped Tier 2a copy to Tier 2b if ``max_host_bytes`` allows, then release its 2a span."""
+        """Demote one popped Tier 2a copy to Tier 2b if ``max_private_bytes`` allows, then release its 2a span."""
         alloc = reg.copy
         assert alloc is not None
-        host_epoch: int | None = None
         priv_alloc: ArenaAllocation | None = None
+        attempted_2b = False
         try:
             if reg.retired:
                 return
             with self._lock:
-                host_epoch = self._host_budget_epoch
-                host_budget = self._max_host_bytes
-                in_place = self._in_place_pinned_bytes
-            if host_budget == 0:
+                priv_budget = self._max_private_bytes
+            if priv_budget == 0:
                 return
 
-            priv_alloc = self._allocate_demotion_slot(reg, alloc, host_epoch, host_budget, in_place)
+            attempted_2b = True
+            priv_alloc = self._allocate_demotion_slot(reg, priv_budget)
             if priv_alloc is None:
                 return
+            priv_alloc.as_uint8_tensor().copy_(alloc.as_uint8_tensor())
 
             with self._lock:
+                cur_priv_budget = self._max_private_bytes
                 if (
                     not reg.retired
-                    and self._host_budget_epoch == host_epoch
-                    and self._max_host_bytes != 0
+                    and cur_priv_budget != 0
+                    and (cur_priv_budget is None or _page_rounded(reg.size) <= cur_priv_budget)
                     and reg.pointer not in self._registrations
                     and reg.pointer not in self._private_copies
                 ):
@@ -2630,8 +2041,6 @@ class PinManager:
                         tracker=reg.tracker,
                     )
                     self._private_copies.move_to_end(reg.pointer)
-                    self._host_budget_epoch += 1
-                    host_epoch = self._host_budget_epoch
                     _live_managers.add(self)
                     priv_alloc = None
         finally:
@@ -2645,56 +2054,23 @@ class PinManager:
                         self._tier2b.trim_empty(0)
             finally:
                 alloc.release()
-            if host_epoch is not None:
-                with self._lock:
-                    epoch_changed = self._host_budget_epoch != host_epoch
-                if epoch_changed:
-                    self._enforce_host_budget()
+        if attempted_2b:
+            with self._lock:
+                cur_priv_budget = self._max_private_bytes
+            if cur_priv_budget is not None and self._tier2b.reserved_bytes > cur_priv_budget:
+                self._evict_private_to_fit(cur_priv_budget)
 
     def _evict_private_to_fit(self, target_2b_reserved: int) -> bool:
         """Evict LRU idle Tier 2b entries and trim empty Tier 2b slabs down to ``target_2b_reserved``."""
         while True:
-            self._tier2b.trim_empty(target_2b_reserved)
-            if self._tier2b.stats.reserved_bytes <= target_2b_reserved:
+            with self._lock:
+                cur_priv = self._max_private_bytes
+            effective = target_2b_reserved if cur_priv is None else min(target_2b_reserved, cur_priv)
+            self._tier2b.trim_empty(effective)
+            if self._tier2b.reserved_bytes <= effective:
                 return True
-            popped: _PrivateCopy | None = None
-            with self._lock:
-                for ptr, priv in self._private_copies.items():
-                    if priv.leases == 0:
-                        popped = self._private_copies.pop(ptr)
-                        break
-                self._drop_lifetime_root_if_empty_locked()
-            if popped is None:
+            if not self._evict_one_private_copy():
                 return False
-            popped.alloc.release()
-
-    def _enforce_host_budget(self) -> None:
-        while True:
-            with self._lock:
-                epoch = self._host_budget_epoch
-                host_budget = self._max_host_bytes
-                in_place = self._in_place_pinned_bytes
-            if host_budget is None:
-                self._tier2b.max_bytes = None
-            else:
-                tier2a_bytes = self._tier2a.stats.reserved_bytes
-                bounce_bytes, _, _ = self._active_bounce_bytes_off_lock()
-                avail_2b = max(0, host_budget - (in_place + tier2a_bytes + bounce_bytes))
-                self._tier2b.max_bytes = avail_2b
-                self._evict_private_to_fit(avail_2b)
-                with self._lock:
-                    if self._host_budget_epoch != epoch:
-                        continue
-                    cur_in_place = self._in_place_pinned_bytes
-                cur_tier2a = self._tier2a.stats.reserved_bytes
-                cur_bounce, _, _ = self._active_bounce_bytes_off_lock()
-                cur_avail = max(0, host_budget - (cur_in_place + cur_tier2a + cur_bounce))
-                if cur_avail != avail_2b:
-                    self._tier2b.max_bytes = cur_avail
-                    self._evict_private_to_fit(cur_avail)
-            with self._lock:
-                if self._host_budget_epoch == epoch:
-                    return
 
     def _pop_next_idle_locked(
         self, *, protected: set[int], unreleasable: set[int]
@@ -2715,6 +2091,7 @@ class PinManager:
             del self._registrations[ptr]
             self._starts.remove(ptr)
             self._idle.pop(ptr, None)
+            self._drop_lifetime_root_if_empty_locked()
             return False, reg
         return False, None
 
@@ -2729,15 +2106,18 @@ class PinManager:
         unreleasable: set[int] = set()
         progress = False
         while True:
-            bounce_bytes, _, _ = self._active_bounce_bytes_off_lock()
-            in_place = self._in_place_pinned_bytes_atomic()
-            target_2a = max(0, target_pinned - in_place - bounce_bytes)
-            before_2a = self._tier2a.stats.reserved_bytes
+            bounce_bytes = self._active_bounce_bytes_off_lock()[0]
+            with self._lock:
+                in_place = self._in_place_pinned_bytes
+                cur_budget = self._max_pinned_bytes
+            effective_target = target_pinned if cur_budget is None else min(target_pinned, cur_budget)
+            target_2a = max(0, effective_target - in_place - bounce_bytes)
+            before_2a = self._tier2a.reserved_bytes
             self._tier2a.trim_empty(target_2a)
-            after_2a = self._tier2a.stats.reserved_bytes
+            after_2a = self._tier2a.reserved_bytes
             if after_2a < before_2a:
                 progress = True
-            if in_place + after_2a + bounce_bytes <= target_pinned:
+            if in_place + after_2a + bounce_bytes <= effective_target:
                 return True
 
             with self._lock:
@@ -2751,7 +2131,7 @@ class PinManager:
                 progress = True
                 self._demote_tier2a_copy(popped_2a)
                 continue
-            if close_bounce_last and self._close_idle_bounce_ring_if_present():
+            if close_bounce_last and self._close_bounce_ring(wait_for_users=False)[0]:
                 progress = True
                 continue
             return progress
@@ -2770,18 +2150,20 @@ class PinManager:
             self._demote_tier2a_copy(popped_2a)
             return True
         if avail_2a is not None:
-            before = self._tier2a.stats.reserved_bytes
+            before = self._tier2a.reserved_bytes
             self._tier2a.trim_empty(avail_2a)
-            if self._tier2a.stats.reserved_bytes < before:
+            if self._tier2a.reserved_bytes < before:
                 return True
         return False
 
-    def _evict_idle_for_runtime_retry(self, target_bytes: int, *, protected: set[int]) -> bool:
+    def _evict_idle_for_runtime_retry(
+        self, target_bytes: int, *, protected: set[int], close_bounce: bool = True
+    ) -> bool:
         """Evict an LRU batch and unregister empty Tier 2a slabs before retrying runtime capacity."""
         unreleasable: set[int] = set()
         before_total = (
             self._in_place_pinned_bytes_atomic()
-            + self._tier2a.stats.reserved_bytes
+            + self._tier2a.reserved_bytes
             + self._active_bounce_bytes_off_lock()[0]
         )
 
@@ -2789,7 +2171,7 @@ class PinManager:
             self._tier2a.trim_empty(0)
             cur_total = (
                 self._in_place_pinned_bytes_atomic()
-                + self._tier2a.stats.reserved_bytes
+                + self._tier2a.reserved_bytes
                 + self._active_bounce_bytes_off_lock()[0]
             )
             if before_total - cur_total >= target_bytes:
@@ -2804,429 +2186,244 @@ class PinManager:
             if popped_2a is not None:
                 self._demote_tier2a_copy(popped_2a)
                 continue
-            if self._close_idle_bounce_ring_if_present():
+            if close_bounce and self._close_bounce_ring(wait_for_users=False)[0]:
                 continue
             self._tier2a.trim_empty(0)
             cur_total = (
                 self._in_place_pinned_bytes_atomic()
-                + self._tier2a.stats.reserved_bytes
+                + self._tier2a.reserved_bytes
                 + self._active_bounce_bytes_off_lock()[0]
             )
             return cur_total < before_total
 
     def _enforce_pin_budget(self) -> None:
-        while True:
-            with self._lock:
-                epoch = self._pin_budget_epoch
-                budget = self._max_pinned_bytes
-                in_place = self._in_place_pinned_bytes
-            if budget is None:
-                self._tier2a.max_bytes = None
-            else:
-                desired_bounce = self._desired_bounce_bytes(budget) or 0
-                if budget == 0 or self._active_bounce_bytes_off_lock()[0] > desired_bounce:
-                    self._close_idle_bounce_ring_if_present()
-                bounce_bytes, _, _ = self._active_bounce_bytes_off_lock()
-                if in_place + self._tier2a.stats.reserved_bytes + bounce_bytes > budget:
-                    self._evict_idle_for_budget(budget, protected=set(), close_bounce_last=True)
-                with self._lock:
-                    if self._pin_budget_epoch != epoch:
-                        continue
-                    cur_in_place = self._in_place_pinned_bytes
-                self._tier2a.max_bytes = max(
-                    0, budget - cur_in_place - self._active_bounce_bytes_off_lock()[0]
-                )
-            with self._lock:
-                if self._pin_budget_epoch == epoch:
-                    break
-        self._enforce_host_budget()
+        with self._lock:
+            budget = self._max_pinned_bytes
+            in_place = self._in_place_pinned_bytes
+        if budget is None:
+            return
+        if self._fixed_bounce_bytes(budget) == 0:
+            self._close_bounce_ring(wait_for_users=False)
+        bounce_bytes = self._active_bounce_bytes_off_lock()[0]
+        if in_place + self._tier2a.reserved_bytes + bounce_bytes > budget:
+            self._evict_idle_for_budget(budget, protected=set(), close_bounce_last=True)
+
+    def _enforce_budgets_if_exceeded(self) -> None:
+        with self._lock:
+            budget = self._max_pinned_bytes
+            priv_budget = self._max_private_bytes
+            in_place = self._in_place_pinned_bytes
+        if budget is not None and (
+            in_place + self._tier2a.reserved_bytes + self._active_bounce_bytes_off_lock()[0] > budget
+        ):
+            self._enforce_pin_budget()
+        if priv_budget is not None and self._tier2b.reserved_bytes > priv_budget:
+            self._evict_private_to_fit(priv_budget)
 
     def _in_place_pinned_bytes_atomic(self) -> int:
         with self._lock:
             return self._in_place_pinned_bytes
 
-    def _close_idle_bounce_ring_if_present(self) -> bool:
-        with self._lock:
-            if self._bounce_creating or self._bounce_closing:
-                return False
-            has_idle_active = self._resources.bounce_ring is not None and self._bounce_users == 0
-            has_retained = bool(self._resources.retaining_rings)
-            if not has_idle_active and not has_retained:
-                return False
-        closed, _failed = self._close_bounce_rings(wait_for_users=False)
-        return closed > 0
-
     # ------------------------------------------------------------------
     # Bounce ring lifecycle and CUDA unpinned streaming
     # ------------------------------------------------------------------
 
-    @staticmethod
-    def _is_standard_strided(tensor: object) -> bool:
-        return isinstance(tensor, torch.Tensor) and type(tensor) in (
-            torch.Tensor,
-            torch.nn.Parameter,
-        ) and tensor.layout is torch.strided
-
     def _is_bounce_transfer_eligible(
         self, destination: torch.Tensor, source: torch.Tensor
     ) -> bool:
-        return (
-            self._is_standard_strided(destination)
-            and self._is_standard_strided(source)
-            and not destination.requires_grad
-            and not source.requires_grad
-            and destination.device.type == "cuda"
-            and source.device.type == "cpu"
-            and destination.shape == source.shape
-            and destination.dtype is source.dtype
-            and destination.is_contiguous()
-            and source.is_contiguous()
-            and not destination.is_conj()
-            and not destination.is_neg()
-            and not source.is_conj()
-            and not source.is_neg()
-            and source.nbytes > 0
-            and source.nbytes >= self._min_bounce_bytes
+        return is_bounce_transfer_eligible(
+            destination, source, min_bounce_bytes=self._min_bounce_bytes
         )
 
-    def _clear_bounce_creating(self) -> None:
-        with self._lock:
-            if self._bounce_creating:
-                self._bounce_creating = False
-                self._bounce_cv.notify_all()
+    def _discard_bounce_ring(self, ring: PinnedBounceRing) -> bool:
+        unreg_failed = False
+        try:
+            try:
+                ring.close()
+            except Exception as error:
+                unreg_failed = True
+                logger.warning(
+                    "Failed to release PinnedBounceRing registration; retaining region: %s",
+                    str(error),
+                )
+        finally:
+            reg_fails = ring.registration_failures
+            unreg_fails = ring.unregistration_failures
+            with self._lock:
+                self._retired_bounce_reg_failures += reg_fails
+                self._retired_bounce_unreg_failures += unreg_fails
+                self._drop_lifetime_root_if_empty_locked()
+        return unreg_failed
 
-    def _release_bounce_user(self) -> None:
-        ring_to_check: PinnedBounceRing | None = None
+    def _close_bounce_ring(
+        self,
+        *,
+        wait_for_users: bool,
+        expected_ring: PinnedBounceRing | None = None,
+    ) -> tuple[bool, bool]:
+        with self._lock:
+            while self._bounce_busy or (wait_for_users and self._bounce_users > 0):
+                ring = self._resources.bounce_ring
+                if (expected_ring is not None and ring is not expected_ring) or (
+                    not wait_for_users and ring is None
+                ):
+                    return False, False
+                self._bounce_cv.wait()
+            ring = self._resources.bounce_ring
+            if (
+                ring is None
+                or self._bounce_users > 0
+                or (expected_ring is not None and ring is not expected_ring)
+            ):
+                return False, False
+            self._resources.bounce_ring = None
+            self._bounce_busy = True
+
+        unreg_failed = False
+        try:
+            unreg_failed = self._discard_bounce_ring(ring)
+        finally:
+            with self._lock:
+                self._bounce_busy = False
+                self._bounce_cv.notify_all()
+                self._drop_lifetime_root_if_empty_locked()
+        return True, unreg_failed
+
+    def _release_bounce_user(self, ring: PinnedBounceRing) -> None:
+        is_last_on_ring = False
         budget: int | None = None
-        bounce_cfg: int | None = None
         in_place = 0
         with self._lock:
             self._bounce_users -= 1
             if self._bounce_users == 0:
                 self._bounce_cv.notify_all()
-                ring_to_check = self._resources.bounce_ring
-                budget = self._max_pinned_bytes
-                bounce_cfg = self._bounce_bytes_config
-                in_place = self._in_place_pinned_bytes
+                if self._resources.bounce_ring is ring:
+                    is_last_on_ring = True
+                    budget = self._max_pinned_bytes
+                    in_place = self._in_place_pinned_bytes
             self._drop_lifetime_root_if_empty_locked()
-        if ring_to_check is None:
+        if not is_last_on_ring:
             return
-        if bounce_cfg == 0:
-            self._close_idle_bounce_ring_if_present()
-        if budget is None:
+        if self._fixed_bounce_bytes(budget) == 0 or not ring.is_initialized:
+            self._close_bounce_ring(wait_for_users=False, expected_ring=ring)
             return
-        if budget == 0:
-            self._enforce_pin_budget()
-            return
-        total_bounce = self._active_bounce_bytes_off_lock()[0]
-        desired = self._desired_bounce_bytes(budget) or 0
-        if (
-            total_bounce > desired
-            or in_place + self._tier2a.stats.reserved_bytes + total_bounce > budget
-        ):
-            self._enforce_pin_budget()
+        if budget is not None:
+            total_bounce = self._active_bounce_bytes_off_lock()[0]
+            if in_place + self._tier2a.reserved_bytes + total_bounce > budget:
+                self._enforce_pin_budget()
+
+    def _bounce_ring_fits_budget(self, ring_bytes: int) -> bool:
+        for should_evict in (True, False):
+            with self._lock:
+                budget = self._max_pinned_bytes
+                in_place = self._in_place_pinned_bytes
+            if self._fixed_bounce_bytes(budget) == 0:
+                return False
+            if budget is None or in_place + self._tier2a.reserved_bytes + ring_bytes <= budget:
+                return True
+            if should_evict:
+                self._evict_idle_for_budget(
+                    max(0, budget - ring_bytes), protected=set(), close_bounce_last=False
+                )
+        return False
+
+    def _initialize_bounce_ring_with_retry(self, ring_bytes: int) -> tuple[PinnedBounceRing, bool]:
+        ring = PinnedBounceRing(
+            slot_bytes=self._bounce_slot_bytes,
+            num_slots=self._bounce_slots,
+            min_bounce_bytes=self._min_bounce_bytes,
+            backend=self._backend,
+        )
+        try:
+            ok = ring.initialize()
+            if (
+                not ok
+                and ring.registration_failures > 0
+                and not ring.is_disabled
+                and self._evict_idle_for_runtime_retry(ring_bytes, protected=set(), close_bounce=False)
+            ):
+                ok = ring.initialize()
+            return ring, ok
+        except BaseException:
+            self._discard_bounce_ring(ring)
+            raise
+
+    def _create_bounce_ring_if_fits(self) -> PinnedBounceRing | None:
+        ring_bytes = self._bounce_slots * self._bounce_slot_bytes
+        if not self._bounce_ring_fits_budget(ring_bytes):
+            return None
+        ring, ok = self._initialize_bounce_ring_with_retry(ring_bytes)
+        success = False
+        try:
+            if ok and self._bounce_ring_fits_budget(ring.reserved_bytes):
+                success = True
+                return ring
+            return None
+        finally:
+            if not success:
+                self._discard_bounce_ring(ring)
+
+    def _claim_bounce_slot(self) -> tuple[str, PinnedBounceRing | None]:
+        with self._lock:
+            while self._bounce_busy:
+                self._bounce_cv.wait()
+            if self._fixed_bounce_bytes(self._max_pinned_bytes) == 0:
+                return "disabled", None
+            existing = self._resources.bounce_ring
+            if existing is not None:
+                self._bounce_users += 1
+                return "ready", existing
+            self._bounce_busy = True
+            return "create", None
+
+    def _rollback_unpublished_bounce_ring(self, created: PinnedBounceRing | None) -> None:
+        try:
+            if created is not None:
+                with self._lock:
+                    if self._resources.bounce_ring is created:
+                        self._resources.bounce_ring = None
+                        self._bounce_users = max(0, self._bounce_users - 1)
+                self._discard_bounce_ring(created)
+        finally:
+            with self._lock:
+                self._bounce_busy = False
+                self._bounce_cv.notify_all()
+                self._drop_lifetime_root_if_empty_locked()
 
     @contextmanager
     def _use_bounce_ring(self) -> Generator[PinnedBounceRing | None]:
         created_by_self = False
-        while True:
-            should_create = False
-            with self._lock:
-                while self._bounce_creating or self._bounce_closing:
-                    self._bounce_cv.wait()
-                if self._max_pinned_bytes == 0 or self._bounce_bytes_config == 0:
-                    yield None
-                    return
-                ring = self._resources.bounce_ring
-                if ring is not None:
-                    self._bounce_users += 1
-                    break
-                if self._desired_bounce_bytes(self._max_pinned_bytes) == 0:
-                    yield None
-                    return
-                self._bounce_creating = True
-                should_create = True
-
-            if should_create:
-                ring = self._create_and_publish_bounce_ring()
+        ring: PinnedBounceRing | None = None
+        try:
+            status, existing = self._claim_bounce_slot()
+            if status == "disabled":
+                yield None
+                return
+            if status == "ready":
+                ring = existing
+            else:
+                created: PinnedBounceRing | None = None
+                try:
+                    created = self._create_bounce_ring_if_fits()
+                    if created is not None:
+                        with self._lock:
+                            if self._fixed_bounce_bytes(self._max_pinned_bytes) != 0:
+                                self._resources.bounce_ring = created
+                                self._bounce_users += 1
+                                ring = created
+                                created_by_self = True
+                finally:
+                    self._rollback_unpublished_bounce_ring(created if ring is None else None)
                 if ring is None:
                     yield None
                     return
-                created_by_self = True
-                break
 
-        try:
             if created_by_self:
                 self._enforce_pin_budget()
             yield ring
         finally:
-            self._release_bounce_user()
-
-    def _cleanup_failed_ring(self, ring: PinnedBounceRing, *, track_creating: bool) -> None:
-        with self._lock:
-            if track_creating and self._resources.creating_ring is ring:
-                self._resources.creating_ring = None
-            self._resources.closing_rings.append(ring)
-        reg_fails = 0
-        unreg_fails = 0
-        retained = False
-        try:
-            ring.close()
-            reg_fails = ring.registration_failures
-            unreg_fails = ring.unregistration_failures
-        except BaseException as error:
-            retained = True
-            if not isinstance(error, Exception):
-                raise
-            reg_fails = ring.registration_failures
-            unreg_fails = ring.unregistration_failures
-            logger.warning(
-                "Failed to release PinnedBounceRing registration; retaining ring: %s",
-                str(error),
-            )
-        finally:
-            with self._lock:
-                with contextlib.suppress(ValueError):
-                    self._resources.closing_rings.remove(ring)
-                if retained:
-                    self._resources.retaining_rings.append(ring)
-                    _live_managers.add(self)
-                else:
-                    self._retired_bounce_reg_failures += reg_fails
-                    self._retired_bounce_unreg_failures += unreg_fails
-                self._drop_lifetime_root_if_empty_locked()
-
-    def _compute_bounce_target_bytes(self) -> tuple[bool, int | None]:
-        for can_evict in (True, False):
-            existing_bounce = self._active_bounce_bytes_off_lock()[0]
-            private_bytes = self._tier2b.stats.reserved_bytes
-            with self._lock:
-                budget = self._max_pinned_bytes
-                host_budget = self._max_host_bytes
-                in_place = self._in_place_pinned_bytes
-            desired = self._desired_bounce_bytes(budget)
-            desired_new = (
-                None
-                if desired is None
-                else _align_down(max(0, desired - existing_bounce), mmap.PAGESIZE)
-            )
-            if desired == 0 or (desired_new is not None and desired_new < _MIN_BOUNCE_SLOT_BYTES):
-                return False, None
-            combined_budget, host_capped = self._apply_host_ceiling(budget, host_budget, private_bytes)
-            if combined_budget is None:
-                return True, desired_new
-            want = DEFAULT_BOUNCE_SLOTS * self._bounce_slot_bytes if desired_new is None else desired_new
-            tier2a_reserved = self._tier2a.stats.reserved_bytes
-            needed_pinned = in_place + tier2a_reserved + existing_bounce + want
-            if can_evict and needed_pinned > combined_budget:
-                if host_capped and self._reserve_host_headroom_for_pinned(host_budget, needed_pinned):
-                    combined_budget, _ = self._apply_host_ceiling(
-                        budget, host_budget, self._tier2b.stats.reserved_bytes
-                    )
-                if combined_budget is not None and needed_pinned > combined_budget:
-                    self._evict_idle_for_budget(
-                        max(0, combined_budget - want), protected=set(), close_bounce_last=False
-                    )
-                continue
-            headroom = _align_down(
-                max(0, combined_budget - in_place - tier2a_reserved - existing_bounce),
-                mmap.PAGESIZE,
-            )
-            target_bytes = min(want, headroom)
-            return (True, target_bytes) if target_bytes >= _MIN_BOUNCE_SLOT_BYTES else (False, None)
-        return False, None
-
-    def _create_bounce_ring(self, *, track_creating: bool = False) -> PinnedBounceRing | None:
-        ok_to_create, target_bytes = self._compute_bounce_target_bytes()
-        if not ok_to_create:
-            return None
-
-        ring = PinnedBounceRing(
-            slot_bytes=self._bounce_slot_bytes,
-            num_slots=DEFAULT_BOUNCE_SLOTS,
-            min_bounce_bytes=self._min_bounce_bytes,
-            max_bytes=target_bytes,
-            backend=self._backend,
-        )
-        if track_creating:
-            with self._lock:
-                self._resources.creating_ring = ring
-                self._host_budget_epoch += 1
-        try:
-            ok = ring._ensure_initialized()
-            if not ok and ring.registration_failures > 0:
-                geom = ring._compute_geometry()
-                retry_target = geom[0] * geom[1] if geom is not None else _MIN_BOUNCE_SLOT_BYTES
-                if self._evict_idle_for_runtime_retry(retry_target, protected=set()):
-                    ok = ring._ensure_initialized()
-        except BaseException:
-            self._cleanup_failed_ring(ring, track_creating=track_creating)
-            raise
-
-        if not ok:
-            self._cleanup_failed_ring(ring, track_creating=track_creating)
-            return None
-        return ring
-
-    def _publish_bounce_ring_locked(self, ring: PinnedBounceRing) -> PinnedBounceRing:
-        self._resources.creating_ring = None
-        self._resources.bounce_ring = ring
-        self._bounce_users += 1
-        self._bounce_creating = False
-        self._pin_budget_epoch += 1
-        self._host_budget_epoch += 1
-        _live_managers.add(self)
-        self._bounce_cv.notify_all()
-        return ring
-
-    def _release_bounce_publishing(self) -> None:
-        with self._lock:
-            if self._bounce_publishing:
-                self._bounce_publishing = False
-                self._bounce_cv.notify_all()
-
-    def _try_evict_before_bounce_publish(self, cur_budget: int) -> bool:
-        self._release_bounce_publishing()
-        return self._evict_idle_for_budget(cur_budget, protected=set(), close_bounce_last=False)
-
-    def _await_bounce_publish_gate_locked(
-        self, ring: PinnedBounceRing
-    ) -> tuple[str, tuple[int, int, int | None, int | None, int] | None]:
-        while self._pin_reserving > 0:
-            self._bounce_cv.wait()
-        cur_epoch = self._pin_budget_epoch
-        cur_host_epoch = self._host_budget_epoch
-        cur_budget = self._max_pinned_bytes
-        cur_host_budget = self._max_host_bytes
-        if cur_budget == 0 or self._bounce_bytes_config == 0:
-            return "abort", None
-        if cur_budget is None and (
-            cur_host_budget is None or cur_host_budget == 0 or not self._private_copies
-        ):
-            self._publish_bounce_ring_locked(ring)
-            return "published", None
-        self._bounce_publishing = True
-        return "check", (cur_epoch, cur_host_epoch, cur_budget, cur_host_budget, self._in_place_pinned_bytes)
-
-    def _publish_loop(self, ring: PinnedBounceRing, touched_limit: list[bool]) -> bool:
-        ring_bytes = ring.reserved_bytes
-        while True:
-            with self._lock:
-                status, gate = self._await_bounce_publish_gate_locked(ring)
-            if status == "abort":
-                return False
-            if status == "published":
-                return True
-            assert gate is not None
-            cur_epoch, cur_host_epoch, cur_budget, cur_host_budget, cur_in_place = gate
-
-            try:
-                if cur_budget is not None and ring_bytes > (self._desired_bounce_bytes(cur_budget) or 0):
-                    return False
-                total_bounce, _, _ = self._active_bounce_bytes_off_lock()
-                private_bytes = self._tier2b.stats.reserved_bytes
-                combined_budget, host_capped = self._apply_host_ceiling(
-                    cur_budget, cur_host_budget, private_bytes
-                )
-                required = cur_in_place + self._tier2a.stats.reserved_bytes + total_bounce
-                if combined_budget is not None and required > combined_budget:
-                    if host_capped:
-                        self._release_bounce_publishing()
-                        if self._reserve_host_headroom_for_pinned(cur_host_budget, required):
-                            continue
-                    if self._try_evict_before_bounce_publish(combined_budget):
-                        continue
-                    return False
-
-                if combined_budget is not None:
-                    self._tier2a.max_bytes = max(0, combined_budget - cur_in_place - total_bounce)
-                    touched_limit[0] = True
-                after_tier2a = self._tier2a.stats.reserved_bytes
-                with self._lock:
-                    self._bounce_publishing = False
-                    if (
-                        self._pin_budget_epoch == cur_epoch
-                        and self._host_budget_epoch == cur_host_epoch
-                        and self._in_place_pinned_bytes == cur_in_place
-                        and (
-                            combined_budget is None
-                            or self._in_place_pinned_bytes + after_tier2a + total_bounce <= combined_budget
-                        )
-                    ):
-                        self._publish_bounce_ring_locked(ring)
-                        return True
-                    self._bounce_cv.notify_all()
-            finally:
-                self._release_bounce_publishing()
-
-    def _create_and_publish_bounce_ring(self) -> PinnedBounceRing | None:
-        ring: PinnedBounceRing | None = None
-        published = False
-        touched_limit = [False]
-        try:
-            ring = self._create_bounce_ring(track_creating=True)
-            if ring is None:
-                return None
-            published = self._publish_loop(ring, touched_limit)
-            return ring if published else None
-        finally:
-            if not published:
-                if ring is not None:
-                    self._cleanup_failed_ring(ring, track_creating=True)
-                self._clear_bounce_creating()
-                if touched_limit[0]:
-                    self._enforce_pin_budget()
-
-    def _close_bounce_rings(self, *, wait_for_users: bool) -> tuple[int, int]:
-        with self._lock:
-            while self._bounce_creating or self._bounce_closing or (wait_for_users and self._bounce_users > 0):
-                self._bounce_cv.wait()
-            rings: list[PinnedBounceRing] = list(self._resources.retaining_rings)
-            self._resources.retaining_rings.clear()
-            if self._resources.bounce_ring is not None and self._bounce_users == 0:
-                rings.append(self._resources.bounce_ring)
-                self._resources.bounce_ring = None
-            if not rings:
-                return 0, 0
-            self._resources.closing_rings.extend(rings)
-            self._bounce_closing = True
-
-        closed = 0
-        failed = 0
-        try:
-            for ring in rings:
-                try:
-                    ring.close()
-                except Exception as error:
-                    failed += 1
-                    logger.warning(
-                        "Failed to release PinnedBounceRing registration; retaining ring: %s",
-                        str(error),
-                    )
-                    with self._lock:
-                        with contextlib.suppress(ValueError):
-                            self._resources.closing_rings.remove(ring)
-                        self._resources.retaining_rings.append(ring)
-                        _live_managers.add(self)
-                else:
-                    reg_fails = ring.registration_failures
-                    unreg_fails = ring.unregistration_failures
-                    closed += 1
-                    with self._lock:
-                        with contextlib.suppress(ValueError):
-                            self._resources.closing_rings.remove(ring)
-                        self._retired_bounce_reg_failures += reg_fails
-                        self._retired_bounce_unreg_failures += unreg_fails
-        finally:
-            with self._lock:
-                if self._resources.closing_rings:
-                    self._resources.retaining_rings.extend(self._resources.closing_rings)
-                    self._resources.closing_rings.clear()
-                    _live_managers.add(self)
-                self._bounce_closing = False
-                self._bounce_cv.notify_all()
-                self._drop_lifetime_root_if_empty_locked()
-        return closed, failed
+            if ring is not None:
+                self._release_bounce_user(ring)
 
     def _transfer_unpinned_cuda(
         self,
@@ -3260,9 +2457,9 @@ class PinManager:
             return used
 
 # Registrations must outlive Python references to a manager. This root
-# retains managers with live registrations, private copies, retained bounce
-# rings, or leases; idle owners remain weak so dropping the last owner
-# retires its entry and releases empty slabs.
+# retains managers with live registrations, private copies, or leases; idle
+# owners remain weak so dropping the last owner retires its entry and
+# releases empty slabs.
 _live_managers: set[PinManager] = set()
 
 host_pin_manager = PinManager()

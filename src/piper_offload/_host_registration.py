@@ -8,12 +8,12 @@ are cleared without swallowing errors from earlier GPU work.
 
 import ctypes
 import logging
+import threading
 from collections.abc import Callable
 from ctypes.util import dllist
 from dataclasses import dataclass
-from functools import cached_property
 from pathlib import Path
-from typing import Protocol, cast
+from typing import Protocol, cast, overload
 
 import torch
 
@@ -99,6 +99,40 @@ def _load_runtime() -> _Runtime | None:
     )
 
 
+class _CachedRuntimeDescriptor:
+    """Thread-safe non-data descriptor matching ``functools.cached_property``."""
+
+    def __init__(self, func: Callable[[RuntimeHostRegistration], _Runtime | None]) -> None:
+        self._func = func
+        self._attr = func.__name__
+        self._lock = threading.Lock()
+
+    @overload
+    def __get__(
+        self, instance: None, owner: type[RuntimeHostRegistration]
+    ) -> _CachedRuntimeDescriptor: ...
+
+    @overload
+    def __get__(
+        self, instance: RuntimeHostRegistration, owner: type[RuntimeHostRegistration]
+    ) -> _Runtime | None: ...
+
+    def __get__(
+        self,
+        instance: RuntimeHostRegistration | None,
+        owner: type[RuntimeHostRegistration],
+    ) -> _Runtime | _CachedRuntimeDescriptor | None:
+        if instance is None:
+            return self
+        cache = instance.__dict__
+        if self._attr in cache:
+            return cast(_Runtime | None, cache[self._attr])
+        with self._lock:
+            if self._attr not in cache:
+                cache[self._attr] = self._func(instance)
+            return cast(_Runtime | None, cache[self._attr])
+
+
 class RuntimeHostRegistration:
     """Lazy CUDA/HIP backend with portable registration and error isolation.
 
@@ -109,7 +143,7 @@ class RuntimeHostRegistration:
     and coverage cannot be assumed to match our requested storage.
     """
 
-    @cached_property
+    @_CachedRuntimeDescriptor
     def _runtime(self) -> _Runtime | None:
         return _load_runtime()
 

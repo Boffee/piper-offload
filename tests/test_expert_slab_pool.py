@@ -868,7 +868,7 @@ def test_cuda_mapped_checkpoint_bypass_and_decode_pinning(tmp_path: Path) -> Non
         },
     )
     schema = SlotSchema({"up": 256, "down": 128}, {"scale": (torch.float32, (4,))})
-    pin_mgr = PinManager(max_pinned_bytes=64 * 1024 * 1024, max_host_bytes=64 * 1024 * 1024)
+    pin_mgr = PinManager(max_pinned_bytes=64 * 1024 * 1024, max_private_bytes=0)
     try:
         with MappedCheckpoint(ckpt_path) as ckpt:
             experts = [
@@ -938,7 +938,7 @@ def _assert_gpu_gathered_experts(
 @CUDA
 def test_cuda_non_default_stream_prefetch_overlap_and_d2d() -> None:
     device = torch.device("cuda")
-    pin_mgr = PinManager(max_pinned_bytes=64 * 1024 * 1024, max_host_bytes=64 * 1024 * 1024)
+    pin_mgr = PinManager(max_pinned_bytes=64 * 1024 * 1024, max_private_bytes=0)
     budget = VramBudget(16 * 1024 * 1024)
     schema = SlotSchema({"up": 512, "down": 256}, {"scale": (torch.float32, (16,))})
     experts = [
@@ -1002,7 +1002,7 @@ def test_cuda_non_default_stream_prefetch_overlap_and_d2d() -> None:
 @CUDA
 def test_cuda_zero_sync_all_resident_fast_path() -> None:
     device = torch.device("cuda")
-    pin_mgr = PinManager(max_pinned_bytes=64 * 1024 * 1024, max_host_bytes=64 * 1024 * 1024)
+    pin_mgr = PinManager(max_pinned_bytes=64 * 1024 * 1024, max_private_bytes=0)
     budget = VramBudget(16 * 1024 * 1024)
     schema = SlotSchema({"up": 512, "down": 256}, {"scale": (torch.float32, (16,))})
     experts = [_make_synthetic_expert(i, up_bytes=512, down_bytes=256, scale_len=16) for i in range(4)]
@@ -1095,7 +1095,7 @@ def test_cuda_variable_byte_trellis_moe_ffn_end_to_end() -> None:
             "down_row_widths": (torch.uint8, tuple(expert_dicts[0]["down_row_widths"].shape)),
         },
     )
-    pin_mgr = PinManager(max_pinned_bytes=64 * 1024 * 1024, max_host_bytes=64 * 1024 * 1024)
+    pin_mgr = PinManager(max_pinned_bytes=64 * 1024 * 1024, max_private_bytes=0)
     try:
         with (
             Uint8DualArena(4 * schema.drawer_bytes, device=device, alignment=256) as arena,
@@ -1174,7 +1174,7 @@ def test_cuda_expert_slab_pool_shares_arena_under_torch_compile_fullgraph(
     torch.compiler.reset()
     request.addfinalizer(torch.compiler.reset)
     device = torch.device("cuda")
-    pin_mgr = PinManager(max_pinned_bytes=64 * 1024 * 1024, max_host_bytes=64 * 1024 * 1024)
+    pin_mgr = PinManager(max_pinned_bytes=64 * 1024 * 1024, max_private_bytes=0)
     schema = SlotSchema({"up": 256, "down": 128}, {"scale": (torch.float32, (8,))})
     try:
         with (
@@ -1211,7 +1211,7 @@ def test_cuda_expert_slab_pool_shares_arena_under_torch_compile_fullgraph(
 @CUDA
 def test_cuda_wave_release_failure_retries_and_recovers(monkeypatch: pytest.MonkeyPatch) -> None:
     device = torch.device("cuda")
-    pin_mgr = PinManager(max_pinned_bytes=64 * 1024 * 1024, max_host_bytes=64 * 1024 * 1024)
+    pin_mgr = PinManager(max_pinned_bytes=64 * 1024 * 1024, max_private_bytes=0)
     budget = VramBudget(16 * 1024 * 1024)
     schema = SlotSchema({"up": 256, "down": 128}, {"scale": (torch.float32, (8,))})
     experts = [_make_synthetic_expert(i, up_bytes=256, down_bytes=128) for i in range(2)]
@@ -1266,7 +1266,7 @@ def test_cuda_wave_release_failure_retries_and_recovers(monkeypatch: pytest.Monk
 @CUDA
 def test_cuda_persistent_release_failure_closes_via_sync(monkeypatch: pytest.MonkeyPatch) -> None:
     device = torch.device("cuda")
-    pin_mgr = PinManager(max_pinned_bytes=64 * 1024 * 1024, max_host_bytes=64 * 1024 * 1024)
+    pin_mgr = PinManager(max_pinned_bytes=64 * 1024 * 1024, max_private_bytes=0)
     budget = VramBudget(16 * 1024 * 1024)
     schema = SlotSchema({"up": 256, "down": 128}, {"scale": (torch.float32, (8,))})
     experts = [_make_synthetic_expert(i, up_bytes=256, down_bytes=128) for i in range(2)]
@@ -1319,7 +1319,7 @@ def test_cuda_persistent_release_failure_closes_via_sync(monkeypatch: pytest.Mon
 @CUDA
 def test_cuda_record_stream_failure_recovery(monkeypatch: pytest.MonkeyPatch) -> None:
     device = torch.device("cuda")
-    pin_mgr = PinManager(max_pinned_bytes=64 * 1024 * 1024, max_host_bytes=64 * 1024 * 1024)
+    pin_mgr = PinManager(max_pinned_bytes=64 * 1024 * 1024, max_private_bytes=0)
     budget = VramBudget(16 * 1024 * 1024)
     schema = SlotSchema({"up": 256, "down": 128}, {"scale": (torch.float32, (8,))})
     experts = [_make_synthetic_expert(i, up_bytes=256, down_bytes=128) for i in range(2)]
@@ -1365,7 +1365,7 @@ def test_cuda_record_stream_failure_recovery(monkeypatch: pytest.MonkeyPatch) ->
 @CUDA
 def test_cuda_d2d_release_failure_recovery(monkeypatch: pytest.MonkeyPatch) -> None:
     device = torch.device("cuda")
-    pin_mgr = PinManager(max_pinned_bytes=64 * 1024 * 1024, max_host_bytes=64 * 1024 * 1024)
+    pin_mgr = PinManager(max_pinned_bytes=64 * 1024 * 1024, max_private_bytes=0)
     budget = VramBudget(16 * 1024 * 1024)
     schema = SlotSchema({"up": 256, "down": 128}, {"scale": (torch.float32, (8,))})
     experts = [_make_synthetic_expert(i, up_bytes=256, down_bytes=128) for i in range(4)]
@@ -1452,7 +1452,7 @@ def test_obtain_slot_waits_for_relocating_and_inflight_frees(
     from piper_offload.expert_slab_pool import _SlotPhase
 
     schema = SlotSchema({"up": 256, "down": 128}, {"scale": (torch.float32, (8,))})
-    pm = PinManager(max_pinned_bytes=16 * 1024 * 1024, max_host_bytes=16 * 1024 * 1024)
+    pm = PinManager(max_pinned_bytes=16 * 1024 * 1024, max_private_bytes=0)
     experts = [_make_synthetic_expert(i, up_bytes=256, down_bytes=128) for i in range(3)]
     try:
         with (
