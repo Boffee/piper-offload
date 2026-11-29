@@ -116,7 +116,7 @@ def _open_manifest_assert_no_handles(path: Path, monkeypatch: pytest.MonkeyPatch
         assert all(getattr(stream, "closed", False) for stream in wrapped_streams)
         for fd in set(opened_fds):
             if fd not in closed_fds:
-                with pytest.raises(OSError, match="Bad file descriptor") as exc_info:
+                with pytest.raises(OSError) as exc_info:  # noqa: PT011 - asserted via errno.EBADF
                     os.fstat(fd)
                 assert exc_info.value.errno == errno.EBADF
         return manifest

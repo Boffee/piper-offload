@@ -1447,8 +1447,9 @@ class TestDirectFileReaderFileRef:
             )
         assert not raw_closed
         assert len(opened_fd_holder) == 1
-        with pytest.raises(OSError, match="Bad file descriptor"):
+        with pytest.raises(OSError) as exc_info:  # noqa: PT011 - asserted via errno.EBADF
             os.fstat(opened_fd_holder[0])
+        assert exc_info.value.errno == errno.EBADF
 
     @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
     def test_bounce_ring_streams_fileref_slices_to_cuda(self, tmp_path: Path) -> None:
