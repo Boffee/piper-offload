@@ -104,9 +104,10 @@ handles every `piper_kernels.weights.QuantizedWeight` subclass uniformly via the
   `QuantizedEntry(wrapper_type, storage, metadata, logical_shape=None)`,
   `TrellisEntry(bitstreams, block_scales, scale, *, block_size, group_size, ...)`,
   and `GgufEntry` ([checkpoint.py](../src/piper_offload/checkpoint.py)) pass
-  `FileTensor` storage slots into `ModelStore.from_entries()` without reading or
-  reconstructing quantized tensors until activation or explicit CPU extraction
-  (file-backed `TrellisEntry.row_widths` are validated before GPU decode).
+  `FileTensor` storage slots into `ModelStore.from_entries()` and
+  `Adapter.from_entries()` without reading or reconstructing quantized tensors
+  until activation or explicit CPU extraction (file-backed
+  `TrellisEntry.row_widths` are validated before GPU decode).
 
 ## Load a GGUF checkpoint
 
@@ -217,15 +218,25 @@ bitstreams and per-rank re-packed via `shard_quantized_weight` on variable-row
 and arbitrary custom `QuantizedWeight` subclasses), empty,
 misaligned, or transposed quantized shards, and `DTensor`-incompatible tensor
 subclasses are rejected cleanly with `layout mismatch` during bind preflight.
-Non-canonical projected quantized
-shards (such as `Shard(1)` or non-contiguous swizzled 512-byte tile-grid slices)
-keep zero-copy host views under the single store allocation, report
-`requires_activation(param) == True` while resting on CPU (disallowing direct
-CPU execution and permanent `merge_adapter` updates; bound `ModelOffloader`
-shells also reject `merge_adapter` regardless of placement), allocate contiguous
-per-rank device buffers (expanding tile-grid scale views back to contiguous
-swizzled shapes) preserving block-pool compatibility across streaming refills
-on CUDA activation, and support active LoRA and dense adapter merges on CUDA for
+For handle-free `FileTensor` and `QuantizedEntry` sources, DTensor projection
+supports all-`Replicate` and contiguous `Shard(0)` placements (including
+variable-row `ConvRotTrellisTensor` `Shard(0)` by reading only the small
+`row_widths` vector at bind, plus contiguous `Shard(0)` dense deltas / LoRA `B`
+and rank-1 `Shard(1)` LoRA `A` `FileTensor` localization), keeping file-backed
+resting shell parameters on `meta`; non-contiguous `FileTensor` `Shard(dim > 0)`
+placements (and `GgufEntry` / `TrellisEntry` DTensor projections) are rejected
+cleanly with `layout mismatch` during bind preflight without reading weight
+payloads. For RAM-backed (and `MappedCheckpoint`) non-canonical projected
+quantized shards (such as `Shard(1)` or non-contiguous swizzled 512-byte
+tile-grid slices), host storage keeps zero-copy host views under the single
+store allocation (with variable-row `ConvRotTrellisTensor` `Shard(1)` repacking
+rank-local bitstreams), reports `requires_activation(param) == True` while
+resting on CPU (disallowing direct CPU execution and permanent `merge_adapter`
+updates; bound `ModelOffloader` shells also reject `merge_adapter` regardless
+of placement), allocates contiguous per-rank device buffers (expanding
+tile-grid scale views back to contiguous swizzled shapes) preserving block-pool
+compatibility across streaming refills
+on CUDA activation, and supports active LoRA and dense adapter merges on CUDA for
 merge-capable formats (`PiperNVFP4Tensor`, `ConvRotInt8Tensor`,
 `ConvRotNVFP4Tensor`); uniform `ConvRotTrellisTensor` `Shard(1)` remains
 non-mergeable (in `RowwiseParallel` layers, bias-free `nn.Linear` avoids PyTorch DTensor's

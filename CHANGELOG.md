@@ -20,13 +20,17 @@ All notable changes to Piper Offload are documented here. Versions follow the po
   scalars when present). `ModelStore.from_entries()` classifies parameters vs.
   buffers at `bind()`, keeps file-backed base weights as lightweight resting
   `meta` shells while preserving partial LoRAs and `ParameterValue` rejection
-  via `HostParam` availability checks, validates file-backed
-  `TrellisEntry.row_widths` before GPU decoding, and supports session-owned CPU
-  materialization with full rollback to resting `meta` on deactivation or
-  mid-install read errors. `Adapter.from_entries()` stages file-backed LoRA,
-  dense delta, and value updates for CUDA activation and permanent
-  `merge_adapter()` (including broadcasts onto resting-`meta` file-backed
-  bases). Also fixed `PinManager._transfer_uncached_file_tensor()` to honor
+  via `HostParam` availability checks, projects handle-free `FileTensor` and
+  `QuantizedEntry` weights onto all-`Replicate` and contiguous `Shard(0)`
+  `DTensor` shells without reading weight payloads at bind (including
+  variable-row `ConvRotTrellisTensor` `Shard(0)` via `row_widths`), validates
+  file-backed `TrellisEntry.row_widths` before GPU decoding, and supports
+  session-owned CPU materialization with full rollback to resting `meta` on
+  deactivation or mid-install read errors. `Adapter.from_entries()` stages
+  file-backed LoRA, dense delta, and value updates for CUDA activation
+  (including contiguous `Shard(0)` and rank-1 `Shard(1)` `DTensor` localization)
+  and permanent `merge_adapter()` (including broadcasts onto resting-`meta`
+  file-backed bases). Also fixed `PinManager._transfer_uncached_file_tensor()` to honor
   destination inference mode across buffered and staged fallback copies.
 - Added handle-free checkpoint ingestion primitives `FileRef`, `FileSlice`,
   `FileTensor`, `GgufEntry`, and `CheckpointManifest` (exported from top-level

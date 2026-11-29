@@ -158,10 +158,12 @@ update copy for every target head.
 
 Complete parameter values require **exact full-shape matching**. Built-in
 quantized and DTensor merge paths currently require exact full-shape updates,
-and `FileTensor` factors or dense deltas support `Replicate()` DTensors while
-sharded `DTensor` (`Shard(dim)`) localization currently raises
-`NotImplementedError`; custom tensor adapters can explicitly opt into broadcast
-merges. See [formats](formats.md).
+and `FileTensor` factors or dense deltas support `Replicate()`, contiguous
+`Shard(0)` (plus rank-1 `Shard(1)` `lora_A` and single-row `(1, cols)`
+`Shard(1)` dense deltas) DTensors while non-contiguous sharded `DTensor`
+localization (such as `Shard(1)` with rank > 1 or multi-row dense deltas)
+currently raises `NotImplementedError`; custom tensor adapters can explicitly
+opt into broadcast merges. See [formats](formats.md).
 
 ## Accumulation and rounding
 

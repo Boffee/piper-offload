@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING, Any, cast
 import torch
 from torch import nn
 
-from .file_tensor import FileSlice, FileTensor
+from .file_tensor import FileSlice, FileTensor, narrow_file_tensor_contiguous
 from .host_module import ParameterTransform
 from .host_param import HostParam
 from .lora import (
@@ -325,6 +325,12 @@ class _DenseMergeTransform:
             if target is None:
                 target = get_representation()
             local_shape, offsets = adapter.merge_local_shape_and_offsets(target)
+            rank0_fn = getattr(adapter, "merge_rank0_local_shape_and_offsets", None)
+            rank0_shape, rank0_offsets = (
+                cast(tuple[tuple[int, ...], tuple[int, ...]], rank0_fn(target))
+                if callable(rank0_fn)
+                else (local_shape, offsets)
+            )
             dense_sources = [
                 (
                     _localize_dense_source(
@@ -332,6 +338,8 @@ class _DenseMergeTransform:
                         full_shape=shape,
                         offsets=offsets,
                         local_shape=local_shape,
+                        reference_offsets=rank0_offsets,
+                        reference_local_shape=rank0_shape,
                     ),
                     strength,
                 )
@@ -488,14 +496,37 @@ def _select_dense_merge_adapter(
     return adapter
 
 
+def _dense_source_box(
+    source_shape: tuple[int, ...],
+    *,
+    full_shape: tuple[int, ...],
+    offsets: tuple[int, ...],
+    local_shape: tuple[int, ...],
+) -> tuple[tuple[int, ...], tuple[int, ...]]:
+    pad = len(full_shape) - len(source_shape)
+    src_offsets: list[int] = []
+    src_local_shape: list[int] = []
+    for src_dim, dim_size in enumerate(source_shape):
+        full_dim = src_dim + pad
+        if dim_size == 1:
+            src_offsets.append(0)
+            src_local_shape.append(1)
+        else:
+            src_offsets.append(offsets[full_dim])
+            src_local_shape.append(local_shape[full_dim])
+    return tuple(src_offsets), tuple(src_local_shape)
+
+
 def _localize_dense_source(
     source: _DenseSource,
     *,
     full_shape: tuple[int, ...],
     offsets: tuple[int, ...],
     local_shape: tuple[int, ...],
+    reference_offsets: tuple[int, ...] | None = None,
+    reference_local_shape: tuple[int, ...] | None = None,
 ) -> _DenseSource:
-    """Keep a local view (or unsliced/empty :class:`FileTensor`) matching trailing broadcasted dims."""
+    """Keep a local view (or contiguous file slice) matching trailing broadcasted dims."""
     if isinstance(source, torch.Tensor):
         return _local_dense_view(
             source.expand(full_shape),
@@ -508,22 +539,43 @@ def _localize_dense_source(
             source.dtype,
             local_shape,
         )
-    pad = len(full_shape) - len(source.shape)
-    for src_dim, dim_size in enumerate(source.shape):
-        full_dim = src_dim + pad
-        if dim_size == 1:
-            continue
-        if offsets[full_dim] != 0 or local_shape[full_dim] != dim_size:
+    if (
+        reference_offsets is not None
+        and reference_local_shape is not None
+        and reference_local_shape != local_shape
+    ):
+        ref_offsets, ref_shape = _dense_source_box(
+            source.shape,
+            full_shape=full_shape,
+            offsets=reference_offsets,
+            local_shape=reference_local_shape,
+        )
+        if narrow_file_tensor_contiguous(source, offsets=ref_offsets, local_shape=ref_shape) is None:
             raise NotImplementedError(
-                "Sharded DTensor localization for FileTensor dense deltas is not yet supported."
+                "Non-contiguous FileTensor dense delta localization is not yet supported."
             )
+    src_offsets, src_local_shape = _dense_source_box(
+        source.shape,
+        full_shape=full_shape,
+        offsets=offsets,
+        local_shape=local_shape,
+    )
+    localized = narrow_file_tensor_contiguous(
+        source,
+        offsets=src_offsets,
+        local_shape=src_local_shape,
+    )
+    if localized is None:
+        raise NotImplementedError(
+            "Non-contiguous FileTensor dense delta localization is not yet supported."
+        )
     if any(sz == 0 for sz in local_shape):
         return FileTensor(
             FileSlice(source.file_ref, source.slice.offset, 0),
             source.dtype,
             local_shape,
         )
-    return source
+    return localized
 
 
 def _local_dense_view(

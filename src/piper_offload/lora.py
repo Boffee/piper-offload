@@ -12,7 +12,7 @@ from typing import Any, Self
 import torch
 from torch import nn
 
-from .file_tensor import FileSlice, FileTensor
+from .file_tensor import FileSlice, FileTensor, narrow_file_tensor_contiguous
 from .host_param import HostParam
 from .pin_manager import HostSource
 from .seeding import derive_seed
@@ -367,13 +367,26 @@ def _localize_factor_a(
     if isinstance(src, torch.Tensor):
         local = src.expand(-1, in_size) if src.shape[1] == 1 else src.narrow(1, in_offset, in_size)
         return local, (rank, in_size)
-    if rank == 0 or src.shape[1] == 0:
-        return FileTensor(FileSlice(src.file_ref, src.slice.offset, 0), src.dtype, (rank, in_size)), (rank, in_size)
-    if src.shape[1] > 1 and (in_offset != 0 or in_size != src.shape[1]):
-        raise NotImplementedError("Sharded DTensor localization for FileTensor LoRA factors is not yet supported.")
-    if in_size == 0:
-        return FileTensor(FileSlice(src.file_ref, src.slice.offset, 0), src.dtype, (rank, 0)), (rank, 0)
-    return src, (rank, in_size)
+    if rank == 0:
+        return FileTensor(FileSlice(src.file_ref, src.slice.offset, 0), src.dtype, (0, in_size)), (0, in_size)
+    if src.shape[1] == 1:
+        if in_size == 0:
+            return FileTensor(FileSlice(src.file_ref, src.slice.offset, 0), src.dtype, (rank, 0)), (rank, 0)
+        return src, (rank, in_size)
+    if rank > 1 and (in_offset != 0 or in_size != src.shape[1]):
+        raise NotImplementedError(
+            "Non-contiguous FileTensor LoRA factor localization (Shard(1) with rank > 1) is not yet supported."
+        )
+    localized = narrow_file_tensor_contiguous(
+        src,
+        offsets=(0, in_offset),
+        local_shape=(rank, in_size),
+    )
+    if localized is None:
+        raise NotImplementedError(
+            "Non-contiguous FileTensor LoRA factor localization (Shard(1) with rank > 1) is not yet supported."
+        )
+    return localized, (rank, in_size)
 
 
 def _localize_factor_b(
@@ -385,13 +398,22 @@ def _localize_factor_b(
     if isinstance(src, torch.Tensor):
         local = src.expand(out_size, -1) if src.shape[0] == 1 else src.narrow(0, out_offset, out_size)
         return local, (out_size, rank)
-    if rank == 0 or src.shape[0] == 0:
-        return FileTensor(FileSlice(src.file_ref, src.slice.offset, 0), src.dtype, (out_size, rank)), (out_size, rank)
-    if src.shape[0] > 1 and (out_offset != 0 or out_size != src.shape[0]):
-        raise NotImplementedError("Sharded DTensor localization for FileTensor LoRA factors is not yet supported.")
-    if out_size == 0:
-        return FileTensor(FileSlice(src.file_ref, src.slice.offset, 0), src.dtype, (0, rank)), (0, rank)
-    return src, (out_size, rank)
+    if rank == 0:
+        return FileTensor(FileSlice(src.file_ref, src.slice.offset, 0), src.dtype, (out_size, 0)), (out_size, 0)
+    if src.shape[0] == 1:
+        if out_size == 0:
+            return FileTensor(FileSlice(src.file_ref, src.slice.offset, 0), src.dtype, (0, rank)), (0, rank)
+        return src, (out_size, rank)
+    localized = narrow_file_tensor_contiguous(
+        src,
+        offsets=(out_offset, 0),
+        local_shape=(out_size, rank),
+    )
+    if localized is None:
+        raise NotImplementedError(
+            "Non-contiguous FileTensor LoRA factor localization is not yet supported."
+        )
+    return localized, (out_size, rank)
 
 
 def _localize_materialized_weight_factors(

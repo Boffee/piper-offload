@@ -4,6 +4,10 @@ from __future__ import annotations
 
 import torch
 
+from .file_tensor import FileTensor, narrow_file_tensor_contiguous
+
+type _SlotSource = torch.Tensor | FileTensor
+
 _SWIZZLED_ROW_GROUP = 128
 _SWIZZLED_COL_GROUPS_PER_TILE = 4
 _SWIZZLED_TILE_ROWS = 32
@@ -25,6 +29,28 @@ def _narrow_axes(
         if off != 0 or length != dim_size:
             view = view.narrow(axis, off, length)
     return view
+
+
+def _narrow_slot_axes(
+    slot: _SlotSource,
+    axis_slices: tuple[tuple[int, int, int], ...],
+    *,
+    logical_shape: tuple[int, ...] | None = None,
+) -> _SlotSource:
+    if isinstance(slot, torch.Tensor):
+        view = slot.view(*logical_shape) if logical_shape is not None else slot
+        return _narrow_axes(view, axis_slices)
+    projected = narrow_file_tensor_contiguous(
+        slot,
+        offsets=tuple(off for _, off, _ in axis_slices),
+        local_shape=tuple(length for _, _, length in axis_slices),
+        logical_shape=logical_shape,
+    )
+    if projected is None:
+        raise NotImplementedError(
+            "Non-contiguous FileTensor shard projection is not yet supported for NVFP4 weights."
+        )
+    return projected
 
 
 def _validate_swizzled_axis(
@@ -51,8 +77,8 @@ def _validate_swizzled_axis(
 
 def _validate_shard_inputs(
     adapter_name_label: str,
-    qdata: torch.Tensor,
-    scale: torch.Tensor,
+    qdata: _SlotSource,
+    scale: _SlotSource,
     logical_shape: tuple[int, ...],
     offsets: tuple[int, ...],
     local_shape: tuple[int, ...],
@@ -82,11 +108,13 @@ def _validate_shard_inputs(
                 f"{adapter_name_label} Shard({axis}) slice [{off}:{off + length}] "
                 f"is out of bounds for dimension size {dim_size}."
             )
-    if not qdata.is_contiguous() or not scale.is_contiguous():
+    q_contig = qdata.is_contiguous() if isinstance(qdata, torch.Tensor) else True
+    s_contig = scale.is_contiguous() if isinstance(scale, torch.Tensor) else True
+    if not q_contig or not s_contig:
         raise ValueError(
             f"{adapter_name_label} shard projection requires contiguous qdata and scale "
-            f"storage (qdata contiguous={qdata.is_contiguous()}, "
-            f"scale contiguous={scale.is_contiguous()})."
+            f"storage (qdata contiguous={q_contig}, "
+            f"scale contiguous={s_contig})."
         )
     if block_size <= 0:
         raise ValueError(
@@ -96,11 +124,11 @@ def _validate_shard_inputs(
 
 def _project_qdata_view(
     adapter_name_label: str,
-    qdata: torch.Tensor,
+    qdata: _SlotSource,
     logical_shape: tuple[int, ...],
     offsets: tuple[int, ...],
     local_shape: tuple[int, ...],
-) -> torch.Tensor:
+) -> _SlotSource:
     leading = logical_shape[:-2]
     leading_slices = tuple(zip(leading, offsets[:-2], local_shape[:-2], strict=True))
     rows, cols = logical_shape[-2], logical_shape[-1]
@@ -121,7 +149,7 @@ def _project_qdata_view(
             f"{adapter_name_label} qdata shape {tuple(qdata.shape)} does not match "
             f"expected {expected_q_shape} for logical shape {logical_shape}."
         )
-    return _narrow_axes(
+    return _narrow_slot_axes(
         qdata,
         (
             *leading_slices,
@@ -133,14 +161,14 @@ def _project_qdata_view(
 
 def _project_scale_view(
     adapter_name_label: str,
-    scale: torch.Tensor,
+    scale: _SlotSource,
     logical_shape: tuple[int, ...],
     offsets: tuple[int, ...],
     local_shape: tuple[int, ...],
     block_size: int,
     *,
     is_swizzled_scales: bool,
-) -> tuple[torch.Tensor, tuple[int, ...]]:
+) -> tuple[_SlotSource, tuple[int, ...]]:
     leading = logical_shape[:-2]
     local_leading = local_shape[:-2]
     leading_slices = tuple(zip(leading, offsets[:-2], local_leading, strict=True))
@@ -168,7 +196,7 @@ def _project_scale_view(
                 f"{adapter_name_label} unswizzled scale shape {tuple(scale.shape)} "
                 f"does not match expected {expected_scale_shape}."
             )
-        scale_view = _narrow_axes(
+        scale_view = _narrow_slot_axes(
             scale,
             (
                 *leading_slices,
@@ -200,21 +228,26 @@ def _project_scale_view(
         )
     local_n_rb = _ceil_div(local_rows, _SWIZZLED_ROW_GROUP)
     local_n_cb = _ceil_div(local_cols // block_size, _SWIZZLED_COL_GROUPS_PER_TILE)
-    scale_view = _narrow_axes(
-        scale.view(*leading, n_rb, n_cb, _SWIZZLED_TILE_ELEMS),
+    scale_view = _narrow_slot_axes(
+        scale,
         (
             *leading_slices,
             (n_rb, row_off // _SWIZZLED_ROW_GROUP, local_n_rb),
             (n_cb, col_off // col_tile_span, local_n_cb),
+            (_SWIZZLED_TILE_ELEMS, 0, _SWIZZLED_TILE_ELEMS),
         ),
+        logical_shape=(*leading, n_rb, n_cb, _SWIZZLED_TILE_ELEMS),
     )
     target_scale_shape = (
         *local_leading,
         local_n_rb * _SWIZZLED_TILE_ROWS,
         local_n_cb * _SWIZZLED_TILE_COLS,
     )
-    if scale_view.is_contiguous():
-        scale_view = scale_view.view(target_scale_shape)
+    if isinstance(scale_view, torch.Tensor):
+        if scale_view.is_contiguous():
+            scale_view = scale_view.view(target_scale_shape)
+    else:
+        scale_view = scale_view.reshape(target_scale_shape)
     return scale_view, target_scale_shape
 
 
@@ -222,16 +255,16 @@ def _project_optional_global_scale(
     *,
     adapter_name_label: str,
     scale_name: str,
-    tensor: torch.Tensor | None,
+    tensor: _SlotSource | None,
     logical_shape: tuple[int, ...],
     offsets: tuple[int, ...],
     local_shape: tuple[int, ...],
     allow_per_expert_3d: bool = False,
-) -> torch.Tensor | None:
+) -> _SlotSource | None:
     """Project an optional global scalar or 3-D ``(E, 1, 1)`` scale without copying."""
     if tensor is None:
         return None
-    if not tensor.is_contiguous():
+    if isinstance(tensor, torch.Tensor) and not tensor.is_contiguous():
         raise ValueError(
             f"{adapter_name_label} {scale_name} must be contiguous for shard projection."
         )
@@ -243,7 +276,10 @@ def _project_optional_global_scale(
         and tensor.ndim == 3
         and tuple(tensor.shape) == (logical_shape[0], 1, 1)
     ):
-        return _narrow_axes(tensor, ((logical_shape[0], offsets[0], local_shape[0]),))
+        return _narrow_slot_axes(
+            tensor,
+            ((logical_shape[0], offsets[0], local_shape[0]), (1, 0, 1), (1, 0, 1)),
+        )
     raise ValueError(
         f"{adapter_name_label} {scale_name} shape {tuple(tensor.shape)} cannot be "
         f"projected for logical shape {logical_shape}."
@@ -253,13 +289,13 @@ def _project_optional_global_scale(
 def project_nvfp4_storage(
     *,
     adapter_name_label: str,
-    storage: tuple[torch.Tensor | None, ...],
+    storage: tuple[_SlotSource | None, ...],
     logical_shape: tuple[int, ...],
     offsets: tuple[int, ...],
     local_shape: tuple[int, ...],
     block_size: int,
     is_swizzled_scales: bool,
-) -> tuple[tuple[torch.Tensor | None, ...], tuple[tuple[int, ...] | None, ...]]:
+) -> tuple[tuple[_SlotSource | None, ...], tuple[tuple[int, ...] | None, ...]]:
     """Project zero-copy 2-D/3-D NVFP4 storage views and canonical GPU buffer shapes."""
     qdata, scale, per_tensor_scale, act_per_tensor_scale = storage
     if qdata is None or scale is None:

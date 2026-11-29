@@ -124,6 +124,7 @@ def _materialize_structured_slot(
     target_shape: tuple[int, ...] | None,
     *,
     clone: bool,
+    canonicalize: bool = False,
 ) -> torch.Tensor | None:
     if slot is None:
         return None
@@ -134,14 +135,19 @@ def _materialize_structured_slot(
         if clone:
             t = t.clone(memory_format=torch.contiguous_format)
         return t
-    if target_shape is not None and tuple(slot.shape) != target_shape:
-        reshaped = (slot if slot.is_contiguous() else slot.contiguous()).view(target_shape)
+    needs_reshape = target_shape is not None and tuple(slot.shape) != target_shape
+    needs_contiguous = canonicalize and not slot.is_contiguous()
+    if needs_reshape or needs_contiguous:
+        materialized = slot if slot.is_contiguous() else slot.contiguous()
+        if needs_reshape:
+            assert target_shape is not None
+            materialized = materialized.view(target_shape)
         if clone and (
-            reshaped.untyped_storage().data_ptr() == slot.untyped_storage().data_ptr()
-            or not reshaped.untyped_storage().resizable()
+            materialized.untyped_storage().data_ptr() == slot.untyped_storage().data_ptr()
+            or not materialized.untyped_storage().resizable()
         ):
-            return reshaped.clone(memory_format=torch.contiguous_format)
-        return reshaped
+            return materialized.clone(memory_format=torch.contiguous_format)
+        return materialized
     if clone:
         return slot.clone(memory_format=torch.contiguous_format)
     return slot
@@ -667,9 +673,10 @@ class StructuredTensorAdapter[MetaT](ABC):
     ) -> nn.Parameter:
         """Materialize file-backed or projected slots on CPU and reconstruct the wrapper."""
         slot_shapes = _resolve_target_shapes(state.storage, state.target_shapes)
+        canonicalize = state.target_shapes is not None
         with torch.inference_mode(False):
             materialized = tuple(
-                _materialize_structured_slot(slot, shape, clone=clone)
+                _materialize_structured_slot(slot, shape, clone=clone, canonicalize=canonicalize)
                 for slot, shape in zip(state.storage, slot_shapes, strict=True)
             )
             return nn.Parameter(

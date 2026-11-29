@@ -214,8 +214,11 @@ One unsharded `ModelStore` can also bind directly onto tensor-parallel `meta`
 shells produced by `torch.distributed.tensor.parallel.parallelize_module` under
 `ParallelExecutor`, `SequentialExecutor`, or multi-process collectives.
 `store.bind(shell, config=...)` projects zero-copy rank-local `DTensor` views
-over the single shared host backing (including `MappedCheckpoint` mappings)
-and reports per-rank local shard bytes on `ModelOffloader.cache_bytes`. See
+over the single shared host backing (all-`Replicate` and contiguous `Shard(0)`
+for `FileTensor` and `QuantizedEntry` sources, and full `Replicate` /
+`Shard(dim)` including variable-row `ConvRotTrellisTensor` `Shard(1)` for RAM
+and `MappedCheckpoint` sources) and reports per-rank local shard bytes on
+`ModelOffloader.cache_bytes`. See
 [formats](formats.md#dtensor-and-custom-formats) for supported placement and
 representation combinations. PyTorch's `SequenceParallel` resets
 `requires_grad=True` on replicated normalization parameters, so call
