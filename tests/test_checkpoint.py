@@ -730,7 +730,7 @@ def test_manifest_sharded_rejects_malformed_index_json(tmp_path: Path, raw_bytes
         CheckpointManifest.open(idx)
 
 
-def test_manifest_sharded_rejects_path_traversal_absolute_symlink_escape_and_missing_shard(
+def test_manifest_sharded_rejects_path_traversal_absolute_and_bad_targets(
     tmp_path: Path,
 ) -> None:
     outside = tmp_path / "outside.safetensors"
@@ -772,10 +772,63 @@ def test_manifest_sharded_rejects_path_traversal_absolute_symlink_escape_and_mis
     with pytest.raises(CheckpointError, match="does not exist"):
         CheckpointManifest.open(idx)
 
-    # Symlink inside model_dir escaping outside model_dir.
     if sys.platform != "win32":
-        escape_link = model_dir / "escape.safetensors"
-        escape_link.symlink_to(outside)
-        _write_index(idx, {"a": "escape.safetensors"})
-        with pytest.raises(CheckpointError, match="escapes index directory"):
+        # Broken shard symlink -> CheckpointError.
+        broken_link = model_dir / "broken.safetensors"
+        broken_link.symlink_to(tmp_path / "nonexistent_blob")
+        _write_index(idx, {"a": "broken.safetensors"})
+        with pytest.raises(CheckpointError, match="does not exist"):
             CheckpointManifest.open(idx)
+
+        # Symlink to a directory -> CheckpointError.
+        outside_dir = tmp_path / "outside_dir"
+        outside_dir.mkdir()
+        dir_link = model_dir / "dir_link.safetensors"
+        dir_link.symlink_to(outside_dir)
+        _write_index(idx, {"a": "dir_link.safetensors"})
+        with pytest.raises(CheckpointError, match="does not exist"):
+            CheckpointManifest.open(idx)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX relative symlink layout")
+def test_manifest_sharded_supports_hf_hub_snapshot_symlink_layout(tmp_path: Path) -> None:
+    blobs = tmp_path / "cache" / "blobs"
+    snapshot = tmp_path / "cache" / "snapshots" / "rev1"
+    blobs.mkdir(parents=True)
+    snapshot.mkdir(parents=True)
+
+    blob_s1 = blobs / "1111aaaa"
+    blob_s2 = blobs / "2222bbbb"
+    blob_idx = blobs / "3333cccc"
+
+    w1 = torch.arange(8, dtype=torch.float32).reshape(2, 4)
+    w2 = torch.arange(6, dtype=torch.bfloat16).reshape(3, 2)
+    _write(blob_s1, {"a": w1}, {"format": "pt", "shard": "1"})
+    _write(blob_s2, {"b": w2}, {"format": "pt", "shard": "2"})
+    _write_index(
+        blob_idx,
+        {
+            "a": "model-00001-of-00002.safetensors",
+            "b": "model-00002-of-00002.safetensors",
+        },
+    )
+
+    snapshot_idx = snapshot / "model.safetensors.index.json"
+    snapshot_s1 = snapshot / "model-00001-of-00002.safetensors"
+    snapshot_s2 = snapshot / "model-00002-of-00002.safetensors"
+    snapshot_idx.symlink_to(Path("../../blobs/3333cccc"))
+    snapshot_s1.symlink_to(Path("../../blobs/1111aaaa"))
+    snapshot_s2.symlink_to(Path("../../blobs/2222bbbb"))
+
+    manifest = CheckpointManifest.open(snapshot_idx)
+    assert list(manifest) == ["a", "b"]
+    assert manifest["a"].file_ref.path == blob_s1.resolve()
+    assert manifest["b"].file_ref.path == blob_s2.resolve()
+    torch.testing.assert_close(manifest.read_tensor("a", max_bytes=w1.nbytes), w1)
+    torch.testing.assert_close(manifest.read_tensor("b", max_bytes=w2.nbytes), w2)
+    assert manifest.read_bytes("a", max_bytes=w1.nbytes) == _raw_bytes(w1)
+    assert manifest.metadata() is None
+    assert manifest.shard_metadata() == {
+        blob_s1.resolve(): {"format": "pt", "shard": "1"},
+        blob_s2.resolve(): {"format": "pt", "shard": "2"},
+    }

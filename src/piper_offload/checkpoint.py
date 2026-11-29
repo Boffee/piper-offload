@@ -321,17 +321,17 @@ class CheckpointManifest(Mapping[str, FileTensor | GgufEntry]):
         shard_to_keys: dict[Path, list[str]] = {}
         shard_display: dict[Path, str] = {}
         for tensor_name, shard_name in weight_map.items():
-            resolved_shard = _resolve_shard_path(index_dir, shard_name)
-            shard_to_keys.setdefault(resolved_shard, []).append(tensor_name)
-            shard_display.setdefault(resolved_shard, shard_name)
+            shard_path = _resolve_shard_path(index_dir, shard_name)
+            shard_to_keys.setdefault(shard_path, []).append(tensor_name)
+            shard_display.setdefault(shard_path, shard_name)
 
         built_entries: dict[str, FileTensor] = {}
         shard_metadata: dict[Path, dict[str, str] | None] = {}
-        for resolved_shard in sorted(shard_to_keys):
-            display_name = shard_display[resolved_shard]
-            expected_keys = shard_to_keys[resolved_shard]
+        for shard_path in sorted(shard_to_keys):
+            display_name = shard_display[shard_path]
+            expected_keys = shard_to_keys[shard_path]
             ref, raw_entries, shard_meta = _read_safetensors_file(
-                resolved_shard,
+                shard_path,
                 missing_error=f"shard {display_name!r} referenced by {raw_path} does not exist",
             )
             for tensor_name in expected_keys:
@@ -903,10 +903,10 @@ def _resolve_shard_path(index_dir: Path, shard_name: str) -> Path:
         or ".." in win_rel.parts
     ):
         raise CheckpointError(f"shard path {shard_name!r} must be a relative path inside {index_dir}")
-    resolved = (index_dir / Path(shard_name)).resolve()
-    if not resolved.is_relative_to(index_dir) or resolved == index_dir:
+    candidate = index_dir / Path(shard_name)
+    if candidate == index_dir or not candidate.is_relative_to(index_dir):
         raise CheckpointError(f"shard path {shard_name!r} escapes index directory {index_dir}")
-    return resolved
+    return candidate
 
 
 def _read_header(file: io.BufferedReader, size: int) -> tuple[dict[str, _TensorEntry], dict[str, str] | None]:
