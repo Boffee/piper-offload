@@ -7,10 +7,9 @@ import io
 import logging
 import mmap
 import threading
-import weakref
 from collections import deque
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from enum import Enum
 from typing import Literal
 
@@ -129,8 +128,7 @@ class _InPlaceEntry:
     storage: torch.UntypedStorage
     leases: int = 0
     pin_leases: int = 0
-    owners: dict[int, weakref.ReferenceType[HostSource]] = field(default_factory=dict)
-    retired: bool = False
+    drop_on_idle: bool = False
 
     @property
     def key(self) -> int:
@@ -152,8 +150,7 @@ class _FileEntry:
     storage: torch.UntypedStorage | None = None
     leases: int = 0
     pin_leases: int = 0
-    owners: dict[int, weakref.ReferenceType[HostSource]] = field(default_factory=dict)
-    retired: bool = False
+    drop_on_idle: bool = False
 
     @property
     def registered(self) -> int:
@@ -178,7 +175,7 @@ class _PreparedFileCopy:
 class _InPlacePool:
     """Registry and CUDA/HIP registration operations for non-file host storages."""
 
-    def __init__(self, lock: contextlib.AbstractContextManager[bool]) -> None:
+    def __init__(self, lock: threading.Lock) -> None:
         self._lock = lock
         self.entries: dict[int, _InPlaceEntry] = {}
         self.pinned_bytes = 0

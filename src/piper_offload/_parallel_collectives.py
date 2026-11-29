@@ -93,23 +93,25 @@ class _HostStage:
     dma_base: torch.Tensor | None = None
     quarantined: bool = False
 
-    def checkout(self, min_bytes: int, max_bytes: int) -> torch.Tensor:
+    def checkout(self, min_bytes: int, max_bytes: int) -> tuple[torch.Tensor, torch.Tensor | None]:
         if self.quarantined:
             raise RuntimeError("piper_parallel host stage is unavailable after failed GPU drain")
         buf = self.dma_base
         self.dma_base = None
         if buf is not None and min_bytes <= buf.numel() <= max_bytes:
-            return buf
-        buf = None  # Drop oversized/undersized buffer before allocating replacement.
-        return torch.empty(min_bytes, dtype=torch.uint8, device="cpu")
+            return buf, None
+        return torch.empty(min_bytes, dtype=torch.uint8, device="cpu"), buf
 
-    def release(self, buf: torch.Tensor) -> None:
+    def release(self, buf: torch.Tensor) -> torch.Tensor | None:
         if not self.quarantined:
             self.dma_base = buf
+            return None
+        return buf
 
-    def quarantine(self) -> None:
+    def quarantine(self) -> torch.Tensor | None:
         self.quarantined = True
-        self.dma_base = None
+        buf, self.dma_base = self.dma_base, None
+        return buf
 
 
 @dataclass(slots=True, eq=False)
@@ -744,14 +746,27 @@ class _ParallelTransport:
             if self._poisoned or self._pending is not None:
                 raise RuntimeError("piper_parallel transport is poisoned or pending drain")
 
+    def _release_stage_or_forget(self, buf: torch.Tensor) -> None:
+        with self._lock:
+            dropped = self._stage.release(buf)
+        if dropped is not None:
+            host_pin_manager.forget([dropped])
+
+    def _quarantine_stage_and_forget(self, *, poison: bool = True) -> None:
+        with self._lock:
+            if poison:
+                self._poisoned = True
+            dropped = self._stage.quarantine()
+        if dropped is not None:
+            host_pin_manager.forget([dropped])
+
     def _abort_poisoned_entry(self, lease: PinLease | None, dma_base: torch.Tensor | None) -> None:
         try:
             if lease is not None:
                 lease.close()
         finally:
             if dma_base is not None:
-                with self._lock:
-                    self._stage.release(dma_base)
+                self._release_stage_or_forget(dma_base)
 
     def _finalize_pending_transfer(self, record: _PendingTransfer, *, release_stage: bool) -> None:
         lease_ref = record.lease
@@ -759,9 +774,7 @@ class _ParallelTransport:
             if lease_ref is not None:
                 lease_ref.close()
         except BaseException:
-            with self._lock:
-                self._poisoned = True
-                self._stage.quarantine()
+            self._quarantine_stage_and_forget(poison=True)
             raise
         record.lease = None
         dma_ref = record.dma_base
@@ -769,11 +782,14 @@ class _ParallelTransport:
         record.keep_alive = ()
         record.events = ()
         record.streams = ()
+        dropped: torch.Tensor | None = None
         with self._lock:
             if self._pending is record:
                 self._pending = None
-            if release_stage and dma_ref is not None:
-                self._stage.release(dma_ref)
+            if dma_ref is not None:
+                dropped = self._stage.release(dma_ref) if release_stage else dma_ref
+        if dropped is not None:
+            host_pin_manager.forget([dropped])
 
     def _run_and_sync_transfer(
         self,
@@ -793,9 +809,7 @@ class _ParallelTransport:
                 synced = True
             finally:
                 if not synced:
-                    with self._lock:
-                        self._poisoned = True
-                        self._stage.quarantine()
+                    self._quarantine_stage_and_forget(poison=True)
         return synced, fn_exc
 
     def _run_gpu_transfer(
@@ -839,9 +853,7 @@ class _ParallelTransport:
                 self._abort_poisoned_entry(lease, dma_base)
             elif synced:
                 if fn_exc is not None:
-                    with self._lock:
-                        self._poisoned = True
-                        self._stage.quarantine()
+                    self._quarantine_stage_and_forget(poison=True)
                 self._finalize_pending_transfer(record, release_stage=(fn_exc is None))
 
     def drain_unreclaimed(self, deadline: float) -> bool:
@@ -863,8 +875,7 @@ class _ParallelTransport:
     def close(self) -> None:
         """Release cached staging buffers and streams after drain completes."""
         try:
-            with self._lock:
-                self._stage.quarantine()
+            self._quarantine_stage_and_forget(poison=False)
             self._rank_streams.clear()
             self._device_streams.clear()
         finally:
@@ -1355,12 +1366,13 @@ class _ParallelTransport:
 
     def _acquire_stage_and_lease(self, min_bytes: int, max_bytes: int) -> tuple[torch.Tensor, PinLease]:
         with self._lock:
-            dma_base = self._stage.checkout(min_bytes, max_bytes)
+            dma_base, dropped = self._stage.checkout(min_bytes, max_bytes)
+        if dropped is not None:
+            host_pin_manager.forget([dropped])
         try:
             lease = host_pin_manager.acquire([dma_base], pin=True)
         except BaseException:
-            with self._lock:
-                self._stage.release(dma_base)
+            self._release_stage_or_forget(dma_base)
             raise
         return dma_base, lease
 
@@ -1385,8 +1397,7 @@ class _ParallelTransport:
             try:
                 lease.close()
             finally:
-                with self._lock:
-                    self._stage.release(dma_base)
+                self._release_stage_or_forget(dma_base)
             raise
         self._run_gpu_transfer(
             all_streams,
@@ -1469,8 +1480,7 @@ class _ParallelTransport:
             try:
                 lease.close()
             finally:
-                with self._lock:
-                    self._stage.release(dma_base)
+                self._release_stage_or_forget(dma_base)
             raise
 
         all_streams = [*(s for s, _ in inputs), *(s for s, _ in outputs)]

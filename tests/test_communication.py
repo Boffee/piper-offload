@@ -1794,6 +1794,7 @@ def test_shared_mapping_survives_failed_unregistration(monkeypatch, tmp_path):
     manager = PinManager(backend=backend)
     try:
         manager.acquire([tensor]).close()
+        manager.forget([tensor])
         del tensor
         gc.collect()
         assert mappings[0]() is not None

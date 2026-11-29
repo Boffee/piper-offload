@@ -89,15 +89,19 @@ total RSS or OS file-cache residency.
 
 When a lease closes, its registrations stay in an idle LRU for reuse, and
 Tier 2a slabs remain pre-pinned across evictions and refills to avoid repeated
-`cudaHostRegister` / `cudaHostUnregister` calls. Dropping the last tensor owner
-retires its entry and trims empty slabs once active leases close.
+`cudaHostRegister` / `cudaHostUnregister` calls. Entries stay cached in the LRU
+until evicted by budget pressure, invalidated explicitly with
+`host_pin_manager.forget(tensors)` or `clear()`, or released when a non-global
+`PinManager` instance is garbage-collected.
 
 `host_pin_manager.clear()` unregisters idle in-place registrations, releases all
 idle Tier 2a and Tier 2b copies, trims empty slabs, and closes the bounce ring,
-while keeping active leases valid. Any bytes remaining in `stats` after
-`clear()` belong to active leases; failed unregistrations detach from budget
-accounting and retain their storage or mapping safely in process memory without
-retries.
+while keeping active leases valid. `host_pin_manager.forget(tensors)` releases
+idle entries for specific tensors or `FileTensor` descriptors immediately and
+marks active entries to drop once their remaining leases close. Any bytes
+remaining in `stats` after `clear()` belong to active leases; failed
+unregistrations detach from budget accounting and retain their storage or mapping
+safely in process memory without retries.
 
 ## Preserve checkpoint backing
 
@@ -233,14 +237,17 @@ In-place registrations cover whole storages and charge whole OS pages rounded
 up per storage (`HostSlabArena` Tier 2a/2b spans are likewise page-aligned).
 Views share their storage's registration. Use views of one storage for aliases:
 distinct overlapping raw storages are unsupported, and exact same-pointer
-size mismatches are rejected. Do not resize storage or register or unregister
-it independently while the manager owns it.
+size mismatches are rejected. Do not resize storage, free or reuse in-place
+buffers without calling `host_pin_manager.forget(tensors)`, or register or
+unregister storage independently while the manager caches it.
 
 A storage left pageable stays pageable until all its active leases close, even
-if capacity becomes available. Dropping its tensor owners retires an entry,
-which releases after its remaining leases close. Using `vram_budget_bytes=0`
-frees each offloaded unit's GPU target slot on unit exit without closing the
-session's host pin lease; host pin leases close when the model deactivates.
+if capacity becomes available. Calling `host_pin_manager.forget(tensors)` drops
+entries for those tensors and releases them as soon as remaining leases close
+(cached checkpoint entries keep only `FileSlice` / `FileTensor` provenance and
+are reclaimed by LRU or `clear()`). Using `vram_budget_bytes=0` frees each
+offloaded unit's GPU target slot on unit exit without closing the session's host
+pin lease; host pin leases close when the model deactivates.
 
 A runtime capacity failure evicts unrelated idle registrations and retries the
 current registration. If capacity remains unavailable, the rest of that
