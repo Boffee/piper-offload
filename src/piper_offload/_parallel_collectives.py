@@ -6,16 +6,16 @@ import functools
 import threading
 import time
 from collections.abc import Callable, Iterable, Iterator, Sequence
-from contextlib import ExitStack, contextmanager
+from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass, field
 from typing import Literal
 
 import torch
 import torch.distributed as dist
 
+from ._host_region import PinnedHostBuffer
 from ._mapped_file import overlaps_mapped_file
 from ._transfer_priority import ForegroundProducer, foreground_transfer, register_foreground_producer
-from .pin_manager import PinLease, host_pin_manager
 
 TransportPreference = Literal["auto", "p2p", "host_staged"]
 TransportMode = Literal["cpu", "p2p", "host_staged"]
@@ -90,27 +90,29 @@ class _ReduceSpec:
 class _HostStage:
     """Single reusable host DMA staging buffer guarded by _ParallelTransport._lock."""
 
-    dma_base: torch.Tensor | None = None
+    stage: PinnedHostBuffer | None = None
     quarantined: bool = False
 
-    def checkout(self, min_bytes: int, max_bytes: int) -> tuple[torch.Tensor, torch.Tensor | None]:
+    def checkout(
+        self, min_bytes: int, max_bytes: int
+    ) -> tuple[PinnedHostBuffer | None, PinnedHostBuffer | None]:
         if self.quarantined:
             raise RuntimeError("piper_parallel host stage is unavailable after failed GPU drain")
-        buf = self.dma_base
-        self.dma_base = None
-        if buf is not None and min_bytes <= buf.numel() <= max_bytes:
+        buf = self.stage
+        self.stage = None
+        if buf is not None and min_bytes <= buf.tensor.numel() <= max_bytes:
             return buf, None
-        return torch.empty(min_bytes, dtype=torch.uint8, device="cpu"), buf
+        return None, buf
 
-    def release(self, buf: torch.Tensor) -> torch.Tensor | None:
+    def release(self, stage: PinnedHostBuffer) -> PinnedHostBuffer | None:
         if not self.quarantined:
-            self.dma_base = buf
+            self.stage = stage
             return None
-        return buf
+        return stage
 
-    def quarantine(self) -> torch.Tensor | None:
+    def quarantine(self) -> PinnedHostBuffer | None:
         self.quarantined = True
-        buf, self.dma_base = self.dma_base, None
+        buf, self.stage = self.stage, None
         return buf
 
 
@@ -120,8 +122,7 @@ class _PendingTransfer:
 
     streams: tuple[torch.cuda.Stream, ...]
     keep_alive: tuple[torch.Tensor, ...]
-    lease: PinLease | None = None
-    dma_base: torch.Tensor | None = None
+    stage: PinnedHostBuffer | None = None
     events: tuple[torch.cuda.Event, ...] = field(default=())
 
 
@@ -746,50 +747,53 @@ class _ParallelTransport:
             if self._poisoned or self._pending is not None:
                 raise RuntimeError("piper_parallel transport is poisoned or pending drain")
 
-    def _release_stage_or_forget(self, buf: torch.Tensor) -> None:
-        with self._lock:
-            dropped = self._stage.release(buf)
-        if dropped is not None:
-            host_pin_manager.forget([dropped])
+    def _pin_device_context(self) -> AbstractContextManager[object]:
+        if self._mode == "host_staged" and self._devices and self._devices[0].type == "cuda":
+            return torch.cuda.device(self._devices[0])
+        return nullcontext()
 
-    def _quarantine_stage_and_forget(self, *, poison: bool = True) -> None:
+    def _close_stage(self, stage: PinnedHostBuffer) -> None:
+        with self._pin_device_context():
+            stage.close()
+
+    def _release_stage_or_close(self, stage: PinnedHostBuffer) -> None:
+        with self._lock:
+            dropped = self._stage.release(stage)
+        if dropped is not None:
+            self._close_stage(dropped)
+
+    def _quarantine_stage_and_close(self, *, poison: bool = True) -> None:
         with self._lock:
             if poison:
                 self._poisoned = True
             dropped = self._stage.quarantine()
         if dropped is not None:
-            host_pin_manager.forget([dropped])
+            self._close_stage(dropped)
 
-    def _abort_poisoned_entry(self, lease: PinLease | None, dma_base: torch.Tensor | None) -> None:
-        try:
-            if lease is not None:
-                lease.close()
-        finally:
-            if dma_base is not None:
-                self._release_stage_or_forget(dma_base)
+    def _abort_poisoned_entry(self, stage: PinnedHostBuffer | None) -> None:
+        if stage is not None:
+            self._release_stage_or_close(stage)
 
     def _finalize_pending_transfer(self, record: _PendingTransfer, *, release_stage: bool) -> None:
-        lease_ref = record.lease
-        try:
-            if lease_ref is not None:
-                lease_ref.close()
-        except BaseException:
-            self._quarantine_stage_and_forget(poison=True)
-            raise
-        record.lease = None
-        dma_ref = record.dma_base
-        record.dma_base = None
+        stage_ref = record.stage
+        if stage_ref is not None and not release_stage:
+            try:
+                self._close_stage(stage_ref)
+            except BaseException:
+                self._quarantine_stage_and_close(poison=True)
+                raise
+        record.stage = None
         record.keep_alive = ()
         record.events = ()
         record.streams = ()
-        dropped: torch.Tensor | None = None
+        dropped: PinnedHostBuffer | None = None
         with self._lock:
             if self._pending is record:
                 self._pending = None
-            if dma_ref is not None:
-                dropped = self._stage.release(dma_ref) if release_stage else dma_ref
+            if stage_ref is not None and release_stage:
+                dropped = self._stage.release(stage_ref)
         if dropped is not None:
-            host_pin_manager.forget([dropped])
+            self._close_stage(dropped)
 
     def _run_and_sync_transfer(
         self,
@@ -809,7 +813,7 @@ class _ParallelTransport:
                 synced = True
             finally:
                 if not synced:
-                    self._quarantine_stage_and_forget(poison=True)
+                    self._quarantine_stage_and_close(poison=True)
         return synced, fn_exc
 
     def _run_gpu_transfer(
@@ -818,19 +822,17 @@ class _ParallelTransport:
         keep_alive: Sequence[torch.Tensor],
         fn: Callable[[], None],
         *,
-        lease: PinLease | None = None,
-        dma_base: torch.Tensor | None = None,
+        stage: PinnedHostBuffer | None = None,
     ) -> None:
         record = _PendingTransfer(
             streams=_unique_streams(streams),
             keep_alive=tuple(keep_alive),
-            lease=lease,
-            dma_base=dma_base,
+            stage=stage,
         )
         with self._lock:
             poisoned = self._poisoned or self._pending is not None
         if poisoned:
-            self._abort_poisoned_entry(lease, dma_base)
+            self._abort_poisoned_entry(stage)
             raise RuntimeError("piper_parallel transport is poisoned or pending drain")
 
         published = False
@@ -850,10 +852,10 @@ class _ParallelTransport:
                 raise fn_exc
         finally:
             if not published:
-                self._abort_poisoned_entry(lease, dma_base)
+                self._abort_poisoned_entry(stage)
             elif synced:
                 if fn_exc is not None:
-                    self._quarantine_stage_and_forget(poison=True)
+                    self._quarantine_stage_and_close(poison=True)
                 self._finalize_pending_transfer(record, release_stage=(fn_exc is None))
 
     def drain_unreclaimed(self, deadline: float) -> bool:
@@ -875,7 +877,7 @@ class _ParallelTransport:
     def close(self) -> None:
         """Release cached staging buffers and streams after drain completes."""
         try:
-            self._quarantine_stage_and_forget(poison=False)
+            self._quarantine_stage_and_close(poison=False)
             self._rank_streams.clear()
             self._device_streams.clear()
         finally:
@@ -1364,17 +1366,24 @@ class _ParallelTransport:
         chunk_elems = min(total_elems, self._staging_bytes // (slots * elem_bytes + acc_bytes))
         return chunk_elems, slots, acc_dtype
 
-    def _acquire_stage_and_lease(self, min_bytes: int, max_bytes: int) -> tuple[torch.Tensor, PinLease]:
+    def _acquire_stage(self, min_bytes: int, max_bytes: int) -> tuple[PinnedHostBuffer, bool]:
         with self._lock:
-            dma_base, dropped = self._stage.checkout(min_bytes, max_bytes)
+            stage, dropped = self._stage.checkout(min_bytes, max_bytes)
         if dropped is not None:
-            host_pin_manager.forget([dropped])
+            self._close_stage(dropped)
+            dropped = None
+        if stage is None:
+            stage = PinnedHostBuffer(
+                torch.empty(min_bytes, dtype=torch.uint8, device="cpu"),
+                label="parallel host stage",
+            )
         try:
-            lease = host_pin_manager.acquire([dma_base], pin=True)
+            with self._pin_device_context():
+                pinned = stage.ensure_pinned()
         except BaseException:
-            self._release_stage_or_forget(dma_base)
+            self._release_stage_or_close(stage)
             raise
-        return dma_base, lease
+        return stage, pinned
 
     def _execute_host_copies(self, copy_specs: Sequence[_CopySpec], group_devices: tuple[torch.device, ...]) -> None:
         for copy_spec in copy_specs:
@@ -1385,28 +1394,24 @@ class _ParallelTransport:
         if nbytes == 0 or not copy_spec.dsts:
             return
         chunk = min(nbytes, self._staging_bytes)
-        dma_base, lease = self._acquire_stage_and_lease(chunk, self._staging_bytes)
+        stage, non_blocking = self._acquire_stage(chunk, self._staging_bytes)
         try:
+            dma_base = stage.tensor
             src_stream = self._device_stream(group_devices[copy_spec.src_rank])
             dsts = [(self._device_stream(group_devices[r]), dst_bytes) for r, dst_bytes in copy_spec.dsts]
             all_streams = [src_stream, *(s for s, _ in dsts)]
             keep_alive = [copy_spec.src_bytes, *(t for _, t in dsts), dma_base]
-            stage = dma_base.detach()[:chunk]
-            non_blocking = lease.pageable_bytes == 0
+            stage_view = dma_base.detach()[:chunk]
         except BaseException:
-            try:
-                lease.close()
-            finally:
-                self._release_stage_or_forget(dma_base)
+            self._release_stage_or_close(stage)
             raise
         self._run_gpu_transfer(
             all_streams,
             keep_alive,
-            lambda s_b=copy_spec.src_bytes, s_s=src_stream, ds=dsts, stg=stage, nb=non_blocking: (
+            lambda s_b=copy_spec.src_bytes, s_s=src_stream, ds=dsts, stg=stage_view, nb=non_blocking: (
                 self._run_host_copy_chunks(s_b, s_s, ds, stg, non_blocking=nb)
             ),
-            lease=lease,
-            dma_base=dma_base,
+            stage=stage,
         )
 
     def _run_host_copy_chunks(
@@ -1467,8 +1472,9 @@ class _ParallelTransport:
         dma_elem_count = chunk_elems * (num_slots + (1 if acc_in_dma else 0))
         dma_bytes = dma_elem_count * dtype.itemsize
         max_dma_bytes = self._staging_bytes if acc_in_dma else self._staging_bytes - chunk_elems * acc_dtype.itemsize
-        dma_base, lease = self._acquire_stage_and_lease(dma_bytes, max_dma_bytes)
+        stage, non_blocking = self._acquire_stage(dma_bytes, max_dma_bytes)
         try:
+            dma_base = stage.tensor
             dma_view = dma_base.detach()[:dma_bytes].view(dtype)
             peer_slots = [dma_view[i * chunk_elems : (i + 1) * chunk_elems] for i in range(num_slots)]
             acc = (
@@ -1477,17 +1483,13 @@ class _ParallelTransport:
                 else torch.empty(chunk_elems, dtype=acc_dtype, device="cpu")
             )
         except BaseException:
-            try:
-                lease.close()
-            finally:
-                self._release_stage_or_forget(dma_base)
+            self._release_stage_or_close(stage)
             raise
 
         all_streams = [*(s for s, _ in inputs), *(s for s, _ in outputs)]
         keep_alive = [*_collect_reduce_tensors(spec), dma_base, *([acc] if not acc_in_dma else [])]
 
         def _issue() -> None:
-            non_blocking = lease.pageable_bytes == 0
             for offset in range(0, n, chunk_elems):
                 end = min(n, offset + chunk_elems)
                 self._host_reduce_chunk(
@@ -1495,7 +1497,7 @@ class _ParallelTransport:
                     dtype=dtype, acc_dtype=acc_dtype, non_blocking=non_blocking,
                 )
 
-        self._run_gpu_transfer(all_streams, keep_alive, _issue, lease=lease, dma_base=dma_base)
+        self._run_gpu_transfer(all_streams, keep_alive, _issue, stage=stage)
 
     def _host_reduce_chunk(
         self,

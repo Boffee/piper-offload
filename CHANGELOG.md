@@ -154,10 +154,8 @@ All notable changes to Piper Offload are documented here. Versions follow the po
   same-pointer size mismatches (distinct overlapping raw storages are
   unsupported), and detach/retain failed unregistrations safely in process
   memory without retry loops (matching Tier 2a slabs and `PinnedBounceRing`).
-  Relay and parallel transport staging buffers now call
-  `host_pin_manager.forget(...)` on shutdown or slot discard; callers that free
-  or reuse in-place host buffers independently of `clear()` must likewise call
-  `host_pin_manager.forget(tensors)`.
+  Callers that free or reuse custom in-place host buffers independently of
+  `clear()` must likewise call `host_pin_manager.forget(tensors)`.
   Default budgets changed from 50% physical RAM to 70% pinned / 10% private
   overflow on Linux (bounded by cgroups) and 45% pinned / 30% private overflow
   on Windows. Migrate callers from `max_offered_bytes` to `max_private_bytes`
@@ -166,6 +164,13 @@ All notable changes to Piper Offload are documented here. Versions follow the po
   `stats.offered_bytes`, pass `bounce_slots=0` to disable bounce staging
   without disabling `max_pinned_bytes`, and call `forget(tensors)` before
   freeing custom in-place host buffers.
+- Decoupled `piper_relay` and `piper_parallel` host staging and shared
+  collective buffers from `host_pin_manager` (`PinManager`): those buffers now
+  register directly with CUDA/HIP on first accelerator use outside
+  `host_pin_manager` budgets and `stats` (falling back to synchronous pageable
+  copies if unavailable or refused) and unregister on group/executor teardown or
+  slot discard (retaining storage safely in process memory on unregistration
+  failure).
 - Breaking: Replaced `OffloadConfig(block_paths, block_mode, transient_paths, transient_block_paths)`
   and `BlockMode` with keyword-only `OffloadConfig(offload_paths=(), vram_budget_bytes=None, block_compile=None)`,
   removing rolling compilation (`block_mode="rolling" | "auto"`) and separate

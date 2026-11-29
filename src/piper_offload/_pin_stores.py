@@ -18,6 +18,7 @@ import torch
 from . import _transfer_priority as transfer_priority
 from . import file_tensor as _file_tensor
 from ._direct_io import DirectFileReader, DirectReadRequest
+from ._host_region import _RETAINED_STORAGES, _RETAINED_STORAGES_LOCK, _retain_storage  # noqa: F401
 from ._host_registration import HostRegistrationBackend, HostRegistrationRefusedError
 from .file_tensor import FileRef, FileSlice, FileTensor
 from .host_arena import ArenaAllocation, HostSlabArena
@@ -28,8 +29,6 @@ type EntryKey = FileKey
 
 logger = logging.getLogger(__name__)
 
-_RETAINED_STORAGES: dict[int, torch.UntypedStorage] = {}
-_RETAINED_STORAGES_LOCK = threading.Lock()
 _BUFFERED_FALLBACK_CHUNK_BYTES = 4 * 1024 * 1024
 _BUFFERED_FALLBACK_MAX_INFLIGHT = 2
 
@@ -90,11 +89,6 @@ def _buffered_async_cuda_copy(
     return [(ev, t) for ev, t, _buf in inflight]
 
 
-def _retain_storage(storage: torch.UntypedStorage) -> None:
-    with _RETAINED_STORAGES_LOCK:
-        _RETAINED_STORAGES[id(storage)] = storage
-
-
 def _page_rounded(nbytes: int) -> int:
     return -(-nbytes // mmap.PAGESIZE) * mmap.PAGESIZE
 
@@ -120,7 +114,7 @@ class Tier(Enum):
 
 @dataclass(eq=False)
 class _InPlaceEntry:
-    """In-place CUDA/HIP host registration for an anonymous or relay CPU storage."""
+    """In-place CUDA/HIP host registration for a non-file CPU storage."""
 
     pointer: int
     size: int

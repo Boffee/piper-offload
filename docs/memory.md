@@ -55,7 +55,7 @@ to request registration. Piper's built-in runtimes choose as follows:
 
 | Transfer | Requests new registration |
 |---|---|
-| Streamed or partially cached offloaded units, experimental host relay | Yes: the transfer repeats |
+| Streamed or partially cached offloaded units | Yes: the transfer repeats |
 | `ExpertSlabPool` misses and `prefetch()` with `bypass=False` ([streaming](streaming.md#stream-keyed-slabs-expertslabpool)) | Yes: slots may evict and reload under shared pressure |
 | `ExpertSlabPool` misses and `prefetch()` with `bypass=True` | No: pageable lease |
 | Resident remainder and all-resident preloaded units (without a shared `VramBudget`) | No: pageable lease |
@@ -189,8 +189,12 @@ bounded streaming handle cache (up to 32 idle handles):
    uncached `FileSlice -> CUDA` transfer reads straight from disk through the
    bounce ring to the GPU without leaving extra bytes in host RAM.
 
-Storage without file provenance registers in place so mutable shared relay
-buffers and non-file tensors preserve in-place semantics.
+Storage without file provenance registers in place so non-file CPU tensors
+preserve in-place semantics. (`piper_relay` and `piper_parallel` staging and
+shared host buffers register directly with CUDA/HIP on first accelerator use
+outside `host_pin_manager` budgets and unregister on teardown or slot discard,
+falling back to synchronous pageable copies if registration is unavailable or
+refused.)
 
 ## Custom transfers
 

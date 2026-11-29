@@ -59,9 +59,9 @@ require non-negative integer tags up to ``(1 << 31) - 1 - 8``, distinct peer
 ranks (no self-rank ``isend``/``irecv``), and must not overlap ``recv_anysource``
 with explicit ``recv`` on the same tag concurrently.
 
-``RelayOptions`` describes staging and pin budgets. If the staging allocation
-exceeds the pin budget or registration reports invalid-value, copies run
-synchronously through pageable storage. Non-SUM reductions and CUDA graph
+``RelayOptions`` describes staging budgets. If direct CUDA/HIP host registration
+is unavailable or refuses the staging range, copies run synchronously through
+pageable storage. Non-SUM reductions and CUDA graph
 capture are unsupported. Direct C++ functional all-gather ``out`` calls bypass
 the Python override and are unsupported for accelerator tensors.
 
@@ -74,7 +74,7 @@ distinct-GPU and Windows GPU behavior need validation on their target hardware.
 import threading
 from collections.abc import Callable, Generator, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
-from contextlib import closing, contextmanager, nullcontext
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from datetime import timedelta
 from itertools import pairwise
@@ -90,10 +90,10 @@ from torch._C._distributed_c10d import (
     _DistributedBackendOptions,
 )
 
+from ._host_region import PinnedHostBuffer
 from ._relay_shared import BUFFERS_PER_RANK, COPY_DTYPES, REDUCTION_DTYPES, SharedRelay, shared_slot_bytes
 from ._relay_staging import HostChunk, TransferPipeline, chunk_ranges, make_host_chunk
 from ._transfer_priority import ForegroundProducer, foreground_transfer, register_foreground_producer
-from .pin_manager import host_pin_manager
 
 _BACKEND_NAME = "piper_relay"
 _SHARED_BROKEN_ERROR = "shared relay failed previously; destroy and recreate the process group"
@@ -127,7 +127,10 @@ class RelayOptions:
     overhead. All ranks within a group must agree on its options, including
     when creating subgroups. Gloo staging is allocated lazily; shared staging
     is mapped at group initialization. Both are released on group shutdown.
-    Pinning remains subject to ``host_pin_manager``'s separate page-rounded budget.
+    Host staging and shared buffers register directly with CUDA/HIP on first
+    accelerator use outside ``host_pin_manager`` budgets, fall back to
+    synchronous pageable copies if unavailable or refused, and unregister on
+    group shutdown or slot discard.
     For Gloo transfers, ``pipeline_buffers=2`` (the default) or ``3`` divides
     the same allocation into chunk sets to overlap pinned CUDA/HIP copies with
     CPU communication; ``1`` runs chunks serially. CPU and pageable copies keep
@@ -137,8 +140,9 @@ class RelayOptions:
     ranks on the same machine. Copy collectives always use three outgoing slots
     per rank, reused across peer rounds; all-gather and broadcast publish each
     chunk once for all peers, and coalesced shared batches pack into one transfer.
-    Every process registers its full payload mapping under its own pin budget;
-    physical payload storage is shared once. On x86_64/AMD64, rank agreement and
+    Every process registers its own virtual view of the payload mapping with
+    CUDA/HIP; physical payload storage is shared once. On x86_64/AMD64, rank
+    agreement and
     chunk signaling use a separate small unpinned shared-memory control mapping;
     other architectures use Gloo control messages. GPU reductions use the same
     three slots plus at most three slot sizes of reusable device scratch per
@@ -164,11 +168,12 @@ class RelayOptions:
     switch to another device fall back to shared host memory, while single-rank
     device switches or mixed CPU/GPU calls raise ``ValueError`` without breaking
     the group. GPU collective payloads then move GPU-to-GPU through device IPC
-    slots without host copies or pin-budget usage, while still releasing on
-    group shutdown. CPU collectives, all-to-all size headers, barriers, P2P ops,
-    and ranks or topologies without IPC/P2P support (including Windows,
-    same-process ranks, or fallback calls) automatically use shared host memory
-    and Gloo as applicable. The default transport remains ``"gloo"``.
+    slots without host copies or host-buffer registration, while still
+    releasing on group shutdown. CPU collectives, all-to-all size headers,
+    barriers, P2P ops, and ranks or topologies without IPC/P2P support
+    (including Windows, same-process ranks, or fallback calls) automatically
+    use shared host memory and Gloo as applicable. The default transport
+    remains ``"gloo"``.
     """
 
     staging_bytes: int = 8 * 1024 * 1024
@@ -236,6 +241,7 @@ class _RelayProcessGroup(dist.ProcessGroup):
         self._staging_bytes = options.staging_bytes
         self._pipeline_buffers = options.pipeline_buffers
         self._staging_buffer: torch.Tensor | None = None
+        self._staging_pin: PinnedHostBuffer | None = None
         self._pipeline: TransferPipeline | None = None
         self._shared: SharedRelay | None = None
         self._closed = False  # shutdown() released Gloo and staging
@@ -247,7 +253,7 @@ class _RelayProcessGroup(dist.ProcessGroup):
         self._p2p_lock = threading.Lock()
         self._p2p_tails: dict[tuple[str, int, int], threading.Event] = {}
         self._p2p_inflight: set[threading.Thread] = set()
-        self._p2p_pool: list[tuple[torch.Tensor, torch.cuda.Stream]] = []
+        self._p2p_pool: list[tuple[PinnedHostBuffer, torch.cuda.Stream]] = []
         self._shutting_down = False
         self._foreground_producer: ForegroundProducer | None = None
         options._validate_group_size(size)
@@ -303,15 +309,18 @@ class _RelayProcessGroup(dist.ProcessGroup):
         with self._p2p_lock:
             pooled = list(self._p2p_pool)
             self._p2p_pool.clear()
-        to_forget: list[torch.Tensor] = [buf for buf, _ in pooled]
-        if self._staging_buffer is not None:
-            to_forget.append(self._staging_buffer)
-        if self._shared is not None:
-            to_forget.append(self._shared.buffer)
+        to_close: list[PinnedHostBuffer] = [pin_buf for pin_buf, _ in pooled]
+        if self._staging_pin is not None:
+            to_close.append(self._staging_pin)
+        first_interrupt: BaseException | None = None
         try:
             try:
-                if to_forget:
-                    host_pin_manager.forget(to_forget)
+                for pin_buf in to_close:
+                    try:
+                        pin_buf.close()
+                    except BaseException as exc:
+                        if first_interrupt is None:
+                            first_interrupt = exc
             finally:
                 try:
                     if self._shared is not None:
@@ -319,12 +328,15 @@ class _RelayProcessGroup(dist.ProcessGroup):
                 finally:
                     super().shutdown()
         finally:
+            self._staging_pin = None
             self._staging_buffer = None
             self._pipeline = None
             self._shared = None
             if self._foreground_producer is not None:
                 self._foreground_producer.close()
                 self._foreground_producer = None
+        if first_interrupt is not None:
+            raise first_interrupt
 
     def _submit(
         self, device: torch.device, body: Callable[[], None], outputs: list[torch.Tensor], *, nested: bool = False,
@@ -362,24 +374,27 @@ class _RelayProcessGroup(dist.ProcessGroup):
         if peer == self.rank():
             raise ValueError("piper_relay point-to-point transfers do not support the local rank")
 
-    def _acquire_p2p_slot(self, device: torch.device, chunk_bytes: int) -> tuple[torch.Tensor, torch.cuda.Stream]:
+    def _acquire_p2p_slot(self, device: torch.device, chunk_bytes: int) -> tuple[PinnedHostBuffer, torch.cuda.Stream]:
         with self._p2p_lock:
-            for index, (buf, stream) in enumerate(self._p2p_pool):
-                if stream.device == device and buf.numel() == chunk_bytes:
+            for index, (pin_buf, stream) in enumerate(self._p2p_pool):
+                if stream.device == device and pin_buf.tensor.numel() == chunk_bytes:
                     return self._p2p_pool.pop(index)
         return (
-            torch.empty(chunk_bytes, dtype=torch.uint8, device="cpu"),
+            PinnedHostBuffer(
+                torch.empty(chunk_bytes, dtype=torch.uint8, device="cpu"),
+                label="relay p2p staging",
+            ),
             torch.cuda.Stream(device=device),
         )
 
-    def _release_p2p_slot(self, slot: tuple[torch.Tensor, torch.cuda.Stream]) -> None:
+    def _release_p2p_slot(self, slot: tuple[PinnedHostBuffer, torch.cuda.Stream]) -> None:
         pooled = False
         with self._p2p_lock:
             if not self._shutting_down and not self._closed and len(self._p2p_pool) < 2:
                 self._p2p_pool.append(slot)
                 pooled = True
         if not pooled:
-            host_pin_manager.forget([slot[0]])
+            slot[0].close()
 
     def _run_p2p_device(
         self,
@@ -390,32 +405,35 @@ class _RelayProcessGroup(dist.ProcessGroup):
         assert transfer is not None
         if device.type == "cpu":
             return transfer(None)
-        slot: tuple[torch.Tensor, torch.cuda.Stream] | None = self._acquire_p2p_slot(device, chunk_bytes)
-        buf: torch.Tensor | None
-        stream: torch.cuda.Stream | None
-        buf, stream = slot
+        slot: tuple[PinnedHostBuffer, torch.cuda.Stream] | None = None
+        pin_buf: PinnedHostBuffer | None = None
+        stream: torch.cuda.Stream | None = None
         synced = False
         try:
-            with (
-                torch.cuda.device(device),
-                torch.cuda.stream(stream),
-                foreground_transfer(device),
-                host_pin_manager.acquire([buf]),
-            ):
+            with torch.cuda.device(device):
                 try:
-                    return transfer(buf.detach())
+                    slot = self._acquire_p2p_slot(device, chunk_bytes)
+                    pin_buf, stream = slot
+                    pin_buf.ensure_pinned()
+                    with (
+                        torch.cuda.stream(stream),
+                        foreground_transfer(device),
+                    ):
+                        try:
+                            return transfer(pin_buf.tensor.detach())
+                        finally:
+                            stream.synchronize()
+                            synced = True
                 finally:
-                    stream.synchronize()
-                    synced = True
+                    if slot is not None:
+                        if synced:
+                            self._release_p2p_slot(slot)
+                        elif pin_buf is not None:
+                            pin_buf.close()
         finally:
-            if slot is not None:
-                if synced:
-                    self._release_p2p_slot(slot)
-                elif buf is not None:
-                    host_pin_manager.forget([buf])
             # Clear local references before unwinding so an exception traceback
-            # never retains a staging buffer past lease release or shutdown.
-            buf = None
+            # never retains a staging buffer past transfer teardown or shutdown.
+            pin_buf = None
             stream = None
             slot = None
             transfer = None
@@ -579,20 +597,16 @@ class _RelayProcessGroup(dist.ProcessGroup):
         if self._shared is not None:
             # CPU reductions use only this rank's region. No second host
             # payload allocation is necessary.
-            owner = self._shared.buffer
+            pin = self._shared._buffer_pin
             region = self._shared.local_buffer()
         else:
-            if self._staging_buffer is None:
+            if self._staging_buffer is None or self._staging_pin is None:
                 self._staging_buffer = torch.empty(self._staging_bytes, dtype=torch.uint8, device="cpu")
-            owner = region = self._staging_buffer
-        # Lease the persistent owner, never temporary views: view destruction
-        # must not retire the reusable registration. Idle pins remain evictable.
-        # Chunk views are cut from a base-free alias: a view keeps its base
-        # tensor alive, and a completed collective can hold a chunk view a
-        # little longer than the group, which would keep the owner, and so
-        # its registration, alive past shutdown.
-        with host_pin_manager.acquire([owner]) if device.type == "cuda" else nullcontext() as lease:
-            yield region.detach(), lease is not None and lease.pageable_bytes == 0
+                self._staging_pin = PinnedHostBuffer(self._staging_buffer, label="relay staging buffer")
+            pin = self._staging_pin
+            region = self._staging_buffer
+        pinned = pin.ensure_pinned() if device.type == "cuda" else False
+        yield region.detach(), pinned
 
     def _slot_bytes(self, slots: int) -> int:
         if self._shared is not None:
@@ -670,7 +684,7 @@ class _RelayProcessGroup(dist.ProcessGroup):
         single_options.asyncOp = options.asyncOp
         def body() -> None:
             if self._shared is not None and tensors[0].device.type == "cuda":
-                self._shared.allreduce(tensors, host_pin_manager)
+                self._shared.allreduce(tensors)
                 return
             for tensor in tensors:
                 self._reduce(tensor, single_options)
@@ -679,7 +693,7 @@ class _RelayProcessGroup(dist.ProcessGroup):
 
     def _reduce(self, tensor: torch.Tensor, options: dist.AllreduceOptions) -> None:
         if self._shared is not None and tensor.device.type == "cuda":
-            self._shared.allreduce([tensor], host_pin_manager)
+            self._shared.allreduce([tensor])
             return
         low_precision = tensor.dtype != torch.float32
         if low_precision and self.size() == 2:
@@ -725,7 +739,7 @@ class _RelayProcessGroup(dist.ProcessGroup):
 
         def body() -> None:
             if self._shared is not None:
-                self._shared.broadcast(tensor, options.rootRank, host_pin_manager)
+                self._shared.broadcast(tensor, options.rootRank)
                 return
             is_root = self.rank() == options.rootRank
             sources = [tensor] if is_root else []
@@ -766,7 +780,7 @@ class _RelayProcessGroup(dist.ProcessGroup):
 
         def body() -> None:
             if self._shared is not None:
-                self._shared.scatter(sources, output, options.rootRank, host_pin_manager)
+                self._shared.scatter(sources, output, options.rootRank)
                 return
             self._scatter_gloo(output, sources, options)
 
@@ -865,7 +879,7 @@ class _RelayProcessGroup(dist.ProcessGroup):
             destinations.append(views)
         def body() -> None:
             if self._shared is not None:
-                self._shared.allgather(input_list, destinations, host_pin_manager)
+                self._shared.allgather(input_list, destinations)
                 return
             for source, outputs in zip(input_list, destinations, strict=True):
                 self._gather(source, outputs, options)
@@ -901,7 +915,7 @@ class _RelayProcessGroup(dist.ProcessGroup):
 
         def body() -> None:
             if self._shared is not None and output.device.type == "cuda":
-                self._shared.reduce_scatter([output], [sources], host_pin_manager)
+                self._shared.reduce_scatter([output], [sources])
                 return
             self._reduce_scatter_gloo(output, sources, options)
 
@@ -946,7 +960,7 @@ class _RelayProcessGroup(dist.ProcessGroup):
 
         def body() -> None:
             if self._shared is not None and output_tensors[0].device.type == "cuda":
-                self._shared.reduce_scatter(output_tensors, sources_list, host_pin_manager)
+                self._shared.reduce_scatter(output_tensors, sources_list)
                 return
             for output, sources in zip(output_tensors, sources_list, strict=True):
                 self._reduce_scatter_gloo(output, sources, options)
@@ -1008,7 +1022,7 @@ class _RelayProcessGroup(dist.ProcessGroup):
 
     def _gather(self, source: torch.Tensor, outputs: list[torch.Tensor], options: AllgatherOptions) -> None:
         if self._shared is not None:
-            self._shared.allgather([source], [outputs], host_pin_manager)
+            self._shared.allgather([source], [outputs])
             return
         rank = self.rank()
         if source.device.type == "cuda" and self.size() > 1:
@@ -1102,7 +1116,7 @@ class _RelayProcessGroup(dist.ProcessGroup):
         self, outputs: Sequence[torch.Tensor], sources: Sequence[torch.Tensor], options: AllToAllOptions,
     ) -> None:
         if self._shared is not None:
-            self._shared.alltoall(outputs, sources, host_pin_manager)
+            self._shared.alltoall(outputs, sources)
             return
         self._alltoall_gloo(outputs, sources, options)
 
@@ -1223,8 +1237,8 @@ class _RelayProcessGroup(dist.ProcessGroup):
             if pinned and self._pipeline_buffers > 1 and primary.numel() > capacity:
                 if self._pipeline is None or self._pipeline.device != device:
                     self._pipeline = TransferPipeline(device, self._pipeline_buffers)
-                # Closing the inner generator drains DMA before _buffer releases
-                # its lease, including when the caller's CPU collective raises.
+                # Closing the inner generator drains DMA before _buffer returns,
+                # including when the caller's CPU collective raises.
                 with closing(self._pipeline.chunks(sources, destinations, buffer, capacity, slots, inplace)) as chunks:
                     yield from chunks
                 return

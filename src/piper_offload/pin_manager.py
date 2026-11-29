@@ -13,7 +13,7 @@ Isolated ``PinManager`` instances can use an injected backend for testing.
 
 Every host transfer runs under a lease, so nothing is read or written while
 it could be evicted, and only transfers that repeat ask the lease to pin:
-streaming/budgeted unit offloading and the relay register their storage; a
+streaming/budgeted unit offloading registers its storage; a
 one-shot resident upload leases it pageable.
 
 Storage without checkpoint file provenance registers in place using whole

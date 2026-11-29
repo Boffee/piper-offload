@@ -37,9 +37,9 @@ from pathlib import Path
 import torch
 import torch.distributed as dist
 
+from ._host_region import PinnedHostBuffer
 from ._relay_ipc import IpcArena, IpcSlotView, open_ipc_arena
 from ._relay_signal import RelayControl, SharedControl, control_bytes, shared_control_supported
-from .pin_manager import PinManager
 
 type _Slot = torch.Tensor | IpcSlotView
 
@@ -320,8 +320,8 @@ def create_shared_buffer(
     """Attach all ranks, then unlink POSIX names while mappings remain alive.
 
     frombuffer retains the mmap object through the tensor's storage. Never
-    explicitly close it: outstanding pin-manager storage references must also
-    keep the mapping alive if native unregistration fails.
+    explicitly close it: outstanding host-registration storage references must
+    also keep the mapping alive if native unregistration fails.
     """
     return torch.frombuffer(_create_shared_mappings(store, rank, world_size, (nbytes,), timeout)[0], dtype=torch.uint8)
 
@@ -395,6 +395,7 @@ class SharedRelay:
         else:
             self.buffer = create_shared_buffer(store, rank, world_size, nbytes, timeout)
             self._control = _GlooControl(group, world_size)
+        self._buffer_pin = PinnedHostBuffer(self.buffer, label="shared relay buffer")
         self.rank = rank
         self.world_size = world_size
         self._peers: tuple[tuple[int, int], ...] = tuple(
@@ -450,8 +451,11 @@ class SharedRelay:
         ipc = self._ipc
         self._ipc = None
         self._active_ipc = None
-        if ipc is not None:
-            ipc.close(broken=self.broken, timeout=self.timeout)
+        try:
+            if ipc is not None:
+                ipc.close(broken=self.broken, timeout=self.timeout)
+        finally:
+            self._buffer_pin.close()
 
     def local_buffer(self) -> torch.Tensor:
         start = self.rank * self.buffer_count * self.capacity
@@ -561,8 +565,8 @@ class SharedRelay:
         if receiving and asynchronous:
             self._upload_dirty = False
 
-    def broadcast(self, tensor: torch.Tensor, root: int, manager: PinManager) -> None:
-        with self._collective("broadcast", [tensor], root, manager) as asynchronous:
+    def broadcast(self, tensor: torch.Tensor, root: int) -> None:
+        with self._collective("broadcast", [tensor], root) as asynchronous:
             if self.world_size == 1 or tensor.numel() == 0:
                 return
             data = _bytes(tensor)
@@ -575,9 +579,9 @@ class SharedRelay:
                 self._transfer_single(None, data, [(None, root)], root, asynchronous)
 
     def scatter(
-        self, sources: Sequence[torch.Tensor], output: torch.Tensor, root: int, manager: PinManager,
+        self, sources: Sequence[torch.Tensor], output: torch.Tensor, root: int,
     ) -> None:
-        with self._collective("scatter", [output], root, manager) as asynchronous:
+        with self._collective("scatter", [output], root) as asynchronous:
             destination = _bytes(output)
             if self.rank == root:
                 self._local_copy(destination, _bytes(sources[root]), asynchronous=asynchronous)
@@ -595,10 +599,10 @@ class SharedRelay:
             self._transfer_single(None, destination, [(None, root)], root, asynchronous)
 
     def allgather(
-        self, sources: Sequence[torch.Tensor], outputs_list: Sequence[Sequence[torch.Tensor]], manager: PinManager,
+        self, sources: Sequence[torch.Tensor], outputs_list: Sequence[Sequence[torch.Tensor]],
     ) -> None:
         op = "allgather" if len(sources) == 1 else "allgather_coalesced"
-        with self._collective(op, sources, -1, manager) as asynchronous:
+        with self._collective(op, sources, -1) as asynchronous:
             byte_sources = [_bytes(t) for t in sources]
             byte_outputs = [[_bytes(out) for out in outs] for outs in outputs_list]
             for src, outs in zip(byte_sources, byte_outputs, strict=True):
@@ -859,9 +863,9 @@ class SharedRelay:
         # release handshake, so rank-owned partitions and all lanes are ready.
         self._allgather_partitions(byte_sources, spans, span_ends, partitions, asynchronous)
 
-    def allreduce(self, tensors: Sequence[torch.Tensor], manager: PinManager) -> None:
+    def allreduce(self, tensors: Sequence[torch.Tensor]) -> None:
         op = "allreduce" if len(tensors) == 1 else "allreduce_coalesced"
-        with self._collective(op, tensors, -1, manager) as asynchronous:
+        with self._collective(op, tensors, -1) as asynchronous:
             byte_sources = [_bytes(t) for t in tensors]
             # 16-byte alignment keeps every piece valid for native/FP32 views
             # across mixed-dtype chunks while fitting within 16-aligned slots.
@@ -924,10 +928,9 @@ class SharedRelay:
         self,
         outputs: Sequence[torch.Tensor],
         sources_list: Sequence[Sequence[torch.Tensor]],
-        manager: PinManager,
     ) -> None:
         op = "reduce_scatter" if len(outputs) == 1 else "reduce_scatter_coalesced"
-        with self._collective(op, outputs, -1, manager) as asynchronous:
+        with self._collective(op, outputs, -1) as asynchronous:
             byte_outputs = [_bytes(t) for t in outputs]
             owner_sources = [[_bytes(srcs[owner]) for srcs in sources_list] for owner in range(self.world_size)]
             if self.world_size == 1:
@@ -1080,7 +1083,7 @@ class SharedRelay:
                 sent_chunks[peer] += count
 
     def alltoall(
-        self, outputs: Sequence[torch.Tensor], sources: Sequence[torch.Tensor], manager: PinManager,
+        self, outputs: Sequence[torch.Tensor], sources: Sequence[torch.Tensor],
     ) -> None:
         matrix: list[list[int]] = []
 
@@ -1088,7 +1091,7 @@ class SharedRelay:
             matrix[:] = self._agree_alltoall_sizes(outputs, sources)
 
         with self._collective(
-            "alltoall", outputs, -1, manager, pre_acquire=validate_sizes if self.world_size > 1 else None,
+            "alltoall", outputs, -1, pre_acquire=validate_sizes if self.world_size > 1 else None,
         ) as asynchronous:
             byte_outputs = [_bytes(t) for t in outputs]
             byte_sources = [_bytes(t) for t in sources]
@@ -1161,7 +1164,7 @@ class SharedRelay:
 
     @contextmanager
     def _collective(
-        self, operation: str, tensors: Sequence[torch.Tensor], detail: int, manager: PinManager,
+        self, operation: str, tensors: Sequence[torch.Tensor], detail: int,
         *, pre_acquire: Callable[[], None] | None = None,
     ) -> Generator[bool]:
         device = tensors[0].device
@@ -1179,31 +1182,30 @@ class SharedRelay:
                 raise
         try:
             ipc = self._active_ipc_for(device, ipc_mode)
-            with (
-                nullcontext()
-                if ipc is not None or device.type != "cuda"
-                else manager.acquire([self.buffer])
-            ) as lease:
-                asynchronous = True if ipc is not None else (lease is not None and lease.pageable_bytes == 0)
-                failed = False
-                self._download_dirty = False
-                self._upload_dirty = False
-                self._active_ipc = ipc
-                try:
-                    if asynchronous:
-                        self._prepare_streams(device)
-                    yield asynchronous
-                except BaseException:
-                    failed = True
-                    # A failed exchange can leave unread ready/free signals. Do
-                    # not reuse its slots or control state in a later operation.
-                    self._mark_broken()
-                    raise
-                finally:
-                    self._active_ipc = None
-                    # Pin leases and source/destination storage must outlive DMA,
-                    # even if a peer fails after a ready signal was published.
-                    self._drain_streams(device, asynchronous=asynchronous, failed=failed)
+            asynchronous = (
+                True
+                if ipc is not None
+                else (self._buffer_pin.ensure_pinned() if device.type == "cuda" else False)
+            )
+            failed = False
+            self._download_dirty = False
+            self._upload_dirty = False
+            self._active_ipc = ipc
+            try:
+                if asynchronous:
+                    self._prepare_streams(device)
+                yield asynchronous
+            except BaseException:
+                failed = True
+                # A failed exchange can leave unread ready/free signals. Do
+                # not reuse its slots or control state in a later operation.
+                self._mark_broken()
+                raise
+            finally:
+                self._active_ipc = None
+                # Pin and source/destination storage must stay valid through DMA,
+                # even if a peer fails after a ready signal was published.
+                self._drain_streams(device, asynchronous=asynchronous, failed=failed)
         except BaseException:
             self._mark_broken()
             raise

@@ -17,7 +17,11 @@ from typing import Any
 import torch
 
 from ._host_memory import AlignedRegion
-from ._host_registration import HostRegistrationBackend, HostRegistrationRefusedError
+from ._host_registration import (
+    HostRegistrationBackend,
+    HostRegistrationRefusedError,
+    RuntimeHostRegistration,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -114,6 +118,16 @@ _RETAINED_LOCK = threading.Lock()
 def _retain_region(region: AlignedRegion) -> None:
     with _RETAINED_LOCK:
         _RETAINED_REGIONS[id(region)] = region
+
+
+_RETAINED_STORAGES: dict[int, torch.UntypedStorage] = {}
+_RETAINED_STORAGES_LOCK = threading.Lock()
+_DEFAULT_HOST_REGISTRATION: HostRegistrationBackend = RuntimeHostRegistration()
+
+
+def _retain_storage(storage: torch.UntypedStorage) -> None:
+    with _RETAINED_STORAGES_LOCK:
+        _RETAINED_STORAGES[id(storage)] = storage
 
 
 @dataclass(slots=True)
@@ -303,3 +317,143 @@ class _RegisteredRegion:
             return False
         self.close_region()
         return True
+
+
+@dataclass(slots=True)
+class _PinState:
+    storage: torch.UntypedStorage | None
+    pointer: int
+    size: int
+    backend: HostRegistrationBackend | None
+    pinned: bool
+    lock: threading.Lock
+
+
+def _finalize_pin_state(state: _PinState, label: str) -> None:
+    with state.lock:
+        storage = state.storage
+        if storage is None:
+            return
+        if state.pinned and state.backend is not None:
+            try:
+                state.backend.unregister(state.pointer)
+            except BaseException as error:
+                _retain_storage(storage)
+                state.pinned = False
+                state.storage = None
+                state.backend = None
+                if isinstance(error, Exception):
+                    logger.warning(
+                        "GC cleanup failed to unregister %s; retaining storage: %s",
+                        label,
+                        str(error),
+                    )
+                    return
+                raise
+            state.pinned = False
+        state.storage = None
+        state.backend = None
+
+
+class PinnedHostBuffer:
+    """Own optional in-place CUDA/HIP host registration over an existing CPU tensor."""
+
+    def __init__(
+        self,
+        tensor: torch.Tensor,
+        *,
+        backend: HostRegistrationBackend | None = None,
+        label: str = "host staging buffer",
+    ) -> None:
+        storage = tensor.untyped_storage()
+        state = _PinState(
+            storage=storage,
+            pointer=storage.data_ptr(),
+            size=storage.nbytes(),
+            backend=None,
+            pinned=False,
+            lock=threading.Lock(),
+        )
+        self._tensor: torch.Tensor | None = tensor
+        self._explicit_backend = backend
+        self._label = label
+        self._state = state
+        fin: weakref.finalize[[_PinState, str], Any] = weakref.finalize(
+            self, _finalize_pin_state, state, label
+        )
+        fin.atexit = False
+        self._finalizer = fin
+
+    @property
+    def tensor(self) -> torch.Tensor:
+        tensor = self._tensor
+        if tensor is None:
+            raise RuntimeError(f"{self._label} has already been closed.")
+        return tensor
+
+    @property
+    def pinned(self) -> bool:
+        return self._state.pinned
+
+    @property
+    def pointer(self) -> int:
+        return self._state.pointer
+
+    @property
+    def size(self) -> int:
+        return self._state.size
+
+    def ensure_pinned(self) -> bool:
+        """Lazily pin the backing storage with CUDA/HIP; return False if unavailable or refused."""
+        with self._state.lock:
+            if self._state.pinned:
+                return True
+            if self._state.storage is None:
+                raise RuntimeError(f"{self._label} has already been closed.")
+            if self._state.size == 0:
+                return True
+            backend = (
+                self._explicit_backend
+                if self._explicit_backend is not None
+                else _DEFAULT_HOST_REGISTRATION
+            )
+            try:
+                ok = backend.register(self._state.pointer, self._state.size)
+            except HostRegistrationRefusedError:
+                return False
+            if not ok:
+                return False
+            self._state.backend = backend
+            self._state.pinned = True
+            return True
+
+    def close(self) -> bool:
+        """Unregister the host buffer if pinned, retaining storage cleanly if unregistration fails."""
+        with self._state.lock:
+            storage = self._state.storage
+            if storage is None:
+                self._tensor = None
+                self._finalizer.detach()
+                return True
+            if self._state.pinned and self._state.backend is not None:
+                try:
+                    self._state.backend.unregister(self._state.pointer)
+                except Exception as error:
+                    _retain_storage(storage)
+                    self._state.pinned = False
+                    self._state.storage = None
+                    self._state.backend = None
+                    self._tensor = None
+                    self._finalizer.detach()
+                    logger.warning(
+                        "Unregistration failed for %s; retaining storage without retries: %s",
+                        self._label,
+                        str(error),
+                    )
+                    return False
+                self._state.pinned = False
+            self._state.storage = None
+            self._state.backend = None
+            self._tensor = None
+            self._finalizer.detach()
+            return True
