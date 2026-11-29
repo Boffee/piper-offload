@@ -28,6 +28,7 @@ from pathlib import Path
 from typing import Any, Protocol, Self, cast
 
 from . import _host_memory as host_memory
+from ._host_region import _shutdown_executor, _validate_int, _validate_power_of_two
 from .checkpoint import FileSlice
 
 if sys.platform == "win32":
@@ -82,17 +83,6 @@ class DirectReadRequest:
     destination: memoryview
     head_pad: int = 0
     aligned_target: bool = True
-
-
-def _validate_int(value: int, name: str, *, minimum: int) -> None:
-    if isinstance(value, bool) or not isinstance(value, int) or value < minimum:
-        bound = "non-negative" if minimum == 0 else ("positive" if minimum == 1 else f">= {minimum}")
-        raise ValueError(f"{name} must be a {bound} integer, got {value!r}.")
-
-
-def _validate_power_of_two(value: int, name: str) -> None:
-    if isinstance(value, bool) or not isinstance(value, int) or value <= 0 or (value & (value - 1)) != 0:
-        raise ValueError(f"{name} must be a positive power of two, got {value!r}.")
 
 
 def align_span(
@@ -151,19 +141,25 @@ class _CloseGate:
         self._closed = False
         self._inflight = 0
 
-    @contextmanager
-    def enter(self) -> Iterator[None]:
+    def acquire(self, *, allow_closing: bool = False) -> None:
         with self._lock:
-            if self._closing or self._closed:
+            if self._closed or (self._closing and not allow_closing):
                 raise RuntimeError("DirectFileReader is closed.")
             self._inflight += 1
+
+    def release(self) -> None:
+        with self._lock:
+            self._inflight -= 1
+            if self._inflight == 0:
+                self._cv.notify_all()
+
+    @contextmanager
+    def enter(self, *, allow_closing: bool = False) -> Iterator[None]:
+        self.acquire(allow_closing=allow_closing)
         try:
             yield
         finally:
-            with self._lock:
-                self._inflight -= 1
-                if self._inflight == 0:
-                    self._cv.notify_all()
+            self.release()
 
     def close_and_drain(self) -> tuple[bool, BaseException | None]:
         interrupt: BaseException | None = None
@@ -190,7 +186,7 @@ class _ResourcePool[T]:
 
     def __init__(
         self,
-        factory: Callable[[], T],
+        factory: Callable[[], T] | None,
         destroy: Callable[[T], None],
         *,
         max_idle: int = 8,
@@ -234,7 +230,9 @@ class _ResourcePool[T]:
         if evict is not None:
             self._safe_destroy(evict)
 
-        item = (self._factory if create is None else create)()
+        maker = self._factory if create is None else create
+        assert maker is not None
+        item = maker()
         with self._lock:
             closed = self._closed
         if closed:
@@ -393,13 +391,12 @@ class _PosixBackend:
         self._file_ref = weakref.ref(file)
         self._sector_size = DEFAULT_SECTOR_SIZE
         self._lock = threading.Lock()
-        self._caller_file_lock = threading.Lock()
         self._direct_fd: int | None = None
         self._retired_fds: list[int] = []
         self._closed = False
 
         raw_name = getattr(file, "name", None)
-        if direct_io and _O_DIRECT and hasattr(os, "preadv") and isinstance(raw_name, (str, bytes, os.PathLike)):
+        if direct_io and _O_DIRECT and isinstance(raw_name, (str, bytes, os.PathLike)):
             try:
                 opened = os.open(raw_name, os.O_RDONLY | _O_DIRECT)
             except OSError:
@@ -445,12 +442,6 @@ class _PosixBackend:
         except (OSError, ValueError):
             return None
 
-    def _preadv_or_fail(self, fd: int, target: memoryview, offset: int) -> int:
-        preadv = cast(Callable[[int, list[memoryview], int], int] | None, getattr(os, "preadv", None))
-        if preadv is None:
-            raise OSError("os.preadv is unavailable on this platform.")
-        return preadv(fd, [target], offset)
-
     def read_direct_chunk(self, target: memoryview, offset: int) -> int:
         with self._lock:
             if self._closed:
@@ -459,7 +450,7 @@ class _PosixBackend:
         if fd is None:
             raise _DowngradeDirectError
         try:
-            return self._preadv_or_fail(fd, target, offset)
+            return os.preadv(fd, [target], offset)  # type: ignore[attr-defined]
         except OSError as exc:
             if exc.errno == errno.EINVAL:
                 raise _DowngradeDirectError from exc
@@ -470,11 +461,7 @@ class _PosixBackend:
             if self._closed:
                 raise RuntimeError("DirectFileReader handle is closed.")
         file = self._require_file()
-        if hasattr(os, "preadv"):
-            return self._preadv_or_fail(file.fileno(), target, offset)
-        with self._caller_file_lock:
-            file.seek(offset)
-            return file.readinto(target) or 0
+        return os.preadv(file.fileno(), [target], offset)  # type: ignore[attr-defined]
 
     def after_buffered_read(self, aligned_offset: int, aligned_length: int) -> None:
         if aligned_length <= 0:
@@ -916,13 +903,6 @@ class _PreparedItem:
     dest_bytes: memoryview
 
 
-@dataclass(slots=True)
-class _HandleEntry:
-    weak_file: weakref.ref[io.BufferedReader]
-    handle: _ManagedFileHandle
-    finalizer: weakref.finalize[[], Any]
-
-
 class DirectFileReader:
     """Reusable parallel Direct I/O reader for ``FileSlice`` checkpoint spans."""
 
@@ -962,13 +942,20 @@ class DirectFileReader:
         self._lock = threading.Lock()
         self._close_lock = threading.Lock()
         self._gate = _CloseGate()
-        self._handles: dict[int, _HandleEntry] = {}
+        self._active_task = threading.local()
+        self._handles: weakref.WeakKeyDictionary[
+            io.BufferedReader, tuple[_ManagedFileHandle, weakref.finalize[[], Any]]
+        ] = weakref.WeakKeyDictionary()
         self._pool: ThreadPoolExecutor | None = None
-        self._scratch_pool = _ResourcePool(
-            lambda: self._allocate_scratch(DEFAULT_SECTOR_SIZE, DEFAULT_SECTOR_SIZE),
+        self._scratch_pool: _ResourcePool[_Scratch] = _ResourcePool(
+            None,
             lambda scratch: scratch.close(),
             max_idle=max(self._max_workers, 4),
         )
+
+    def _enter_gate(self) -> contextlib.AbstractContextManager[None]:
+        allow_closing = bool(getattr(self._active_task, "depth", 0) > 0)
+        return self._gate.enter(allow_closing=allow_closing)
 
     def __enter__(self) -> Self:
         return self
@@ -993,15 +980,6 @@ class DirectFileReader:
             raise ValueError(f"Allocated scratch buffer cannot satisfy {alignment}-byte sector alignment.")
         return _Scratch(region=region, size=new_size, base_ptr=base_ptr)
 
-    def _prune_dead_handles_locked(self) -> list[_ManagedFileHandle]:
-        dead_keys = [k for k, entry in self._handles.items() if entry.weak_file() is None]
-        retired: list[_ManagedFileHandle] = []
-        for k in dead_keys:
-            entry = self._handles.pop(k)
-            entry.finalizer.detach()
-            retired.append(entry.handle)
-        return retired
-
     def _create_handle(self, file: io.BufferedReader) -> _ManagedFileHandle:
         if self._win32_io is not None or sys.platform == "win32":
             backend: _IOBackend = _WindowsBackend(
@@ -1017,48 +995,35 @@ class DirectFileReader:
     def _handle_for(self, file: io.BufferedReader) -> _ManagedFileHandle:
         if getattr(file, "closed", False):
             raise ValueError("I/O operation on closed file.")
-        key = id(file)
-        stale: list[_ManagedFileHandle] = []
         with self._lock:
-            entry = self._handles.get(key)
+            entry = self._handles.get(file)
             if entry is not None:
-                if entry.weak_file() is file:
-                    return entry.handle
-                self._handles.pop(key)
-                entry.finalizer.detach()
-                stale.append(entry.handle)
-        for handle in stale:
-            handle.close()
+                return entry[0]
 
         new_handle = self._create_handle(file)
-        discard: list[_ManagedFileHandle] = []
         chosen = new_handle
+        duplicate: _ManagedFileHandle | None = None
         with self._lock:
-            discard.extend(self._prune_dead_handles_locked())
-            existing = self._handles.get(key)
-            if existing is not None and existing.weak_file() is file:
-                discard.append(new_handle)
-                chosen = existing.handle
+            existing = self._handles.get(file)
+            if existing is not None:
+                duplicate = new_handle
+                chosen = existing[0]
             else:
-                if existing is not None:
-                    self._handles.pop(key)
-                    existing.finalizer.detach()
-                    discard.append(existing.handle)
                 fin: weakref.finalize[[], Any] = weakref.finalize(file, new_handle.close)
                 fin.atexit = False
-                self._handles[key] = _HandleEntry(weak_file=weakref.ref(file), handle=new_handle, finalizer=fin)
-        for handle in discard:
-            handle.close()
+                self._handles[file] = (new_handle, fin)
+        if duplicate is not None:
+            duplicate.close()
         return chosen
 
     def is_direct(self, file: io.BufferedReader) -> bool:
         """Return whether Direct I/O is currently active for ``file``."""
-        with self._gate.enter():
+        with self._enter_gate():
             return self._handle_for(file).is_direct
 
     def sector_size(self, file: io.BufferedReader) -> int:
         """Return the required alignment sector size in bytes for ``file``."""
-        with self._gate.enter():
+        with self._enter_gate():
             return self._handle_for(file).sector_size
 
     def read_aligned(
@@ -1070,11 +1035,11 @@ class DirectFileReader:
         destination: memoryview,
     ) -> int:
         """Read one already-aligned span from ``file`` into ``destination``."""
-        with self._gate.enter():
-            if destination.readonly:
-                raise ValueError("Aligned read target must be writable.")
-            if not destination.c_contiguous:
-                raise ValueError("Aligned read target must be C-contiguous.")
+        if destination.readonly:
+            raise ValueError("Aligned read target must be writable.")
+        if not destination.c_contiguous:
+            raise ValueError("Aligned read target must be C-contiguous.")
+        with self._enter_gate():
             byte_view, temp_view = _normalize_byte_view(destination)
             try:
                 return self._handle_for(file).read_aligned(
@@ -1087,6 +1052,58 @@ class DirectFileReader:
                 if temp_view is not None:
                     temp_view.release()
 
+    def _get_pool(self) -> ThreadPoolExecutor:
+        with self._lock:
+            if self._pool is None:
+                self._pool = ThreadPoolExecutor(
+                    max_workers=self._max_workers,
+                    thread_name_prefix="piper-offload-dio",
+                )
+            return self._pool
+
+    def _submit_task[T](self, fn: Callable[[], T]) -> Future[T]:
+        """Submit non-reentrant ``fn`` onto this reader's worker pool while keeping close gate held.
+
+        Must only be used by internal callers (such as ``PinnedBounceRing``) whose
+        ``fn`` invokes non-submitting handle reads like ``read_aligned``; calling
+        ``read_into()`` or ``_submit_task()`` inside ``fn`` can deadlock the pool.
+        """
+        gate_lock = threading.Lock()
+        gate_released = False
+
+        def _release_once(_fut: object = None) -> None:
+            nonlocal gate_released
+            with gate_lock:
+                if gate_released:
+                    return
+                gate_released = True
+            self._gate.release()
+
+        future: Future[T] | None = None
+        self._gate.acquire()
+        try:
+            pool = self._get_pool()
+
+            def _run() -> T:
+                prev = getattr(self._active_task, "depth", 0)
+                self._active_task.depth = prev + 1
+                try:
+                    return fn()
+                finally:
+                    self._active_task.depth = prev
+
+            future = pool.submit(_run)
+            future.add_done_callback(_release_once)
+            return future
+        except BaseException:
+            if future is not None:
+                future.cancel()
+                while not future.done():
+                    with contextlib.suppress(BaseException):
+                        future.result()
+            _release_once()
+            raise
+
     def _submit_or_inline(self, tasks: Sequence[Callable[[], object]]) -> None:
         if not tasks:
             return
@@ -1094,13 +1111,7 @@ class DirectFileReader:
             for task in tasks:
                 task()
             return
-        with self._lock:
-            if self._pool is None:
-                self._pool = ThreadPoolExecutor(
-                    max_workers=self._max_workers,
-                    thread_name_prefix="piper-offload-dio",
-                )
-            pool = self._pool
+        pool = self._get_pool()
 
         futures: list[Future[object]] = []
         try:
@@ -1179,7 +1190,7 @@ class DirectFileReader:
 
     def read_into(self, requests: Sequence[DirectReadRequest]) -> None:
         """Execute all ``requests`` using coalesced scratch or zero-copy direct reads."""
-        with self._gate.enter():
+        with self._enter_gate():
             if not requests:
                 return
             owned_views: list[memoryview] = []
@@ -1335,20 +1346,6 @@ class DirectFileReader:
         finally:
             self._scratch_pool.checkin(scratch)
 
-    @staticmethod
-    def _shutdown_pool(pool: ThreadPoolExecutor | None, interrupt: BaseException | None) -> BaseException | None:
-        if pool is None:
-            return interrupt
-        while True:
-            try:
-                pool.shutdown(wait=True)
-                return interrupt
-            except KeyboardInterrupt as exc:
-                if interrupt is None:
-                    interrupt = exc
-            except BaseException as exc:
-                return exc if interrupt is None else interrupt
-
     def close(self) -> None:
         """Drain active I/O calls, join workers, and release handles and scratch buffers."""
         with self._close_lock:
@@ -1357,14 +1354,17 @@ class DirectFileReader:
                 return
             with self._lock:
                 pool, self._pool = self._pool, None
-                handles, self._handles = self._handles, {}
+                entries = list(self._handles.values())
+                self._handles.clear()
 
-            interrupt = self._shutdown_pool(pool, interrupt)
+            pool_err = _shutdown_executor(pool)
+            if interrupt is None and pool_err is not None:
+                interrupt = pool_err
 
-            for entry in handles.values():
+            for handle, fin in entries:
                 try:
-                    entry.finalizer.detach()
-                    entry.handle.close()
+                    fin.detach()
+                    handle.close()
                 except BaseException as exc:
                     if interrupt is None:
                         interrupt = exc

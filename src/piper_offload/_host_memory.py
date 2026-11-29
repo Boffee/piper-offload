@@ -2,8 +2,8 @@
 
 Linux allocations use anonymous mappings and Windows allocations use
 ``VirtualAlloc`` regions. Budget fractions reflect safe defaults (70% pinned /
-80% total host on Linux bounded by cgroups; 45% pinned / 75% total host on
-Windows WDDM).
+10% private overflow on Linux bounded by cgroups; 45% pinned / 30% private
+overflow on Windows WDDM).
 """
 
 import logging
@@ -15,8 +15,8 @@ from typing import Protocol
 
 if sys.platform == "win32":
     from ._host_memory_windows import (
-        DEFAULT_HOST_FRACTION,
         DEFAULT_PIN_FRACTION,
+        DEFAULT_PRIVATE_FRACTION,
         available_memory,
     )
     from ._host_memory_windows import (
@@ -24,8 +24,8 @@ if sys.platform == "win32":
     )
 else:
     from ._host_memory_linux import (
-        DEFAULT_HOST_FRACTION,
         DEFAULT_PIN_FRACTION,
+        DEFAULT_PRIVATE_FRACTION,
         available_memory,
     )
     from ._host_memory_linux import (
@@ -43,6 +43,10 @@ class AlignedRegion(Buffer, Protocol):
 
 def allocate_aligned_region(size: int) -> AlignedRegion:
     """Allocate ``size`` bytes of page-aligned private host memory."""
+    if isinstance(size, bool) or not isinstance(size, int) or size <= 0 or size % mmap.PAGESIZE != 0:
+        raise ValueError(
+            f"Aligned host region size must be a positive multiple of {mmap.PAGESIZE}, got {size!r}."
+        )
     return _platform_allocate_aligned_region(size)
 
 
@@ -66,17 +70,17 @@ def default_pin_budget() -> int:
     return _default_budget(DEFAULT_PIN_FRACTION, "host pin budget")
 
 
-def default_host_budget() -> int:
-    """Default total Tier 2a + Tier 2b host memory ceiling, rounded down to OS pages."""
-    return _default_budget(DEFAULT_HOST_FRACTION, "host memory budget")
+def default_private_budget() -> int:
+    """Default Tier 2b private overflow memory budget, rounded down to OS pages."""
+    return _default_budget(DEFAULT_PRIVATE_FRACTION, "private host memory budget")
 
 
 __all__ = [
-    "DEFAULT_HOST_FRACTION",
     "DEFAULT_PIN_FRACTION",
+    "DEFAULT_PRIVATE_FRACTION",
     "AlignedRegion",
     "allocate_aligned_region",
     "available_memory",
-    "default_host_budget",
     "default_pin_budget",
+    "default_private_budget",
 ]

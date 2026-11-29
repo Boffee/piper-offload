@@ -12,6 +12,7 @@ import functools
 import logging
 import mmap
 import sys
+import threading
 import weakref
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -20,7 +21,7 @@ from typing import cast
 logger = logging.getLogger(__name__)
 
 DEFAULT_PIN_FRACTION = 0.45
-DEFAULT_HOST_FRACTION = 0.75
+DEFAULT_PRIVATE_FRACTION = 0.30
 
 _MEM_COMMIT = 0x1000
 _MEM_RESERVE = 0x2000
@@ -78,7 +79,7 @@ class VirtualRegion:
     region refuses new exports with ``ValueError``.
     """
 
-    __slots__ = ("__weakref__", "_exports", "_kernel", "_released", "address", "size")
+    __slots__ = ("__weakref__", "_exports", "_kernel", "_lock", "_released", "address", "size")
 
     def __init__(self, size: int) -> None:
         kernel = _kernel32()
@@ -88,31 +89,39 @@ class VirtualRegion:
         self.address = address
         self.size = size
         self._kernel = kernel
+        self._lock = threading.RLock()
         self._exports = 0
         # Registered memory must not be freed at interpreter exit, before the runtime unregisters it.
         self._released = weakref.finalize(self, _release, kernel, address)
         self._released.atexit = False
 
     def __buffer__(self, flags: int, /) -> memoryview:
-        if self.closed:
-            raise ValueError("region is closed")
-        view = _from_memory()(self.address, self.size, _PYBUF_WRITE)
-        self._exports += 1
-        return view
+        with self._lock:
+            if not self._released.alive:
+                raise ValueError("region is closed")
+            view = _from_memory()(self.address, self.size, _PYBUF_WRITE)
+            self._exports += 1
+            return view
 
     def __release_buffer__(self, view: memoryview, /) -> None:
-        if hasattr(self, "_exports"):
-            self._exports -= 1
+        lock = getattr(self, "_lock", None)
+        if lock is None:
+            return
+        with lock:
+            if hasattr(self, "_exports") and self._exports > 0:
+                self._exports -= 1
 
     @property
     def closed(self) -> bool:
-        return not self._released.alive
+        with self._lock:
+            return not self._released.alive
 
     def close(self) -> None:
         """Release the pages; idempotent. Raises ``BufferError`` while an export is alive."""
-        if self._exports:
-            raise BufferError("cannot close a region while its buffer is exported")
-        self._released()
+        with self._lock:
+            if self._exports:
+                raise BufferError("cannot close a region while its buffer is exported")
+            self._released()
 
 
 class _MemoryStatus(ctypes.Structure):
@@ -156,8 +165,8 @@ def allocate_aligned_region(size: int) -> VirtualRegion:
 
 
 __all__ = [
-    "DEFAULT_HOST_FRACTION",
     "DEFAULT_PIN_FRACTION",
+    "DEFAULT_PRIVATE_FRACTION",
     "VirtualRegion",
     "allocate_aligned_region",
     "available_memory",

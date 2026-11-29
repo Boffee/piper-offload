@@ -7,7 +7,10 @@ import gc
 import logging
 import math
 import mmap
+import sys
 import threading
+import time
+import weakref
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import Mock
@@ -17,16 +20,19 @@ import torch
 
 from tests.test_checkpoint import _write as _write_safetensors
 
+import piper_offload._bounce_ring as bounce_ring_mod
 import piper_offload._host_memory as host_memory
 import piper_offload._host_memory_linux as linux_memory
 import piper_offload._host_memory_windows as windows_memory
+import piper_offload._host_region as host_region_mod
+import piper_offload._host_registration as host_registration_mod
 import piper_offload._transfer_priority as transfer_priority
 import piper_offload.host_arena as host_arena_mod
 from piper_offload import MappedCheckpoint
 from piper_offload._direct_io import DirectFileReader, DirectReadRequest, align_span
 from piper_offload._host_registration import HostRegistrationError, HostRegistrationRefusedError
 from piper_offload.checkpoint import file_slice
-from piper_offload.host_arena import HostSlabArena, PinnedBounceRing
+from piper_offload.host_arena import AllocFailure, AllocResult, HostSlabArena, PinnedBounceRing
 
 PAGE = mmap.PAGESIZE
 CUDA = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA/HIP device required")
@@ -75,25 +81,25 @@ class TestHostMemoryBudgetsAndRegions:
         monkeypatch.setattr(torch.cuda, "init", init_cuda)
         monkeypatch.setattr(host_memory, "available_memory", lambda: 100 * 1024 * PAGE)
         monkeypatch.setattr(host_memory, "DEFAULT_PIN_FRACTION", linux_memory.DEFAULT_PIN_FRACTION)
-        monkeypatch.setattr(host_memory, "DEFAULT_HOST_FRACTION", linux_memory.DEFAULT_HOST_FRACTION)
+        monkeypatch.setattr(host_memory, "DEFAULT_PRIVATE_FRACTION", linux_memory.DEFAULT_PRIVATE_FRACTION)
         assert math.isclose(linux_memory.DEFAULT_PIN_FRACTION, 0.70, abs_tol=1e-12)
-        assert math.isclose(linux_memory.DEFAULT_HOST_FRACTION, 0.80, abs_tol=1e-12)
+        assert math.isclose(linux_memory.DEFAULT_PRIVATE_FRACTION, 0.10, abs_tol=1e-12)
         assert host_memory.default_pin_budget() == int(100 * 1024 * PAGE * 0.70) // PAGE * PAGE
-        assert host_memory.default_host_budget() == int(100 * 1024 * PAGE * 0.80) // PAGE * PAGE
+        assert host_memory.default_private_budget() == int(100 * 1024 * PAGE * 0.10) // PAGE * PAGE
 
         monkeypatch.setattr(host_memory, "DEFAULT_PIN_FRACTION", windows_memory.DEFAULT_PIN_FRACTION)
-        monkeypatch.setattr(host_memory, "DEFAULT_HOST_FRACTION", windows_memory.DEFAULT_HOST_FRACTION)
+        monkeypatch.setattr(host_memory, "DEFAULT_PRIVATE_FRACTION", windows_memory.DEFAULT_PRIVATE_FRACTION)
         assert math.isclose(windows_memory.DEFAULT_PIN_FRACTION, 0.45, abs_tol=1e-12)
-        assert math.isclose(windows_memory.DEFAULT_HOST_FRACTION, 0.75, abs_tol=1e-12)
+        assert math.isclose(windows_memory.DEFAULT_PRIVATE_FRACTION, 0.30, abs_tol=1e-12)
         assert host_memory.default_pin_budget() == int(100 * 1024 * PAGE * 0.45) // PAGE * PAGE
-        assert host_memory.default_host_budget() == int(100 * 1024 * PAGE * 0.75) // PAGE * PAGE
+        assert host_memory.default_private_budget() == int(100 * 1024 * PAGE * 0.30) // PAGE * PAGE
 
         def boom() -> int:
             raise OSError("unavailable")
 
         monkeypatch.setattr(host_memory, "available_memory", boom)
         assert host_memory.default_pin_budget() == 0
-        assert host_memory.default_host_budget() == 0
+        assert host_memory.default_private_budget() == 0
 
         # Exact rational rounding avoids losing a page to binary float truncation (90 * 0.70 == 63).
         monkeypatch.setattr(host_memory, "available_memory", lambda: 90 * PAGE)
@@ -187,19 +193,13 @@ class TestHostSlabArena:
             guard1.release()
             guard2.release()
 
-    def test_oversized_hint_and_power_of_two_alignments(self) -> None:
+    def test_oversized_and_power_of_two_alignments(self) -> None:
         backend = _FakeBackend()
         with HostSlabArena(pinned=True, slab_bytes=4 * PAGE, backend=backend) as arena:
             big = arena.allocate(10 * PAGE)
             assert big is not None and big.size == 10 * PAGE
             assert arena.stats.reserved_bytes == 10 * PAGE
             big.release()
-            arena.clear()
-
-            hinted = arena.allocate(PAGE, slab_hint_bytes=2 * PAGE)
-            assert hinted is not None
-            assert arena.stats.reserved_bytes == 2 * PAGE
-            hinted.release()
             arena.clear()
 
             high_align = arena.allocate(128, alignment=8 * PAGE)
@@ -316,19 +316,30 @@ class TestHostSlabArena:
             assert closed_regions == [2 * PAGE]
 
         backend3 = _FakeBackend()
-        arena3 = HostSlabArena(pinned=True, slab_bytes=4 * PAGE, backend=backend3)
-        x = arena3.allocate(PAGE)
-        assert x is not None
-        ptr = next(iter(backend3.registered))
-        backend3.unregister_errors.add(ptr)
-        x.release()
-        with pytest.raises(RuntimeError, match="Could not release 1"):
-            arena3.clear()
-        assert arena3.stats.slab_count == 1
-        assert arena3.stats.unregistration_failures == 1
-        backend3.unregister_errors.clear()
-        arena3.close()
-        assert arena3.stats.slab_count == 0
+        with host_region_mod._RETAINED_LOCK:
+            before_keys = set(host_region_mod._RETAINED_REGIONS)
+        try:
+            arena3 = HostSlabArena(pinned=True, slab_bytes=4 * PAGE, backend=backend3)
+            x = arena3.allocate(PAGE)
+            assert x is not None
+            ptr = next(iter(backend3.registered))
+            backend3.unregister_errors.add(ptr)
+            x.release()
+            with pytest.raises(RuntimeError, match="Could not release 1"):
+                arena3.clear()
+            assert arena3.stats.slab_count == 0
+            assert arena3.stats.unregistration_failures == 1
+            with host_region_mod._RETAINED_LOCK:
+                assert len(set(host_region_mod._RETAINED_REGIONS) - before_keys) == 1
+            # Detach-on-failure means subsequent close does not retry and succeeds cleanly.
+            backend3.unregister_errors.clear()
+            arena3.close()
+        finally:
+            with host_region_mod._RETAINED_LOCK:
+                for key in set(host_region_mod._RETAINED_REGIONS) - before_keys:
+                    retained = host_region_mod._RETAINED_REGIONS.pop(key, None)
+                    if retained is not None:
+                        retained.close()
 
         arena4 = HostSlabArena(pinned=False, slab_bytes=2 * PAGE)
         y = arena4.allocate(PAGE)
@@ -337,20 +348,18 @@ class TestHostSlabArena:
         y.release()
         with caplog.at_level(logging.WARNING):
             arena4.close()
-        assert arena4.stats.slab_count == 1
-        assert "surviving buffer references" not in caplog.text
-        dangling_mv.release()
         assert arena4.stats.slab_count == 0
+        assert "surviving buffer references" in caplog.text
+        dangling_mv.release()
 
-    def test_finalizer_returns_slab_after_close_and_thread_stress(self) -> None:
+    def test_explicit_release_returns_slab_after_close_and_thread_stress(self) -> None:
         backend = _FakeBackend()
         arena = HostSlabArena(pinned=True, slab_bytes=8 * PAGE, backend=backend)
         alloc = arena.allocate(PAGE)
         assert alloc is not None
         arena.close()
         assert arena.stats.slab_count == 1
-        del alloc
-        gc.collect()
+        alloc.release()
         assert arena.stats.slab_count == 0
         assert not backend.registered
 
@@ -421,7 +430,7 @@ class TestHostSlabArena:
             assert oom_arena.stats.slab_count == 1
             big.release()
 
-    def test_tensor_and_view_lifetimes_prevent_reuse_and_validate_templates(self) -> None:
+    def test_tensor_view_validation_and_explicit_release(self) -> None:
         backend = _FakeBackend()
         arena = HostSlabArena(pinned=True, slab_bytes=4 * PAGE, backend=backend)
 
@@ -430,10 +439,6 @@ class TestHostSlabArena:
         off1 = a1.offset
         t1 = a1.as_uint8_tensor()
         t1.fill_(42)
-        del a1
-        gc.collect()
-        # Dropping ArenaAllocation handle while t1 is alive must keep span leased.
-        assert arena.stats.live_allocations == 1
 
         a2 = arena.allocate(PAGE)
         assert a2 is not None and a2.offset != off1
@@ -451,17 +456,15 @@ class TestHostSlabArena:
         with pytest.raises(ValueError, match="exceeding"):
             a2.tensor_view(zero_oob)
 
-        # Explicit release while tensor_view is alive protects span even past arena.close().
         tmpl = torch.arange(64, dtype=torch.float32)
         held_view = a2.tensor_view(tmpl)
         held_view.copy_(tmpl)
-        a2.release()
-        arena.close()
-        assert arena.stats.slab_count == 1
         torch.testing.assert_close(held_view, tmpl, rtol=0, atol=0)
 
         del t1, held_view
-        gc.collect()
+        a1.release()
+        a2.release()
+        arena.close()
         assert arena.stats.slab_count == 0
         assert not backend.registered
 
@@ -509,76 +512,9 @@ class TestHostSlabArena:
         gc.collect()
         assert not backend.registered
 
-    def test_plan_slab_bytes_accounts_for_existing_slab_holes(self) -> None:
-        backend = _FakeBackend()
-        with HostSlabArena(pinned=True, slab_bytes=4 * PAGE, backend=backend) as arena:
-            live = arena.allocate(2 * PAGE, alignment=PAGE, slab_hint_bytes=3 * PAGE)
-            hole = arena.allocate(PAGE, alignment=PAGE)
-            assert live is not None and hole is not None
-            hole.release()
-            assert arena.stats.slab_count == 1
-            assert arena.stats.reserved_bytes == 3 * PAGE
-
-            assert (
-                arena.plan_slab_bytes(2 * PAGE, PAGE, [(PAGE, PAGE)])
-                == 2 * PAGE
-            )
-            assert (
-                arena.plan_slab_bytes(2 * PAGE, PAGE, [(PAGE, PAGE), (PAGE, PAGE)])
-                == 3 * PAGE
-            )
-            live.release()
-
-    def test_plan_slab_bytes_stops_at_unfitting_and_slab_overflowing_followups(self) -> None:
-        backend = _FakeBackend()
-        with HostSlabArena(pinned=True, slab_bytes=4 * PAGE, backend=backend) as arena:
-            assert (
-                arena.plan_slab_bytes(
-                    PAGE,
-                    PAGE,
-                    [(2 * PAGE, PAGE), (PAGE, PAGE)],
-                    max_bytes=2 * PAGE,
-                )
-                == PAGE
-            )
-            assert (
-                arena.plan_slab_bytes(
-                    3 * PAGE,
-                    PAGE,
-                    [(3 * PAGE, PAGE), (PAGE, PAGE)],
-                )
-                == 3 * PAGE
-            )
-
-    def test_plan_slab_bytes_short_circuits_when_first_fits_existing_slab(self) -> None:
-        backend = _FakeBackend()
-        with HostSlabArena(pinned=True, slab_bytes=4 * PAGE, backend=backend) as arena:
-            alloc = arena.allocate(PAGE, alignment=PAGE, slab_hint_bytes=3 * PAGE)
-            assert alloc is not None
-
-            def unexpected_following():
-                raise AssertionError("following iterable should not be consumed on fast-path hit")
-                yield (PAGE, PAGE)  # pragma: no cover
-
-            assert arena.plan_slab_bytes(PAGE, PAGE, unexpected_following()) == PAGE
-            alloc.release()
-
-    def test_plan_slab_bytes_matches_empty_slab_trim_under_max_bytes(self) -> None:
-        backend = _FakeBackend()
-        with HostSlabArena(pinned=True, max_bytes=4 * PAGE, slab_bytes=4 * PAGE, backend=backend) as arena:
-            alloc = arena.allocate(2 * PAGE, alignment=PAGE, slab_hint_bytes=2 * PAGE)
-            assert alloc is not None
-            alloc.release()
-            assert arena.stats.slab_count == 1 and arena.stats.live_allocations == 0
-            # Empty 2p slab will be trimmed to fit 3p, leaving 1p headroom in the new slab.
-            assert (
-                arena.plan_slab_bytes(3 * PAGE, PAGE, [(PAGE, PAGE)], max_bytes=4 * PAGE)
-                == 4 * PAGE
-            )
-
 
 class TestPinnedBounceRing:
-    def test_lazy_init_budget_clamping_and_registration_refusal(
+    def test_lazy_init_fixed_geometry_and_registration_refusal(
         self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
     ) -> None:
         init_cuda = Mock(side_effect=AssertionError("CUDA must not initialize"))
@@ -593,18 +529,13 @@ class TestPinnedBounceRing:
         assert not ring.is_initialized
         ring.close()
 
-        # Disabled when budget is smaller than 2 sectors.
-        tiny = PinnedBounceRing(slot_bytes=4 * PAGE, num_slots=2, max_bytes=PAGE, backend=backend)
-        assert not tiny._ensure_initialized()
-        tiny.close()
-
-        # Finite budget clamps geometry cleanly and registers once.
-        capped = PinnedBounceRing(slot_bytes=4 * PAGE, num_slots=4, max_bytes=5 * PAGE, backend=backend)
-        assert capped._ensure_initialized()
-        assert capped.reserved_bytes == 4 * PAGE
-        assert capped.num_slots == 2 and capped.slot_bytes == 2 * PAGE
+        # Fixed geometry initializes num_slots * slot_bytes and registers once.
+        fixed = PinnedBounceRing(slot_bytes=2 * PAGE, num_slots=2, backend=backend)
+        assert fixed._ensure_initialized()
+        assert fixed.reserved_bytes == 4 * PAGE
+        assert fixed.num_slots == 2 and fixed.slot_bytes == 2 * PAGE
         with caplog.at_level(logging.WARNING):
-            capped.close()
+            fixed.close()
         assert "surviving references" not in caplog.text
         assert not backend.registered
 
@@ -736,30 +667,41 @@ class TestPinnedBounceRing:
                 torch.testing.assert_close(dst_serial.cpu(), t_large, rtol=0, atol=0)
 
     @CUDA
-    def test_stream_file_slice_errors_do_not_leak_slots_and_close_retries(self, tmp_path: Path) -> None:
+    def test_stream_file_slice_errors_do_not_leak_slots_and_close_retains(self, tmp_path: Path) -> None:
         bad_file = tmp_path / "trunc.bin"
         bad_file.write_bytes(b"z" * 1000)
 
         from piper_offload.checkpoint import FileSlice
 
         backend = _FakeBackend()
-        with bad_file.open("rb") as f, DirectFileReader(direct_io=False) as reader:
-            ring = PinnedBounceRing(slot_bytes=2 * PAGE, num_slots=3, backend=backend)
-            dst = torch.empty(40 * 1024 // 4, dtype=torch.float32, device="cuda")
-            with pytest.raises(OSError, match="checkpoint ended"):
-                ring.stream_file_slice_to_device(dst, FileSlice(f, 0, 40 * 1024), reader=reader)
-            # Failed unregister on close retains ring and succeeds on retry.
-            assert ring.is_initialized
-            ptr = next(iter(backend.registered))
-            backend.unregister_errors.add(ptr)
-            with pytest.raises(HostRegistrationError):
+        with host_region_mod._RETAINED_LOCK:
+            before_keys = set(host_region_mod._RETAINED_REGIONS)
+        try:
+            with bad_file.open("rb") as f, DirectFileReader(direct_io=False) as reader:
+                ring = PinnedBounceRing(slot_bytes=2 * PAGE, num_slots=3, backend=backend)
+                dst = torch.empty(40 * 1024 // 4, dtype=torch.float32, device="cuda")
+                with pytest.raises(OSError, match="checkpoint ended"):
+                    ring.stream_file_slice_to_device(dst, FileSlice(f, 0, 40 * 1024), reader=reader)
+                # Failed unregister on close retains backing in _RETAINED_REGIONS and closes ring without retrying.
+                assert ring.is_initialized
+                ptr = next(iter(backend.registered))
+                backend.unregister_errors.add(ptr)
+                with pytest.raises(RuntimeError, match="remains retained"):
+                    ring.close()
+                assert ring.unregistration_failures == 1
+                assert ring._state is bounce_ring_mod._RingState.CLOSED
+                assert not ring.is_initialized
+                assert not ring.copy_pageable_to_device(dst, torch.empty(dst.shape))
+                with host_region_mod._RETAINED_LOCK:
+                    assert len(set(host_region_mod._RETAINED_REGIONS) - before_keys) == 1
+                backend.unregister_errors.clear()
                 ring.close()
-            assert ring.unregistration_failures == 1
-            assert not ring.is_initialized
-            assert not ring.copy_pageable_to_device(dst, torch.empty(dst.shape))
-            backend.unregister_errors.clear()
-            ring.close()
-            assert not backend.registered
+        finally:
+            with host_region_mod._RETAINED_LOCK:
+                for key in set(host_region_mod._RETAINED_REGIONS) - before_keys:
+                    retained = host_region_mod._RETAINED_REGIONS.pop(key, None)
+                    if retained is not None:
+                        retained.close()
 
     def test_live_view_keeps_ring_export_and_gc_teardown_and_validation(
         self, caplog: pytest.LogCaptureFixture
@@ -828,16 +770,16 @@ class TestPinnedBounceRing:
                 stream=_BrokenStream(device=0),
             )
         assert not p_ring.is_initialized
-        with host_arena_mod._RETAINED_LOCK:
-            before_keys = set(host_arena_mod._RETAINED_REGIONS)
+        with host_region_mod._RETAINED_LOCK:
+            before_keys = set(host_region_mod._RETAINED_REGIONS)
         try:
             p_ring.close()
-            with host_arena_mod._RETAINED_LOCK:
-                assert len(set(host_arena_mod._RETAINED_REGIONS) - before_keys) >= 1
+            with host_region_mod._RETAINED_LOCK:
+                assert len(set(host_region_mod._RETAINED_REGIONS) - before_keys) >= 1
         finally:
-            with host_arena_mod._RETAINED_LOCK:
-                for key in set(host_arena_mod._RETAINED_REGIONS) - before_keys:
-                    host_arena_mod._RETAINED_REGIONS.pop(key, None)
+            with host_region_mod._RETAINED_LOCK:
+                for key in set(host_region_mod._RETAINED_REGIONS) - before_keys:
+                    host_region_mod._RETAINED_REGIONS.pop(key, None)
 
     @CUDA
     def test_concurrent_pipelined_streaming_no_deadlock_and_1slot_yield(
@@ -895,21 +837,16 @@ class TestHostArenaAndRingRegressions:
                     alloc = arena.allocate(PAGE)
                     assert alloc is not None
                     mv = alloc.aligned_view()
-                    cycle: list[object] = [alloc, mv]
+                    t = alloc.as_uint8_tensor()
+                    cycle: list[object] = [alloc, mv, t]
                     cycle.append(cycle)
+                    mv.release()
+                    del t
+                    alloc.release()
                     del alloc, mv, cycle
-                for _ in range(10):
-                    alloc = arena.allocate(PAGE)
-                    assert alloc is not None
-                    sv = host_arena_mod._SpanView(alloc._lease, alloc.offset, alloc.offset + alloc.size)
-                    mv = memoryview(sv)
-                    cycle = [alloc, sv, mv]
-                    cycle.append(cycle)
-                    del alloc, sv, mv, cycle
                 gc.collect()
                 assert arena.stats.used_bytes == 0
                 assert arena.stats.live_allocations == 0
-                assert not host_arena_mod._ACTIVE_SPAN_EXPORTS
             finally:
                 gc.set_threshold(*old_threshold)
 
@@ -1024,23 +961,24 @@ class TestHostArenaAndRingRegressions:
                 raise RuntimeError("event sync failed")
 
         backend = _FakeBackend()
-        with host_arena_mod._RETAINED_LOCK:
-            before_keys = set(host_arena_mod._RETAINED_REGIONS)
+        with host_region_mod._RETAINED_LOCK:
+            before_keys = set(host_region_mod._RETAINED_REGIONS)
         try:
             ring = PinnedBounceRing(slot_bytes=4 * PAGE, num_slots=2, backend=backend)
             assert ring._ensure_initialized()
             assert len(backend.registered) == 1
             assert ring._res.slots is not None
             ring._res.slots[0].event = _ExplodingEvent()  # type: ignore[assignment]
+            ring._res.slots[0].event_pending = True
             del ring
             gc.collect()
             assert len(backend.registered) == 1
-            with host_arena_mod._RETAINED_LOCK:
-                assert len(set(host_arena_mod._RETAINED_REGIONS) - before_keys) == 1
+            with host_region_mod._RETAINED_LOCK:
+                assert len(set(host_region_mod._RETAINED_REGIONS) - before_keys) == 1
         finally:
-            with host_arena_mod._RETAINED_LOCK:
-                for key in set(host_arena_mod._RETAINED_REGIONS) - before_keys:
-                    host_arena_mod._RETAINED_REGIONS.pop(key, None)
+            with host_region_mod._RETAINED_LOCK:
+                for key in set(host_region_mod._RETAINED_REGIONS) - before_keys:
+                    host_region_mod._RETAINED_REGIONS.pop(key, None)
 
     def test_bounce_ring_close_recovers_after_keyboard_interrupt_in_checked_out_wait(self) -> None:
         backend = _FakeBackend()
@@ -1118,22 +1056,23 @@ class TestPinnedBounceRingCudaRegressions:
                 raise RuntimeError("sync should be skipped")
 
         backend = _FakeBackend()
-        with host_arena_mod._RETAINED_LOCK:
-            before_keys = set(host_arena_mod._RETAINED_REGIONS)
+        with host_region_mod._RETAINED_LOCK:
+            before_keys = set(host_region_mod._RETAINED_REGIONS)
         try:
             ring = PinnedBounceRing(slot_bytes=4 * PAGE, num_slots=2, backend=backend)
             assert ring._ensure_initialized()
             assert ring._res.slots is not None and len(ring._res.slots) == 2
             ring._res.slots[1].event = _ExplodingEvent()  # type: ignore[assignment]
+            ring._res.slots[1].event_pending = True
             ring._res.poisoned = True
             ring.close()
             assert len(backend.registered) == 1
-            with host_arena_mod._RETAINED_LOCK:
-                assert len(set(host_arena_mod._RETAINED_REGIONS) - before_keys) == 1
+            with host_region_mod._RETAINED_LOCK:
+                assert len(set(host_region_mod._RETAINED_REGIONS) - before_keys) == 1
         finally:
-            with host_arena_mod._RETAINED_LOCK:
-                for key in set(host_arena_mod._RETAINED_REGIONS) - before_keys:
-                    host_arena_mod._RETAINED_REGIONS.pop(key, None)
+            with host_region_mod._RETAINED_LOCK:
+                for key in set(host_region_mod._RETAINED_REGIONS) - before_keys:
+                    host_region_mod._RETAINED_REGIONS.pop(key, None)
 
     @staticmethod
     def _install_pipelined_interrupt_hooks(
@@ -1249,13 +1188,13 @@ class TestHostArenaFinalReviewRegressions:
                 if not tripped:
                     tripped = True
                     raise RuntimeError("boom after init_backing")
-                return host_arena_mod.deque(items)
+                return bounce_ring_mod.deque(items)
 
             monkeypatch.setattr(ring, "_init_backing_off_lock", interrupting_init_backing)
-            monkeypatch.setattr(host_arena_mod, "deque", interrupting_deque)
+            monkeypatch.setattr(bounce_ring_mod, "deque", interrupting_deque)
             with pytest.raises(KeyboardInterrupt):
                 ring._ensure_initialized()
-            assert ring._state is host_arena_mod._RingState.UNINITIALIZED
+            assert ring._state is bounce_ring_mod._RingState.UNINITIALIZED
 
             monkeypatch.undo()
             assert ring._ensure_initialized()
@@ -1266,7 +1205,7 @@ class TestHostArenaFinalReviewRegressions:
 
     def test_arena_close_waits_for_uncommitted_slab_rollback_unregister(self) -> None:
         backend = _FakeBackend()
-        create_started, close_waiting = threading.Event(), threading.Event()
+        create_started, allow_create = threading.Event(), threading.Event()
         unreg_started, allow_unreg = threading.Event(), threading.Event()
         orig_unreg = backend.unregister
 
@@ -1277,28 +1216,23 @@ class TestHostArenaFinalReviewRegressions:
 
         backend.unregister = blocking_unreg  # type: ignore[method-assign]
         arena = HostSlabArena(pinned=True, slab_bytes=4 * PAGE, backend=backend)
-        orig_alloc_backing = arena._allocate_slab_backing
-        orig_wait = arena._wait_cv_locked
-        alloc_errors: list[BaseException] = []
+        orig_alloc_backing = arena._allocate_slab_backing_under_op_lock
+        alloc_results: list[object] = []
+        alloc_errors: list[RuntimeError] = []
+
+        def run_alloc() -> None:
+            try:
+                alloc_results.append(arena.allocate(PAGE))
+            except RuntimeError as exc:
+                alloc_errors.append(exc)
 
         def paused_alloc_backing(candidate_size: int, min_slab_size: int):  # type: ignore[no-untyped-def]
             res = orig_alloc_backing(candidate_size, min_slab_size)
             create_started.set()
-            assert close_waiting.wait(timeout=5.0)
+            assert allow_create.wait(timeout=5.0)
             return res
 
-        def signaling_wait() -> None:
-            close_waiting.set()
-            orig_wait()
-
-        arena._allocate_slab_backing = paused_alloc_backing  # type: ignore[method-assign]
-        arena._wait_cv_locked = signaling_wait  # type: ignore[method-assign]
-
-        def run_alloc() -> None:
-            try:
-                arena.allocate(PAGE)
-            except BaseException as exc:
-                alloc_errors.append(exc)
+        arena._allocate_slab_backing_under_op_lock = paused_alloc_backing  # type: ignore[method-assign]
 
         try:
             t_alloc = threading.Thread(target=run_alloc)
@@ -1306,6 +1240,11 @@ class TestHostArenaFinalReviewRegressions:
             assert create_started.wait(timeout=5.0)
             t_close = threading.Thread(target=arena.close)
             t_close.start()
+            deadline = time.monotonic() + 5.0
+            while not arena._closed and time.monotonic() < deadline:
+                time.sleep(0.001)
+            assert arena._closed
+            allow_create.set()
             assert unreg_started.wait(timeout=5.0)
             t_close.join(timeout=0.05)
             assert t_close.is_alive()
@@ -1313,15 +1252,18 @@ class TestHostArenaFinalReviewRegressions:
             t_alloc.join(timeout=5.0)
             t_close.join(timeout=5.0)
             assert not t_close.is_alive()
-            assert len(alloc_errors) == 1 and isinstance(alloc_errors[0], RuntimeError)
+            assert not alloc_results
+            assert len(alloc_errors) == 1 and "closed" in str(alloc_errors[0]).lower()
             assert not backend.registered
         finally:
-            close_waiting.set()
+            allow_create.set()
             allow_unreg.set()
             arena.close()
 
-    def test_arena_clear_reports_unregistration_failure_on_pending_return_slab(self) -> None:
+    def test_arena_return_span_retains_and_records_unregistration_failure(self) -> None:
         backend = _FakeBackend()
+        with host_region_mod._RETAINED_LOCK:
+            before_keys = set(host_region_mod._RETAINED_REGIONS)
         arena = HostSlabArena(pinned=True, slab_bytes=4 * PAGE, backend=backend)
         try:
             alloc = arena.allocate(PAGE)
@@ -1333,22 +1275,27 @@ class TestHostArenaFinalReviewRegressions:
                 raise RuntimeError("unregister blocked")
 
             backend.unregister = failing_unreg  # type: ignore[method-assign]
-            with arena._owned_lock():
-                alloc.release()
-            with pytest.raises(RuntimeError, match="Could not release"):
-                arena.clear()
+            alloc.release()
+            assert arena.stats.slab_count == 0
+            assert arena.stats.unregistration_failures == 1
+            with host_region_mod._RETAINED_LOCK:
+                assert len(set(host_region_mod._RETAINED_REGIONS) - before_keys) == 1
             backend.unregister = orig_unreg  # type: ignore[method-assign]
             arena.clear()
-            assert not backend.registered
         finally:
             arena.close()
+            with host_region_mod._RETAINED_LOCK:
+                for key in set(host_region_mod._RETAINED_REGIONS) - before_keys:
+                    retained = host_region_mod._RETAINED_REGIONS.pop(key, None)
+                    if retained is not None:
+                        retained.close()
 
     def test_allocate_and_finalize_retain_on_base_exception_after_register(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         backend = _FakeBackend()
-        with host_arena_mod._RETAINED_LOCK:
-            before_keys = set(host_arena_mod._RETAINED_REGIONS)
+        with host_region_mod._RETAINED_LOCK:
+            before_keys = set(host_region_mod._RETAINED_REGIONS)
 
         def fail_unreg(_pointer: int) -> None:
             raise KeyboardInterrupt
@@ -1356,43 +1303,43 @@ class TestHostArenaFinalReviewRegressions:
         try:
             with monkeypatch.context() as ctx:
                 ctx.setattr(
-                    host_arena_mod._RegisteredRegion,
+                    host_region_mod._RegisteredRegion,
                     "__init__",
                     lambda *args, **kwargs: (_ for _ in ()).throw(KeyboardInterrupt()),
                 )
                 ctx.setattr(backend, "unregister", fail_unreg)
                 with pytest.raises(KeyboardInterrupt):
-                    host_arena_mod._RegisteredRegion.allocate(
+                    host_region_mod._RegisteredRegion.allocate(
                         4 * PAGE,
                         allocator=host_memory.allocate_aligned_region,
                         pinned=True,
                         backend=backend,
                         context_label="test",
                     )
-                with host_arena_mod._RETAINED_LOCK:
-                    assert len(set(host_arena_mod._RETAINED_REGIONS) - before_keys) == 1
+                with host_region_mod._RETAINED_LOCK:
+                    assert len(set(host_region_mod._RETAINED_REGIONS) - before_keys) == 1
                 assert len(backend.registered) == 1
 
-            reg, status = host_arena_mod._RegisteredRegion.allocate(
+            reg, status = host_region_mod._RegisteredRegion.allocate(
                 4 * PAGE,
                 allocator=host_memory.allocate_aligned_region,
                 pinned=True,
                 backend=backend,
                 context_label="test",
             )
-            assert reg is not None and status is host_arena_mod._RegStatus.REGISTERED
+            assert reg is not None and status is host_region_mod._RegStatus.REGISTERED
             raw_region = reg.region
             monkeypatch.setattr(backend, "unregister", fail_unreg)
             with pytest.raises(KeyboardInterrupt):
                 reg._finalizer()
             assert not raw_region.closed
-            with host_arena_mod._RETAINED_LOCK:
-                assert len(set(host_arena_mod._RETAINED_REGIONS) - before_keys) == 2
+            with host_region_mod._RETAINED_LOCK:
+                assert len(set(host_region_mod._RETAINED_REGIONS) - before_keys) == 2
         finally:
             monkeypatch.undo()
-            with host_arena_mod._RETAINED_LOCK:
-                for key in set(host_arena_mod._RETAINED_REGIONS) - before_keys:
-                    retained = host_arena_mod._RETAINED_REGIONS.pop(key, None)
+            with host_region_mod._RETAINED_LOCK:
+                for key in set(host_region_mod._RETAINED_REGIONS) - before_keys:
+                    retained = host_region_mod._RETAINED_REGIONS.pop(key, None)
                     if retained is not None:
                         retained.close()
 
@@ -1425,10 +1372,10 @@ class TestHostArenaFinalReviewRegressions:
                 self.closed = True
 
         backend = _FakeBackend()
-        with host_arena_mod._RETAINED_LOCK:
-            before_keys = set(host_arena_mod._RETAINED_REGIONS)
+        with host_region_mod._RETAINED_LOCK:
+            before_keys = set(host_region_mod._RETAINED_REGIONS)
         try:
-            reg, _ = host_arena_mod._RegisteredRegion.allocate(
+            reg, _ = host_region_mod._RegisteredRegion.allocate(
                 4 * PAGE,
                 allocator=lambda _sz: _UnhashableRegion(),
                 pinned=True,
@@ -1437,12 +1384,12 @@ class TestHostArenaFinalReviewRegressions:
             )
             assert reg is not None
             reg.release_or_retain(keep_region=True)
-            with host_arena_mod._RETAINED_LOCK:
-                assert len(set(host_arena_mod._RETAINED_REGIONS) - before_keys) == 1
+            with host_region_mod._RETAINED_LOCK:
+                assert len(set(host_region_mod._RETAINED_REGIONS) - before_keys) == 1
 
             bad_reg = _Float32Region()
             with pytest.raises(ValueError, match="Allocator returned invalid region"):
-                host_arena_mod._RegisteredRegion.allocate(
+                host_region_mod._RegisteredRegion.allocate(
                     4 * PAGE,
                     allocator=lambda _sz: bad_reg,
                     pinned=False,
@@ -1451,9 +1398,9 @@ class TestHostArenaFinalReviewRegressions:
                 )
             assert bad_reg.closed
         finally:
-            with host_arena_mod._RETAINED_LOCK:
-                for key in set(host_arena_mod._RETAINED_REGIONS) - before_keys:
-                    retained = host_arena_mod._RETAINED_REGIONS.pop(key, None)
+            with host_region_mod._RETAINED_LOCK:
+                for key in set(host_region_mod._RETAINED_REGIONS) - before_keys:
+                    retained = host_region_mod._RETAINED_REGIONS.pop(key, None)
                     if retained is not None:
                         retained.close()
 
@@ -1480,4 +1427,550 @@ class TestHostArenaFinalReviewRegressions:
             torch.testing.assert_close(dst.cpu(), src, rtol=0, atol=0)
 
 
+class TestCleanupPr1Regressions:
+    def test_allocate_aligned_region_validation_and_linux_map_private(self) -> None:
+        with pytest.raises(ValueError, match="positive multiple of"):
+            host_memory.allocate_aligned_region(0)
+        if PAGE > 1:
+            with pytest.raises(ValueError, match="multiple of"):
+                host_memory.allocate_aligned_region(PAGE - 1)
+        if sys.platform != "linux":
+            return
+        reg = linux_memory.allocate_aligned_region(4 * PAGE)
+        try:
+            with memoryview(reg) as mv:
+                addr = ctypes.addressof(ctypes.c_char.from_buffer(mv))
+            matched = [
+                line for line in Path("/proc/self/maps").read_text().splitlines()
+                if (parts := line.split())[0].count("-") == 1
+                and int(parts[0].split("-")[0], 16) <= addr < int(parts[0].split("-")[1], 16)
+            ]
+            assert len(matched) == 1
+            perms = matched[0].split()[1]
+            assert perms.endswith("p") and "s" not in perms
+        finally:
+            reg.close()
+
+    def test_windows_virtual_region_concurrent_exports_and_rlock(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        backing = bytearray(4 * PAGE)
+        backing_addr = ctypes.addressof((ctypes.c_char * (4 * PAGE)).from_buffer(backing))
+        released: list[int] = []
+
+        class _FakeKernel:
+            def allocate(self, _addr: object, _sz: int, _t: int, _p: int) -> int:
+                return backing_addr
+
+            def free(self, addr: int, _sz: int, _free_type: int) -> int:
+                released.append(addr)
+                return 1
+
+        monkeypatch.setattr(windows_memory, "_kernel32", _FakeKernel)
+        monkeypatch.setattr(
+            windows_memory,
+            "_from_memory",
+            lambda: lambda _addr, sz, _flags: memoryview(backing)[:sz],
+        )
+        region = windows_memory.VirtualRegion(4 * PAGE)
+        with region._lock, memoryview(region) as mv:
+            assert len(mv) == 4 * PAGE
+        errors: list[BaseException] = []
+
+        def worker() -> None:
+            try:
+                for _ in range(50):
+                    with memoryview(region):
+                        pass
+            except BaseException as exc:
+                errors.append(exc)
+
+        threads = [threading.Thread(target=worker) for _ in range(4)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        assert not errors
+        region.close()
+        assert region.closed and released == [backing_addr]
+
+    def test_windows_virtual_region_concurrent_close_vs_exports(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        backing = bytearray(4 * PAGE)
+        backing_addr = ctypes.addressof((ctypes.c_char * (4 * PAGE)).from_buffer(backing))
+        released: list[int] = []
+        exports_at_free: list[int] = []
+
+        class _FakeKernel:
+            def allocate(self, _addr: object, _sz: int, _t: int, _p: int) -> int:
+                return backing_addr
+
+            def free(self, addr: int, _sz: int, _free_type: int) -> int:
+                exports_at_free.append(region._exports)
+                released.append(addr)
+                return 1
+
+        monkeypatch.setattr(windows_memory, "_kernel32", _FakeKernel)
+        monkeypatch.setattr(
+            windows_memory,
+            "_from_memory",
+            lambda: lambda _addr, sz, _flags: memoryview(backing)[:sz],
+        )
+        region = windows_memory.VirtualRegion(4 * PAGE)
+        started = threading.Barrier(4)
+        worker_errors: list[BaseException] = []
+
+        def exporter() -> None:
+            try:
+                started.wait(timeout=5.0)
+                for _ in range(200):
+                    try:
+                        with memoryview(region):
+                            pass
+                    except ValueError:
+                        break
+            except BaseException as exc:
+                worker_errors.append(exc)
+
+        workers = [threading.Thread(target=exporter) for _ in range(3)]
+        for t in workers:
+            t.start()
+        started.wait(timeout=5.0)
+        while not region.closed:
+            try:
+                region.close()
+            except BufferError:
+                time.sleep(0.0005)
+        for t in workers:
+            t.join(timeout=5.0)
+            assert not t.is_alive()
+
+        assert not worker_errors
+        assert released == [backing_addr]
+        assert exports_at_free == [0]
+        with pytest.raises(ValueError, match="closed"):
+            memoryview(region)
+
+    def test_runtime_host_registration_concurrent_init_runs_once(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        init_calls = 0
+        sentinel = object()
+
+        def slow_load() -> object:
+            nonlocal init_calls
+            time.sleep(0.02)
+            init_calls += 1
+            return sentinel
+
+        monkeypatch.setattr(host_registration_mod, "_load_runtime", slow_load)
+        reg = host_registration_mod.RuntimeHostRegistration()
+        barrier = threading.Barrier(6)
+        results: list[object | None] = []
+
+        def worker() -> None:
+            barrier.wait()
+            results.append(reg._runtime)
+
+        threads = [threading.Thread(target=worker) for _ in range(6)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        assert init_calls == 1
+        assert all(item is sentinel for item in results)
+
+        replacement = object()
+        with monkeypatch.context() as ctx:
+            ctx.setattr(reg, "_runtime", replacement)
+            assert reg._runtime is replacement
+        assert reg._runtime is sentinel
+
+        class _Sub(host_registration_mod.RuntimeHostRegistration):
+            def __init__(self) -> None:
+                pass
+
+        assert _Sub()._runtime is sentinel
+        assert init_calls == 2
+
+    def test_try_allocate_failure_variants_and_per_call_max_bytes(self) -> None:
+        backend = _FakeBackend()
+        with HostSlabArena(pinned=True, max_bytes=12 * PAGE, slab_bytes=4 * PAGE, backend=backend) as arena:
+            r1 = arena.try_allocate(2 * PAGE, max_bytes=PAGE)
+            assert r1.allocation is None and r1.failure is AllocFailure.BUDGET
+            assert arena.max_bytes == 12 * PAGE
+
+            backend.capacity = 2 * PAGE
+            r2 = arena.try_allocate(4 * PAGE)
+            assert r2.allocation is None and r2.failure is AllocFailure.CAPACITY
+            backend.capacity = None
+
+            backend.raise_refused_error = True
+            r3 = arena.try_allocate(PAGE)
+            assert r3.allocation is None and r3.failure is AllocFailure.REFUSED
+            backend.raise_refused_error = False
+
+        def oom_alloc(_sz: int) -> host_memory.AlignedRegion:
+            raise MemoryError("oom")
+
+        with HostSlabArena(pinned=False, slab_bytes=4 * PAGE, allocator=oom_alloc) as oom_arena:
+            r4 = oom_arena.try_allocate(PAGE)
+            assert r4.allocation is None and r4.failure is AllocFailure.OS_OOM
+
+    def test_concurrent_creating_and_reclaiming_headroom_accounting(self) -> None:
+        backend = _FakeBackend()
+        create_entered, allow_create = threading.Event(), threading.Event()
+        seen_creating_reserved: list[int] = []
+
+        def slow_alloc(sz: int) -> host_memory.AlignedRegion:
+            create_entered.set()
+            assert allow_create.wait(timeout=3.0)
+            return host_memory.allocate_aligned_region(sz)
+
+        with HostSlabArena(pinned=True, slab_bytes=4 * PAGE, backend=backend, allocator=slow_alloc) as arena:
+            held: list[AllocResult] = []
+            t = threading.Thread(target=lambda: held.append(arena.try_allocate(PAGE)))
+            t.start()
+            assert create_entered.wait(timeout=3.0)
+            seen_creating_reserved.append(arena.reserved_bytes)
+            allow_create.set()
+            t.join(timeout=3.0)
+            assert seen_creating_reserved == [0]
+            res = held[0]
+            assert res.allocation is not None and res.failure is None
+            res.allocation.release()
+
+    def test_concurrent_reclaiming_headroom_waits_and_preserves_peak_ceiling(self) -> None:
+        backend = _FakeBackend()
+        trim_entered, allow_trim = threading.Event(), threading.Event()
+        with HostSlabArena(pinned=True, max_bytes=4 * PAGE, slab_bytes=2 * PAGE, backend=backend) as arena:
+            old_empty = arena.allocate(2 * PAGE)
+            live = arena.allocate(PAGE)
+            assert old_empty is not None and live is not None
+            old_empty.release()
+            orig_unreg = backend.unregister
+
+            def blocking_unreg(ptr: int) -> None:
+                trim_entered.set()
+                assert allow_trim.wait(timeout=3.0)
+                orig_unreg(ptr)
+
+            backend.unregister = blocking_unreg  # type: ignore[method-assign]
+            t_trim = threading.Thread(target=lambda: arena.trim_empty(0))
+            t_trim.start()
+            assert trim_entered.wait(timeout=3.0)
+            res: list[AllocResult] = []
+            t_alloc = threading.Thread(target=lambda: res.append(arena.try_allocate(2 * PAGE)))
+            t_alloc.start()
+            time.sleep(0.03)
+            # Replacement slab must wait rather than overshoot max_bytes while unregister is in flight.
+            assert not res and arena.reserved_bytes <= 4 * PAGE
+            allow_trim.set()
+            t_trim.join(timeout=3.0)
+            t_alloc.join(timeout=3.0)
+            backend.unregister = orig_unreg  # type: ignore[method-assign]
+            out = res[0]
+            assert out.allocation is not None and out.failure is None
+            live.release()
+            out.allocation.release()
+
+    def test_single_slab_storage_and_unaligned_head_pad_tensor_view(self) -> None:
+        with HostSlabArena(pinned=False, slab_bytes=8 * PAGE) as arena:
+            a1 = arena.allocate(2 * PAGE)
+            a2 = arena.allocate(16, head_pad=2)
+            assert a1 is not None and a2 is not None
+            s1 = a1.as_uint8_tensor().untyped_storage().data_ptr()
+            s2 = a2.as_uint8_tensor().untyped_storage().data_ptr()
+            assert s1 == s2
+
+            tmpl = torch.arange(4, dtype=torch.float32)
+            v1 = a1.tensor_view(tmpl)
+            v2 = a2.tensor_view(tmpl)
+            assert v1.untyped_storage().data_ptr() == s1
+            assert v2.untyped_storage().data_ptr() != s1
+            v2.copy_(tmpl)
+            torch.testing.assert_close(v2, tmpl, rtol=0, atol=0)
+            del v1, v2
+            a1.release()
+            a2.release()
+
+    def test_checkout_slot_sync_failure_poisons_and_retains_on_close(self) -> None:
+        class _ExplodingEvent:
+            def synchronize(self) -> None:
+                raise RuntimeError("checkout sync boom")
+
+        backend = _FakeBackend()
+        with host_region_mod._RETAINED_LOCK:
+            before_keys = set(host_region_mod._RETAINED_REGIONS)
+        ring = PinnedBounceRing(slot_bytes=4 * PAGE, num_slots=2, backend=backend)
+        try:
+            assert ring.initialize()
+            assert ring._res.slots is not None
+            ring._res.slots[0].event = _ExplodingEvent()  # type: ignore[assignment]
+            ring._res.slots[0].event_pending = True
+            with pytest.raises(RuntimeError, match="checkout sync boom"):
+                ring._checkout_slot(blocking=True)
+            assert ring._res.poisoned
+            ring.close()
+            assert len(backend.registered) == 1
+        finally:
+            with host_region_mod._RETAINED_LOCK:
+                for key in set(host_region_mod._RETAINED_REGIONS) - before_keys:
+                    retained = host_region_mod._RETAINED_REGIONS.pop(key, None)
+                    if retained is not None:
+                        retained.close()
+
+    @CUDA
+    def test_bounce_ring_reuses_persistent_cuda_event(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        recorded_events: list[torch.cuda.Event | None] = []
+        with PinnedBounceRing(slot_bytes=4 * PAGE, num_slots=1, min_bounce_bytes=0) as ring:
+            orig_copy = ring._copy_slot_to_cuda
+
+            def spying_copy(slot, *args, **kwargs):  # type: ignore[no-untyped-def]
+                orig_copy(slot, *args, **kwargs)
+                recorded_events.append(slot.event)
+
+            monkeypatch.setattr(ring, "_copy_slot_to_cuda", spying_copy)
+            src = torch.ones(3 * 4 * PAGE, dtype=torch.uint8)
+            dst = torch.empty_like(src, device="cuda")
+            assert ring.copy_pageable_to_device(dst, src)
+            torch.cuda.synchronize()
+            assert len(recorded_events) == 3
+            assert recorded_events[0] is not None
+            assert all(ev is recorded_events[0] for ev in recorded_events)
+
+    def test_dangling_tensor_views_keep_region_mapped_until_gc(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        arena = HostSlabArena(pinned=False, slab_bytes=4 * PAGE)
+        a1 = arena.allocate(PAGE)
+        a2 = arena.allocate(16, head_pad=2)
+        assert a1 is not None and a2 is not None
+        u8 = a1.as_uint8_tensor()
+        u8.fill_(77)
+        tmpl = torch.arange(4, dtype=torch.float32)
+        f32 = a2.tensor_view(tmpl)
+        f32.copy_(tmpl)
+        a1.release()
+        a2.release()
+        with caplog.at_level(logging.WARNING):
+            arena.close()
+        assert "surviving buffer references" in caplog.text
+        assert int(u8[0].item()) == 77
+        torch.testing.assert_close(f32, tmpl, rtol=0, atol=0)
+        del u8, f32
+        gc.collect()
+
+    def test_dangling_tensor_view_keeps_windows_virtual_region_exported(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        raw = mmap.mmap(-1, 4 * PAGE)
+        created_refs: list[weakref.ReferenceType[windows_memory.VirtualRegion]] = []
+        freed: list[int] = []
+        with memoryview(raw) as raw_mv:
+            addr = ctypes.addressof(ctypes.c_char.from_buffer(raw_mv))
+
+        class _FakeKernel:
+            def allocate(self, _addr: object, _sz: int, _t: int, _p: int) -> int:
+                return addr
+
+            def free(self, free_addr: int, _sz: int, _free_type: int) -> int:
+                freed.append(free_addr)
+                return 1
+
+        monkeypatch.setattr(windows_memory, "_kernel32", _FakeKernel)
+        monkeypatch.setattr(
+            windows_memory, "_from_memory", lambda: lambda _a, sz, _f: memoryview(raw)[:sz]
+        )
+
+        def make_vr(sz: int) -> windows_memory.VirtualRegion:
+            vr = windows_memory.VirtualRegion(sz)
+            created_refs.append(weakref.ref(vr))
+            return vr
+
+        try:
+            arena = HostSlabArena(pinned=False, slab_bytes=4 * PAGE, allocator=make_vr)
+            alloc = arena.allocate(PAGE)
+            assert alloc is not None
+            view = alloc.as_uint8_tensor()
+            alloc.release()
+            arena.close()
+            del alloc, arena
+            vr_live = created_refs[0]()
+            assert vr_live is not None and vr_live._exports == 1 and not vr_live.closed
+            assert not freed
+            del vr_live, view
+            gc.collect()
+            assert created_refs[0]() is None and freed == [addr]
+        finally:
+            gc.collect()
+            raw.close()
+
+    def test_storage_finalizer_tracks_inplace_slabs_after_trim(self) -> None:
+        backend = _FakeBackend()
+        arena = HostSlabArena(pinned=True, slab_bytes=4 * PAGE, backend=backend)
+        a1 = arena.allocate(PAGE)
+        assert a1 is not None
+        weak_b1 = weakref.ref(arena._slabs[0].backing)
+        a1.release()
+        arena.trim_empty(0)
+        gc.collect()
+        assert weak_b1() is None
+
+        a2 = arena.allocate(PAGE)
+        assert a2 is not None
+        slab2 = arena._slabs[0]
+        weak_b2 = weakref.ref(slab2.backing)
+        t2 = a2.as_uint8_tensor()
+        assert slab2.storage is not None
+        del t2
+        a2.release()
+        del a1, a2, slab2, arena
+        gc.collect()
+        assert weak_b2() is None and not backend.registered
+
+    def test_allocation_init_interrupt_rolls_back_single_owner_no_double_free(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        backend = _FakeBackend()
+        with HostSlabArena(pinned=True, slab_bytes=4 * PAGE, backend=backend) as arena:
+            orig_init = host_arena_mod.ArenaAllocation.__init__
+
+            def failing_init(self_alloc, *args, **kwargs):  # type: ignore[no-untyped-def]
+                orig_init(self_alloc, *args, **kwargs)
+                raise KeyboardInterrupt("alloc init interrupted")
+
+            # Slow path (new slab creation) cleans up backing and leaves arena empty.
+            monkeypatch.setattr(host_arena_mod.ArenaAllocation, "__init__", failing_init)
+            with pytest.raises(KeyboardInterrupt, match="alloc init interrupted"):
+                arena.try_allocate(PAGE)
+            assert arena.stats.slab_count == 0
+            assert arena.stats.reserved_bytes == 0
+            assert arena.stats.used_bytes == 0
+            assert arena.stats.live_allocations == 0
+            assert not backend.registered
+
+            # Fast path (sub-allocation in an existing slab) reverses span once without double-free.
+            monkeypatch.undo()
+            live = arena.allocate(PAGE)
+            assert live is not None
+            monkeypatch.setattr(host_arena_mod.ArenaAllocation, "__init__", failing_init)
+            with pytest.raises(KeyboardInterrupt, match="alloc init interrupted"):
+                arena.try_allocate(PAGE)
+            monkeypatch.undo()
+            assert arena.stats.slab_count == 1
+            assert arena.stats.used_bytes == PAGE
+            assert arena.stats.live_allocations == 1
+            live.release()
+            assert arena.stats.used_bytes == 0
+            assert arena.stats.live_allocations == 0
+        assert not backend.registered
+
+    def test_checkout_interrupt_and_close_retry_vs_exception_propagation(self) -> None:
+        backend = _FakeBackend()
+        with PinnedBounceRing(slot_bytes=4 * PAGE, num_slots=2, backend=backend) as ring:
+            assert ring.initialize() and ring._res.slots is not None
+            orig_ev = Mock()
+
+            class _IntEvent:
+                def __init__(self, fail_once: bool = False) -> None:
+                    self.calls = 0
+                    self.fail_once = fail_once
+
+                def synchronize(self) -> None:
+                    self.calls += 1
+                    if not self.fail_once or self.calls == 1:
+                        raise KeyboardInterrupt("wait interrupted")
+
+            ring._res.slots[0].event = _IntEvent()  # type: ignore[assignment]
+            ring._res.slots[0].event_pending = True
+            with pytest.raises(KeyboardInterrupt, match="wait interrupted"):
+                ring._checkout_slot(blocking=True)
+            assert not ring._res.poisoned and ring._state is bounce_ring_mod._RingState.READY
+            assert ring._res.slots[0].event_pending
+            ring._res.slots[0].event = orig_ev
+            s = ring._checkout_slot(blocking=True)
+            assert s is not None
+            ring._checkin_slot(s)
+
+            # close() finishes syncing all slots after KeyboardInterrupt and cleanly unregisters.
+            ev0 = _IntEvent(fail_once=True)
+            ev1 = Mock()
+            ring._res.slots[0].event = ev0  # type: ignore[assignment]
+            ring._res.slots[0].event_pending = True
+            ring._res.slots[1].event = ev1
+            ring._res.slots[1].event_pending = True
+            with pytest.raises(KeyboardInterrupt, match="wait interrupted"):
+                ring.close()
+            assert ev0.calls == 2 and ev1.synchronize.call_count == 1
+            assert ring._state is bounce_ring_mod._RingState.CLOSED and not backend.registered
+
+    def test_bounce_ring_close_propagates_sync_exception_and_retains_closing_state(self) -> None:
+        backend = _FakeBackend()
+        ring = PinnedBounceRing(slot_bytes=4 * PAGE, num_slots=2, backend=backend)
+        try:
+            assert ring.initialize() and ring._res.slots is not None
+            ring._res.slots[0].event = Mock(synchronize=Mock(side_effect=RuntimeError("device dead")))
+            ring._res.slots[0].event_pending = True
+            with pytest.raises(RuntimeError, match="device dead"):
+                ring.close()
+            assert ring._state is bounce_ring_mod._RingState.CLOSING
+            assert ring.reserved_bytes == 8 * PAGE and len(backend.registered) == 1
+            ring._res.slots[0].event = Mock()
+            ring.close()
+            assert not backend.registered
+        finally:
+            ring.close()
+
+    def test_try_allocate_capacity_fallback_and_per_call_max_bytes_trims_empty(self) -> None:
+        backend = _FakeBackend()
+        backend.capacity = 4 * PAGE
+        with HostSlabArena(pinned=True, slab_bytes=8 * PAGE, backend=backend) as arena:
+            fb = arena.try_allocate(PAGE)
+            assert fb.allocation is not None and fb.failure is None
+            assert arena.stats.reserved_bytes == PAGE
+            fb.allocation.release()
+
+        # Per-call max_bytes trims oversized empty slabs rather than reviving them.
+        backend2 = _FakeBackend()
+        with HostSlabArena(pinned=True, max_bytes=8 * PAGE, slab_bytes=4 * PAGE, backend=backend2) as arena2:
+            seed = arena2.allocate(PAGE)
+            assert seed is not None and arena2.reserved_bytes == 4 * PAGE
+            seed.release()
+            r1 = arena2.try_allocate(PAGE, max_bytes=2 * PAGE)
+            assert r1.allocation is not None and r1.failure is None
+            assert arena2.reserved_bytes == 2 * PAGE
+            r1.allocation.release()
+
+        # Live slab + oversized empty slab: trims the empty slab down to max_bytes and reuses live hole.
+        backend3 = _FakeBackend()
+        with HostSlabArena(pinned=True, max_bytes=8 * PAGE, slab_bytes=2 * PAGE, backend=backend3) as arena3:
+            live = arena3.allocate(PAGE)
+            extra = arena3.allocate(4 * PAGE)
+            assert live is not None and extra is not None and arena3.reserved_bytes == 6 * PAGE
+            extra.release()
+            r2 = arena3.try_allocate(PAGE, max_bytes=3 * PAGE)
+            assert r2.allocation is not None and r2.failure is None
+            assert arena3.reserved_bytes == 2 * PAGE
+            assert arena3.stats.slab_count == 1
+            r2.allocation.release()
+            live.release()
+
+    def test_checkout_slot_pre_sync_interrupt_does_not_leak_slot(self) -> None:
+        backend = _FakeBackend()
+        with PinnedBounceRing(slot_bytes=4 * PAGE, num_slots=2, backend=backend) as ring:
+            assert ring.initialize() and ring._res.slots is not None
+            ring._res.slots[0].event_pending = True
+
+            def exploding_wait(self) -> None:
+                raise KeyboardInterrupt("before flag clear")
+
+            ring._res.slots[0].event = type("_Ev", (), {"synchronize": exploding_wait})()  # type: ignore[assignment]
+            with pytest.raises(KeyboardInterrupt, match="before flag clear"):
+                ring._checkout_slot(blocking=True)
+            assert ring._checked_out == 0
+            assert len(ring._res.free) == 2
+            ring._res.slots[0].event_pending = False
+            ring._res.slots[0].event = None
 

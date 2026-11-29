@@ -9,10 +9,11 @@ decisions controlled by independent budgets.
 |---|---|---|
 | Models and adapters | [Cache budget and eviction](models.md#releasing-and-inspecting-resources) | Logical backing bytes in cached stores |
 | Tier 2a pinned memory & CUDA/HIP registrations | `host_pin_manager.max_pinned_bytes` | In-place registered OS pages, Tier 2a pinned checkpoint slabs, and `PinnedBounceRing` reservations |
-| Combined Tier 2a + Tier 2b managed host memory | `host_pin_manager.max_host_bytes` | Pinned bytes plus Tier 2b private pageable overflow slabs holding evicted checkpoint copies |
+| Tier 2b private overflow memory | `host_pin_manager.max_private_bytes` | Tier 2b private pageable overflow slabs holding evicted checkpoint copies |
 
-These are not limits on total process RSS. Unpinned file mappings and
-allocations outside the managed arenas remain under OS page-cache management.
+These are not limits on total process RSS. Total managed host memory is bounded by
+`max_pinned_bytes + max_private_bytes`. Unpinned file mappings and allocations
+outside the managed arenas remain under OS page-cache management.
 
 ## Set host memory budgets
 
@@ -20,7 +21,7 @@ allocations outside the managed arenas remain under OS page-cache management.
 from piper_offload import host_pin_manager
 
 host_pin_manager.max_pinned_bytes = 4 * 1024**3
-host_pin_manager.max_host_bytes = 6 * 1024**3
+host_pin_manager.max_private_bytes = 2 * 1024**3
 ```
 
 Defaults are derived from physical RAM, bounded on Linux by the tightest cgroup
@@ -28,9 +29,9 @@ memory limit (`memory.max` / `memory.limit_in_bytes`) on the process or its
 ancestors, and rounded down to whole OS pages:
 
 - **Linux:** `max_pinned_bytes` defaults to 70% of available memory and
-  `max_host_bytes` defaults to 80%.
+  `max_private_bytes` defaults to 10%.
 - **Windows:** `max_pinned_bytes` defaults to 45% of physical RAM (leaving headroom
-  below Windows WDDM commit limits) and `max_host_bytes` defaults to 75%.
+  below Windows WDDM commit limits) and `max_private_bytes` defaults to 30%.
 
 Cgroup discovery assumes `/sys/fs/cgroup`; set explicit budgets on hosts with a
 custom mount. If memory discovery fails, defaults fall back to zero with a
@@ -39,17 +40,14 @@ warning. Configuration does not initialize CUDA.
 Set `max_pinned_bytes` to `0` to disable registrations and the bounce ring, or
 `None` to register up to available CUDA/HIP runtime capacity. Reducing
 `max_pinned_bytes` evicts idle registrations immediately (demoting eligible
-Tier 2a checkpoint copies into Tier 2b when `max_host_bytes` allows); active
+Tier 2a checkpoint copies into Tier 2b when `max_private_bytes` allows); active
 leases remain pinned until those leases close.
 
-Set `max_host_bytes` to `0` to disable Tier 2b private overflow retention
+Set `max_private_bytes` to `0` to disable Tier 2b private overflow retention
 without affecting Tier 2a, or `None` to allow unbounded Tier 2b growth. Lowering
-`max_host_bytes` immediately evicts least recently used idle Tier 2b copies.
-`max_host_bytes` is enforced as a peak ceiling across all pinned and private
-slab reservations: idle Tier 2b copies are evicted before allocating new pinned
-memory when combined usage would exceed the cap, actively leased Tier 2b copies
-reduce available pinned headroom within `max_host_bytes`, and simultaneous
-demotion skips or drops copies rather than exceeding `max_host_bytes`.
+`max_private_bytes` immediately evicts least recently used idle Tier 2b copies.
+`max_private_bytes` is independent of `max_pinned_bytes` and accounts solely for
+Tier 2b private slab reservations.
 
 A pin lease holds storage until a transfer finishes; it does not decide whether
 to request registration. Piper's built-in runtimes choose as follows:
@@ -80,7 +78,7 @@ print(host_pin_manager.stats)
 | `copy_bytes` | Reserved Tier 2a pinned slab arena bytes for checkpoint copies |
 | `bounce_bytes` | Reserved `PinnedBounceRing` bytes for pipelined CUDA transfers |
 | `private_copy_bytes` | Reserved Tier 2b private pageable slab arena bytes |
-| `max_pinned_bytes` / `max_host_bytes` | Configured Tier 2a pin ceiling / combined Tier 2a + Tier 2b host ceiling |
+| `max_pinned_bytes` / `max_private_bytes` | Configured Tier 2a pin ceiling / independent Tier 2b private ceiling |
 | `registrations` / `idle_registrations` | Current pinned registrations / those available for eviction |
 | `active_leases` | Open pin leases, including pageable and Tier 2b leases |
 | `registration_failures` / `unregistration_failures` | Runtime registration and cleanup failure counts |
@@ -151,16 +149,17 @@ stays untouched:
    another tensor reuses the existing registered slab without unregistration.
 2. **Tier 2b private overflow arena:** When pin-budget pressure or capacity
    retry evicts an idle Tier 2a copy, the manager copies it into a private
-   pageable `HostSlabArena` bounded under `max_host_bytes - pinned_bytes` (so
-   Windows and Linux remain within physical RAM headroom). A later pinning
-   acquisition promotes the copy back into Tier 2a in RAM without re-reading
-   disk.
-3. **Lazy `PinnedBounceRing`:** Transfers to CUDA from Tier 2b private copies,
-   uncached checkpoint `FileSlice` tensors, or eligible pageable CPU tensors
-   stream through a pre-pinned circular staging ring (`PinnedBounceRing`,
-   disabled when `max_pinned_bytes == 0`). An uncached `FileSlice -> CUDA`
-   transfer reads straight from disk through the bounce ring to the GPU without
-   leaving extra bytes in host RAM.
+   pageable `HostSlabArena` bounded independently by `max_private_bytes`. A
+   later pinning acquisition promotes the copy back into Tier 2a in RAM without
+   re-reading disk.
+3. **Lazy fixed-geometry `PinnedBounceRing`:** Transfers to CUDA from Tier 2b
+   private copies, uncached checkpoint `FileSlice` tensors, or eligible pageable
+   CPU tensors stream through a pre-pinned circular staging ring
+   (`PinnedBounceRing`, `4 x 4 MiB = 16 MiB` default, disabled when
+   `bounce_slots == 0`, `max_pinned_bytes == 0`, or when `max_pinned_bytes` is
+   smaller than the ring). An uncached `FileSlice -> CUDA` transfer reads
+   straight from disk through the bounce ring to the GPU without leaving extra
+   bytes in host RAM.
 
 Storage without file provenance registers in place so mutable shared relay
 buffers and non-file tensors preserve in-place semantics.
@@ -224,8 +223,9 @@ acquisition stays pageable. An invalid-value refusal
 affects only that range; later requests still run. Allocation or Direct I/O read
 failures also leave affected storage pageable. Unexpected runtime errors,
 including foreign registrations, propagate as `HostRegistrationError`; errors
-from prior GPU work are not hidden. Failed unregistration retains the range or
-slab and its budget charge for a later retry through `clear()` or budget
-pressure.
+from prior GPU work are not hidden. Failed unregistration of an in-place
+range retains it and its budget charge for a later retry through `clear()` or
+budget pressure; failed unregistration of a Tier 2a slab or `PinnedBounceRing`
+retains the underlying mapping safely in process memory without further retries.
 
 [Back to the README](../README.md)

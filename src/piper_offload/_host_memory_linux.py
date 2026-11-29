@@ -9,7 +9,7 @@ from typing import cast
 _PROC_CGROUP = "/proc/self/cgroup"
 _CGROUP_MOUNT = "/sys/fs/cgroup"
 DEFAULT_PIN_FRACTION = 0.70
-DEFAULT_HOST_FRACTION = 0.80
+DEFAULT_PRIVATE_FRACTION = 0.10
 
 
 def _cgroup_memory_limit() -> int | None:
@@ -62,17 +62,20 @@ def available_memory() -> int:
 
 
 def allocate_aligned_region(size: int) -> mmap.mmap:
-    """Allocate ``size`` bytes of page-aligned anonymous memory."""
+    """Allocate ``size`` bytes of page-aligned private anonymous memory."""
     if isinstance(size, bool) or not isinstance(size, int) or size <= 0 or size % mmap.PAGESIZE != 0:
         raise ValueError(
             f"Aligned host region size must be a positive multiple of {mmap.PAGESIZE}, got {size!r}."
         )
-    return mmap.mmap(-1, size)
+    # POSIX-only mmap keyword/constant are bound here so Windows type checks stay clean.
+    map_private = cast(int, getattr(mmap, "MAP_PRIVATE"))  # noqa: B009 - platform-specific mmap constant
+    mmap_ctor = cast(Callable[..., mmap.mmap], mmap.mmap)
+    return mmap_ctor(-1, size, flags=map_private)
 
 
 __all__ = [
-    "DEFAULT_HOST_FRACTION",
     "DEFAULT_PIN_FRACTION",
+    "DEFAULT_PRIVATE_FRACTION",
     "allocate_aligned_region",
     "available_memory",
 ]
