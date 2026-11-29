@@ -22,7 +22,6 @@ from ._bounce_ring import (
     _is_contiguous_destination_eligible,
     is_bounce_transfer_eligible,
 )
-from ._direct_io import DEFAULT_SECTOR_SIZE
 from ._host_memory import AlignedRegion
 from ._host_region import (
     _align_down,
@@ -31,7 +30,6 @@ from ._host_region import (
     _RegStatus,
     _storage_from_region,
     _validate_int,
-    _validate_power_of_two,
 )
 from ._host_registration import HostRegistrationBackend, HostRegistrationError, RuntimeHostRegistration
 
@@ -70,36 +68,26 @@ class HostArenaStats:
     unregistration_failures: int
 
 
-def _alloc_from_spans(
-    pointer: int, free_spans: list[tuple[int, int]], aligned_size: int, sub_align: int
-) -> int | None:
+def _alloc_from_spans(free_spans: list[tuple[int, int]], aligned_size: int) -> int | None:
     best_idx = -1
     best_waste = -1
-    best_pad = 0
-    for idx, (span_off, span_len) in enumerate(free_spans):
-        pad = (-(pointer + span_off)) % sub_align
-        if span_len < pad + aligned_size:
+    for idx, (_span_off, span_len) in enumerate(free_spans):
+        if span_len < aligned_size:
             continue
         waste = span_len - aligned_size
         if best_idx < 0 or waste < best_waste:
             best_idx = idx
             best_waste = waste
-            best_pad = pad
             if waste == 0:
                 break
     if best_idx < 0:
         return None
 
     span_off, span_len = free_spans.pop(best_idx)
-    alloc_off = span_off + best_pad
-    insert_pos = best_idx
-    if best_pad > 0:
-        free_spans.insert(insert_pos, (span_off, best_pad))
-        insert_pos += 1
-    tail = (span_off + span_len) - (alloc_off + aligned_size)
+    tail = span_len - aligned_size
     if tail > 0:
-        free_spans.insert(insert_pos, (alloc_off + aligned_size, tail))
-    return alloc_off
+        free_spans.insert(best_idx, (span_off + aligned_size, tail))
+    return span_off
 
 
 class _Slab:
@@ -137,8 +125,8 @@ class _Slab:
         with self.lock:
             self.storage = None
 
-    def _alloc(self, aligned_size: int, sub_align: int) -> int | None:
-        alloc_off = _alloc_from_spans(self.pointer, self.free_spans, aligned_size, sub_align)
+    def _alloc(self, aligned_size: int) -> int | None:
+        alloc_off = _alloc_from_spans(self.free_spans, aligned_size)
         if alloc_off is not None:
             self.used_bytes += aligned_size
             self.live_allocations += 1
@@ -173,7 +161,7 @@ def _clear_slab_storages(slabs: list[_Slab]) -> None:
 
 
 class ArenaAllocation:
-    """Sub-allocated byte slice inside a :class:`HostSlabArena` slab.
+    """Page-aligned sub-allocated byte slice inside a :class:`HostSlabArena` slab.
 
     Caller contract: any exported ``memoryview``, ``as_uint8_tensor()``, or
     ``tensor_view()`` must be released before calling :meth:`release`.
@@ -183,9 +171,7 @@ class ArenaAllocation:
         "_arena",
         "_released",
         "_slab",
-        "_unaligned_storage",
         "data_length",
-        "head_pad",
         "offset",
         "size",
     )
@@ -196,16 +182,13 @@ class ArenaAllocation:
         slab: _Slab,
         offset: int,
         size: int,
-        head_pad: int,
         data_length: int,
     ) -> None:
         self._arena: HostSlabArena | None = arena
         self._slab: _Slab | None = slab
         self._released = False
-        self._unaligned_storage: torch.UntypedStorage | None = None
         self.offset = offset
         self.size = size
-        self.head_pad = head_pad
         self.data_length = data_length
 
     @property
@@ -218,48 +201,18 @@ class ArenaAllocation:
         return self._released
 
     @property
-    def aligned_pointer(self) -> int:
+    def pointer(self) -> int:
         slab = self._slab
         if self._released or slab is None:
             raise RuntimeError("ArenaAllocation has been released.")
         return slab.pointer + self.offset
 
-    @property
-    def pointer(self) -> int:
-        slab = self._slab
-        if self._released or slab is None:
-            raise RuntimeError("ArenaAllocation has been released.")
-        return slab.pointer + self.offset + self.head_pad
-
-    def aligned_view(self) -> memoryview:
-        """Writable ``memoryview`` of the sector-aligned allocation span."""
-        slab = self._slab
-        if self._released or slab is None:
-            raise RuntimeError("ArenaAllocation has been released.")
-        return memoryview(slab.backing.region)[self.offset : self.offset + self.size]
-
     def payload_view(self) -> memoryview:
-        """Writable ``memoryview`` of the payload at ``offset + head_pad``."""
+        """Writable ``memoryview`` of the payload at ``offset``."""
         slab = self._slab
         if self._released or slab is None:
             raise RuntimeError("ArenaAllocation has been released.")
-        start = self.offset + self.head_pad
-        return memoryview(slab.backing.region)[start : start + self.data_length]
-
-    def payload_storage(self) -> torch.UntypedStorage:
-        """Return a byte-aligned ``torch.UntypedStorage`` over this allocation's payload."""
-        slab = self._slab
-        if self._released or slab is None:
-            raise RuntimeError("ArenaAllocation has been released.")
-        with slab.lock:
-            if self._released:
-                raise RuntimeError("ArenaAllocation has been released.")
-            if self._unaligned_storage is not None:
-                return self._unaligned_storage
-            self._unaligned_storage = _storage_from_region(
-                slab.backing.region, self.offset + self.head_pad, self.data_length
-            )
-            return self._unaligned_storage
+        return memoryview(slab.backing.region)[self.offset : self.offset + self.data_length]
 
     def as_uint8_tensor(self) -> torch.Tensor:
         """Return a 1-D ``torch.uint8`` CPU tensor over this allocation's payload."""
@@ -268,7 +221,7 @@ class ArenaAllocation:
             raise RuntimeError("ArenaAllocation has been released.")
         storage = slab.ensure_storage()
         return torch.empty(0, dtype=torch.uint8, device="cpu").set_(
-            storage, self.offset + self.head_pad, (self.data_length,), (1,)
+            storage, self.offset, (self.data_length,), (1,)
         )
 
     def _validate_template_extent(self, template: torch.Tensor) -> None:
@@ -300,14 +253,9 @@ class ArenaAllocation:
         if self._released or slab is None:
             raise RuntimeError("ArenaAllocation has been released.")
         self._validate_template_extent(template)
-        payload_off = self.offset + self.head_pad
         elem_size = template.element_size()
-        if payload_off % elem_size == 0:
-            storage = slab.ensure_storage()
-            elem_offset = (payload_off // elem_size) + template.storage_offset()
-        else:
-            storage = self.payload_storage()
-            elem_offset = template.storage_offset()
+        storage = slab.ensure_storage()
+        elem_offset = (self.offset // elem_size) + template.storage_offset()
         view = torch.empty(0, dtype=template.dtype, device="cpu").set_(
             storage,
             elem_offset,
@@ -332,9 +280,6 @@ class ArenaAllocation:
             self._released = True
             self._arena = None
             self._slab = None
-            stale_storage = self._unaligned_storage
-            self._unaligned_storage = None
-        del stale_storage
         arena._return_slab_span(slab, self.offset, self.size)
 
 
@@ -393,19 +338,10 @@ class HostSlabArena:
         self._storage_finalizer = fin
 
     @staticmethod
-    def min_slab_bytes(
-        data_length: int,
-        *,
-        head_pad: int = 0,
-        alignment: int = DEFAULT_SECTOR_SIZE,
-    ) -> int:
+    def min_slab_bytes(data_length: int) -> int:
         """Return the minimum page-rounded slab size needed for one allocation."""
         _validate_int(data_length, "data_length", minimum=1)
-        _validate_int(head_pad, "head_pad", minimum=0)
-        _validate_power_of_two(alignment, "alignment")
-        sub_align = max(alignment, mmap.PAGESIZE)
-        aligned_size = _align_up(head_pad + data_length, sub_align)
-        return _align_up(aligned_size + max(0, sub_align - mmap.PAGESIZE), mmap.PAGESIZE)
+        return _align_up(data_length, mmap.PAGESIZE)
 
     @property
     def reserved_bytes(self) -> int:
@@ -489,14 +425,12 @@ class HostSlabArena:
         with self._slab_op_lock:
             return self._reclaim_empty_slabs_under_op_lock(target_bytes)
 
-    def _alloc_existing_locked(
-        self, aligned_size: int, sub_align: int, head_pad: int, data_length: int
-    ) -> ArenaAllocation | None:
+    def _alloc_existing_locked(self, aligned_size: int, data_length: int) -> ArenaAllocation | None:
         for slab in self._slabs:
-            offset = slab._alloc(aligned_size, sub_align)
+            offset = slab._alloc(aligned_size)
             if offset is not None:
                 try:
-                    alloc = ArenaAllocation(self, slab, offset, aligned_size, head_pad, data_length)
+                    alloc = ArenaAllocation(self, slab, offset, aligned_size, data_length)
                 except BaseException:
                     slab._free(offset, aligned_size)
                     raise
@@ -556,21 +490,11 @@ class HostSlabArena:
         return None, failure
 
     @staticmethod
-    def _validate_alloc_args(
-        data_length: int,
-        head_pad: int,
-        alignment: int,
-        max_bytes: int | None,
-    ) -> tuple[int, int, int]:
+    def _validate_alloc_args(data_length: int, max_bytes: int | None) -> int:
         _validate_int(data_length, "data_length", minimum=1)
-        _validate_int(head_pad, "head_pad", minimum=0)
-        _validate_power_of_two(alignment, "alignment")
         if max_bytes is not None:
             _validate_int(max_bytes, "max_bytes", minimum=0)
-        sub_align = max(alignment, mmap.PAGESIZE)
-        aligned_size = _align_up(head_pad + data_length, sub_align)
-        min_slab_size = _align_up(aligned_size + max(0, sub_align - mmap.PAGESIZE), mmap.PAGESIZE)
-        return sub_align, aligned_size, min_slab_size
+        return _align_up(data_length, mmap.PAGESIZE)
 
     def _ensure_open_and_budget_locked(
         self, aligned_size: int, max_bytes: int | None
@@ -582,12 +506,7 @@ class HostSlabArena:
         return effective_max, over_used
 
     def _reconcile_excess_and_reuse_under_op_lock(
-        self,
-        aligned_size: int,
-        sub_align: int,
-        head_pad: int,
-        data_length: int,
-        max_bytes: int | None,
+        self, aligned_size: int, data_length: int, max_bytes: int | None
     ) -> tuple[ArenaAllocation | None, AllocFailure | None]:
         with self._lock:
             effective_max, over_used = self._ensure_open_and_budget_locked(aligned_size, max_bytes)
@@ -604,44 +523,40 @@ class HostSlabArena:
             effective_max, over_used = self._ensure_open_and_budget_locked(aligned_size, max_bytes)
             if over_used or (effective_max is not None and self._reserved_bytes > effective_max):
                 return None, AllocFailure.BUDGET
-            alloc = self._alloc_existing_locked(aligned_size, sub_align, head_pad, data_length)
+            alloc = self._alloc_existing_locked(aligned_size, data_length)
             return alloc, None
 
-    def _plan_new_slab_under_op_lock(
-        self, min_slab_size: int, aligned_size: int, max_bytes: int | None
-    ) -> int | None:
+    def _plan_new_slab_under_op_lock(self, aligned_size: int, max_bytes: int | None) -> int | None:
         trim_target: int | None = None
         with self._lock:
             effective_max, over_used = self._ensure_open_and_budget_locked(aligned_size, max_bytes)
             if over_used:
                 return None
             if effective_max is not None:
-                if min_slab_size > effective_max:
+                if aligned_size > effective_max:
                     return None
-                if self._reserved_bytes + min_slab_size > effective_max:
+                if self._reserved_bytes + aligned_size > effective_max:
                     empty_bytes = sum(slab.size for slab in self._slabs if slab.live_allocations == 0)
-                    if self._reserved_bytes - empty_bytes + min_slab_size > effective_max:
+                    if self._reserved_bytes - empty_bytes + aligned_size > effective_max:
                         return None
-                    trim_target = effective_max - min_slab_size
+                    trim_target = effective_max - aligned_size
         if trim_target is not None:
             self._reclaim_empty_slabs_under_op_lock(trim_target)
         with self._lock:
             effective_max, over_used = self._ensure_open_and_budget_locked(aligned_size, max_bytes)
             if over_used:
                 return None
-            desired = max(min_slab_size, self._slab_bytes)
+            desired = max(aligned_size, self._slab_bytes)
             if effective_max is None:
                 return desired
             headroom = _align_down(effective_max - self._reserved_bytes, mmap.PAGESIZE)
-            return min(desired, headroom) if headroom >= min_slab_size else None
+            return min(desired, headroom) if headroom >= aligned_size else None
 
     def _commit_new_slab_under_op_lock(
         self,
         final_size: int,
         backing: _RegisteredRegion,
         aligned_size: int,
-        sub_align: int,
-        head_pad: int,
         data_length: int,
         max_bytes: int | None,
     ) -> AllocResult:
@@ -654,10 +569,10 @@ class HostSlabArena:
                 ):
                     return AllocResult(None, AllocFailure.BUDGET)
                 slab = _Slab(final_size, backing)
-                offset = slab._alloc(aligned_size, sub_align)
+                offset = slab._alloc(aligned_size)
                 if offset is None:
-                    raise RuntimeError("Newly created slab could not satisfy alignment.")
-                alloc = ArenaAllocation(self, slab, offset, aligned_size, head_pad, data_length)
+                    raise RuntimeError("Newly created slab could not satisfy allocation.")
+                alloc = ArenaAllocation(self, slab, offset, aligned_size, data_length)
                 self._reserved_bytes += final_size
                 self._slabs.append(slab)
                 self._used_bytes += aligned_size
@@ -670,75 +585,56 @@ class HostSlabArena:
                     self._unregistration_failures += 1
 
     def _allocate_slow_under_op_lock(
-        self,
-        min_slab_size: int,
-        aligned_size: int,
-        sub_align: int,
-        head_pad: int,
-        data_length: int,
-        max_bytes: int | None,
+        self, aligned_size: int, data_length: int, max_bytes: int | None
     ) -> AllocResult:
         alloc, failure = self._reconcile_excess_and_reuse_under_op_lock(
-            aligned_size, sub_align, head_pad, data_length, max_bytes
+            aligned_size, data_length, max_bytes
         )
         if alloc is not None:
             return AllocResult(alloc, None)
         if failure is not None:
             return AllocResult(None, failure)
 
-        candidate_size = self._plan_new_slab_under_op_lock(min_slab_size, aligned_size, max_bytes)
+        candidate_size = self._plan_new_slab_under_op_lock(aligned_size, max_bytes)
         if candidate_size is None:
             return AllocResult(None, AllocFailure.BUDGET)
 
-        result, failure = self._allocate_slab_backing_under_op_lock(candidate_size, min_slab_size)
+        result, failure = self._allocate_slab_backing_under_op_lock(candidate_size, aligned_size)
         if result is None:
             return AllocResult(None, failure)
         final_size, backing = result
         return self._commit_new_slab_under_op_lock(
-            final_size, backing, aligned_size, sub_align, head_pad, data_length, max_bytes
+            final_size, backing, aligned_size, data_length, max_bytes
         )
 
     def try_allocate(
         self,
         data_length: int,
         *,
-        head_pad: int = 0,
-        alignment: int = DEFAULT_SECTOR_SIZE,
         max_bytes: int | None = None,
     ) -> AllocResult:
-        """Try to sub-allocate ``head_pad + data_length`` and return an :class:`AllocResult`."""
-        sub_align, aligned_size, min_slab_size = self._validate_alloc_args(
-            data_length, head_pad, alignment, max_bytes
-        )
+        """Try to sub-allocate page-rounded ``data_length`` and return an :class:`AllocResult`."""
+        aligned_size = self._validate_alloc_args(data_length, max_bytes)
         with self._lock:
             effective_max, over_used = self._ensure_open_and_budget_locked(aligned_size, max_bytes)
             if over_used:
                 return AllocResult(None, AllocFailure.BUDGET)
             if effective_max is None or self._reserved_bytes <= effective_max:
-                alloc = self._alloc_existing_locked(aligned_size, sub_align, head_pad, data_length)
+                alloc = self._alloc_existing_locked(aligned_size, data_length)
                 if alloc is not None:
                     return AllocResult(alloc, None)
 
         with self._slab_op_lock:
-            return self._allocate_slow_under_op_lock(
-                min_slab_size, aligned_size, sub_align, head_pad, data_length, max_bytes
-            )
+            return self._allocate_slow_under_op_lock(aligned_size, data_length, max_bytes)
 
     def allocate(
         self,
         data_length: int,
         *,
-        head_pad: int = 0,
-        alignment: int = DEFAULT_SECTOR_SIZE,
         max_bytes: int | None = None,
     ) -> ArenaAllocation | None:
-        """Allocate a byte span of ``head_pad + data_length`` inside the arena."""
-        return self.try_allocate(
-            data_length,
-            head_pad=head_pad,
-            alignment=alignment,
-            max_bytes=max_bytes,
-        ).allocation
+        """Allocate a page-rounded byte span of ``data_length`` inside the arena."""
+        return self.try_allocate(data_length, max_bytes=max_bytes).allocation
 
     def _return_slab_span(self, slab: _Slab, offset: int, aligned_size: int) -> None:
         trim_target: int | None = None

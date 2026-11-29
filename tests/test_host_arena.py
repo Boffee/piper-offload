@@ -29,7 +29,7 @@ import piper_offload._host_registration as host_registration_mod
 import piper_offload._transfer_priority as transfer_priority
 import piper_offload.host_arena as host_arena_mod
 from piper_offload import MappedCheckpoint
-from piper_offload._direct_io import DirectFileReader, DirectReadRequest, align_span
+from piper_offload._direct_io import DirectFileReader, DirectReadRequest
 from piper_offload._host_registration import HostRegistrationError, HostRegistrationRefusedError
 from piper_offload.checkpoint import file_slice
 from piper_offload.host_arena import AllocFailure, AllocResult, HostSlabArena, PinnedBounceRing
@@ -193,19 +193,19 @@ class TestHostSlabArena:
             guard1.release()
             guard2.release()
 
-    def test_oversized_and_power_of_two_alignments(self) -> None:
+    def test_oversized_and_page_aligned_allocations(self) -> None:
         backend = _FakeBackend()
         with HostSlabArena(pinned=True, slab_bytes=4 * PAGE, backend=backend) as arena:
             big = arena.allocate(10 * PAGE)
-            assert big is not None and big.size == 10 * PAGE
+            assert big is not None and big.size == 10 * PAGE and big.pointer % PAGE == 0
             assert arena.stats.reserved_bytes == 10 * PAGE
             big.release()
             arena.clear()
 
-            high_align = arena.allocate(128, alignment=8 * PAGE)
-            assert high_align is not None
-            assert high_align.aligned_pointer % (8 * PAGE) == 0
-            high_align.release()
+            page_aligned = arena.allocate(128)
+            assert page_aligned is not None
+            assert page_aligned.pointer % PAGE == 0
+            page_aligned.release()
 
     def test_payload_views_tensor_types_and_direct_io_roundtrip(self, tmp_path: Path) -> None:
         st_path = tmp_path / "arena_roundtrip.safetensors"
@@ -221,11 +221,10 @@ class TestHostSlabArena:
 
         with HostSlabArena(pinned=False, slab_bytes=8 * PAGE) as arena, DirectFileReader() as reader:
             for fs, tmpl in ((fs_base, base), (fs_bf16, bf16)):
-                span = align_span(fs.offset, fs.length, sector_size=reader.sector_size(fs.file))
-                alloc = arena.allocate(span.data_length, head_pad=span.head_pad)
+                alloc = arena.allocate(fs.length)
                 assert alloc is not None
-                with alloc.aligned_view() as mv:
-                    reader.read_into([DirectReadRequest(fs, mv, head_pad=alloc.head_pad, aligned_target=True)])
+                with alloc.payload_view() as mv:
+                    reader.read_into([DirectReadRequest(fs, mv, head_pad=0, aligned_target=False)])
                 rebuilt = alloc.tensor_view(tmpl)
                 torch.testing.assert_close(rebuilt, tmpl, rtol=0, atol=0)
                 del rebuilt
@@ -233,7 +232,7 @@ class TestHostSlabArena:
 
             # Check non-zero storage_offset, non-contiguous stride, complex conj, neg views, and as_uint8_tensor.
             src_cplx = cplx.t().conj()
-            alloc2 = arena.allocate(src_cplx.untyped_storage().nbytes(), head_pad=19)
+            alloc2 = arena.allocate(src_cplx.untyped_storage().nbytes())
             assert alloc2 is not None
             u8 = alloc2.as_uint8_tensor()
             src_u8 = torch.empty(0, dtype=torch.uint8).set_(
@@ -244,7 +243,7 @@ class TestHostSlabArena:
             torch.testing.assert_close(rebuilt_cplx, src_cplx, rtol=0, atol=0)
 
             sliced_f = base.reshape(-1)[3:19].neg()
-            alloc3 = arena.allocate(sliced_f.untyped_storage().nbytes(), head_pad=13)
+            alloc3 = arena.allocate(sliced_f.untyped_storage().nbytes())
             assert alloc3 is not None
             alloc3.as_uint8_tensor().copy_(
                 torch.empty(0, dtype=torch.uint8).set_(
@@ -370,7 +369,7 @@ class TestHostSlabArena:
             def worker(tid: int) -> None:
                 try:
                     for idx in range(30):
-                        a = mt_arena.allocate(1024 + (idx % 5) * 1024, head_pad=(tid * 17) % 128)
+                        a = mt_arena.allocate(1024 + (idx % 5) * 1024)
                         assert a is not None
                         a.as_uint8_tensor().fill_((tid + idx) % 251)
                         assert int(a.as_uint8_tensor()[0].item()) == (tid + idx) % 251
@@ -388,7 +387,7 @@ class TestHostSlabArena:
             assert mt_arena.stats.live_allocations == 0
         assert not backend.registered
 
-    def test_refusal_impossible_alignment_preserve_slabs_and_os_oom_recovers(self) -> None:
+    def test_refusal_over_budget_preserve_slabs_and_os_oom_recovers(self) -> None:
         backend = _FakeBackend()
         with HostSlabArena(pinned=True, max_bytes=12 * PAGE, slab_bytes=4 * PAGE, backend=backend) as arena:
             seed = arena.allocate(PAGE)
@@ -403,9 +402,9 @@ class TestHostSlabArena:
             assert arena.stats.slab_count == 1
             backend.raise_refused_error = False
 
-            # Impossible alignment (min_slab_size > max_bytes) must NOT evict empty slabs either.
+            # Over-budget request (aligned_size > max_bytes) must NOT evict empty slabs either.
             arena.max_bytes = 8 * PAGE
-            assert arena.allocate(PAGE, alignment=8 * PAGE) is None
+            assert arena.allocate(9 * PAGE) is None
             assert arena.stats.empty_slab_count == 1
 
         # OS MemoryError on oversized candidate slab trims empty slabs and falls back to min_slab_size.
@@ -836,7 +835,7 @@ class TestHostArenaAndRingRegressions:
                 for _ in range(30):
                     alloc = arena.allocate(PAGE)
                     assert alloc is not None
-                    mv = alloc.aligned_view()
+                    mv = alloc.payload_view()
                     t = alloc.as_uint8_tensor()
                     cycle: list[object] = [alloc, mv, t]
                     cycle.append(cycle)
@@ -850,13 +849,13 @@ class TestHostArenaAndRingRegressions:
             finally:
                 gc.set_threshold(*old_threshold)
 
-    def test_concurrent_payload_storage_vs_release_race(self) -> None:
-        def take_storage(
+    def test_concurrent_tensor_view_vs_release_race(self) -> None:
+        def take_u8(
             alloc: host_arena_mod.ArenaAllocation, barrier: threading.Barrier
-        ) -> torch.UntypedStorage | str:
+        ) -> torch.Tensor | str:
             barrier.wait()
             try:
-                return alloc.payload_storage()
+                return alloc.as_uint8_tensor()
             except RuntimeError as exc:
                 return str(exc)
 
@@ -869,15 +868,15 @@ class TestHostArenaAndRingRegressions:
                 alloc = arena.allocate(PAGE)
                 assert alloc is not None
                 barrier = threading.Barrier(2)
-                f_store = pool.submit(take_storage, alloc, barrier)
+                f_store = pool.submit(take_u8, alloc, barrier)
                 f_rel = pool.submit(release_alloc, alloc, barrier)
                 f_rel.result(timeout=5.0)
-                storage = f_store.result(timeout=5.0)
-                if isinstance(storage, str):
-                    assert "released" in storage.lower()
+                view = f_store.result(timeout=5.0)
+                if isinstance(view, str):
+                    assert "released" in view.lower()
                 else:
-                    assert storage.nbytes() == PAGE
-                    del storage
+                    assert view.nbytes == PAGE
+                    del view
                 del f_store, f_rel, alloc
             gc.collect()
             assert arena.stats.live_allocations == 0
@@ -1675,11 +1674,12 @@ class TestCleanupPr1Regressions:
             live.release()
             out.allocation.release()
 
-    def test_single_slab_storage_and_unaligned_head_pad_tensor_view(self) -> None:
+    def test_single_slab_storage_shared_across_page_aligned_allocations(self) -> None:
         with HostSlabArena(pinned=False, slab_bytes=8 * PAGE) as arena:
             a1 = arena.allocate(2 * PAGE)
-            a2 = arena.allocate(16, head_pad=2)
+            a2 = arena.allocate(16)
             assert a1 is not None and a2 is not None
+            assert a1.pointer % PAGE == 0 and a2.pointer % PAGE == 0
             s1 = a1.as_uint8_tensor().untyped_storage().data_ptr()
             s2 = a2.as_uint8_tensor().untyped_storage().data_ptr()
             assert s1 == s2
@@ -1688,7 +1688,7 @@ class TestCleanupPr1Regressions:
             v1 = a1.tensor_view(tmpl)
             v2 = a2.tensor_view(tmpl)
             assert v1.untyped_storage().data_ptr() == s1
-            assert v2.untyped_storage().data_ptr() != s1
+            assert v2.untyped_storage().data_ptr() == s1
             v2.copy_(tmpl)
             torch.testing.assert_close(v2, tmpl, rtol=0, atol=0)
             del v1, v2
@@ -1745,7 +1745,7 @@ class TestCleanupPr1Regressions:
     ) -> None:
         arena = HostSlabArena(pinned=False, slab_bytes=4 * PAGE)
         a1 = arena.allocate(PAGE)
-        a2 = arena.allocate(16, head_pad=2)
+        a2 = arena.allocate(16)
         assert a1 is not None and a2 is not None
         u8 = a1.as_uint8_tensor()
         u8.fill_(77)
@@ -1973,4 +1973,47 @@ class TestCleanupPr1Regressions:
             assert len(ring._res.free) == 2
             ring._res.slots[0].event_pending = False
             ring._res.slots[0].event = None
+
+    def test_bounce_ring_use_drains_on_concurrent_close(self) -> None:
+        backend = _FakeBackend()
+        ring = PinnedBounceRing(slot_bytes=4 * PAGE, num_slots=2, backend=backend)
+        assert ring.initialize()
+        in_use = threading.Event()
+        release_use = threading.Event()
+        close_done = threading.Event()
+
+        def active_user() -> None:
+            with ring.use() as ok:
+                assert ok
+                in_use.set()
+                assert release_use.wait(timeout=5.0)
+
+        def closer() -> None:
+            ring.close()
+            close_done.set()
+
+        user_t = threading.Thread(target=active_user)
+        user_t.start()
+        assert in_use.wait(timeout=5.0)
+
+        close_t = threading.Thread(target=closer)
+        close_t.start()
+        deadline = time.monotonic() + 2.0
+        while not ring._closing_requested and time.monotonic() < deadline:
+            time.sleep(0.005)
+        assert ring._closing_requested
+        assert not close_done.is_set()
+        assert len(backend.registered) == 1
+
+        # New callers must see False immediately while close() is waiting for active users.
+        with ring.use() as ok_while_closing:
+            assert not ok_while_closing
+
+        release_use.set()
+        user_t.join(timeout=5.0)
+        close_t.join(timeout=5.0)
+        assert close_done.is_set()
+        assert not backend.registered
+        with ring.use() as ok_after_close:
+            assert not ok_after_close
 

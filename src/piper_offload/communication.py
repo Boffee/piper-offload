@@ -300,12 +300,24 @@ class _RelayProcessGroup(dist.ProcessGroup):
         if self._closed:
             return
         self._closed = True
+        with self._p2p_lock:
+            pooled = list(self._p2p_pool)
+            self._p2p_pool.clear()
+        to_forget: list[torch.Tensor] = [buf for buf, _ in pooled]
+        if self._staging_buffer is not None:
+            to_forget.append(self._staging_buffer)
+        if self._shared is not None:
+            to_forget.append(self._shared.buffer)
         try:
             try:
-                if self._shared is not None:
-                    self._shared.close()
+                if to_forget:
+                    host_pin_manager.forget(to_forget)
             finally:
-                super().shutdown()
+                try:
+                    if self._shared is not None:
+                        self._shared.close()
+                finally:
+                    super().shutdown()
         finally:
             self._staging_buffer = None
             self._pipeline = None
@@ -313,8 +325,6 @@ class _RelayProcessGroup(dist.ProcessGroup):
             if self._foreground_producer is not None:
                 self._foreground_producer.close()
                 self._foreground_producer = None
-            with self._p2p_lock:
-                self._p2p_pool.clear()
 
     def _submit(
         self, device: torch.device, body: Callable[[], None], outputs: list[torch.Tensor], *, nested: bool = False,
@@ -363,9 +373,13 @@ class _RelayProcessGroup(dist.ProcessGroup):
         )
 
     def _release_p2p_slot(self, slot: tuple[torch.Tensor, torch.cuda.Stream]) -> None:
+        pooled = False
         with self._p2p_lock:
             if not self._shutting_down and not self._closed and len(self._p2p_pool) < 2:
                 self._p2p_pool.append(slot)
+                pooled = True
+        if not pooled:
+            host_pin_manager.forget([slot[0]])
 
     def _run_p2p_device(
         self,
@@ -394,8 +408,11 @@ class _RelayProcessGroup(dist.ProcessGroup):
                     stream.synchronize()
                     synced = True
         finally:
-            if synced and slot is not None:
-                self._release_p2p_slot(slot)
+            if slot is not None:
+                if synced:
+                    self._release_p2p_slot(slot)
+                elif buf is not None:
+                    host_pin_manager.forget([buf])
             # Clear local references before unwinding so an exception traceback
             # never retains a staging buffer past lease release or shutdown.
             buf = None

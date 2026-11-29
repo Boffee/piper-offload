@@ -136,22 +136,36 @@ All notable changes to Piper Offload are documented here. Versions follow the po
 - Breaking: Replaced `PinManager`'s offered-memory overflow tier (removing the
   `PinManager(..., max_offered_bytes=...)` keyword argument,
   `PinManager.max_offered_bytes`, `PinStats.offered_bytes`, and
-  `PinStats.max_offered_bytes`) with chunked pre-pinned checkpoint caching,
-  direct unbuffered reads with page-cache fallback, an independent Tier 2b
-  private overflow pool bounded by `PinManager(..., max_private_bytes=...)`
-  (`PinManager.max_private_bytes` and `PinStats.max_private_bytes` /
-  `PinStats.private_copy_bytes`), and lazy fixed-geometry bounce-ring staging
-  inside `PinManager.transfer()` / `transfer_()` for overflow, uncached
-  checkpoint, and pageable CUDA transfers (`PinStats.bounce_bytes`), configurable
-  via `PinManager(..., slab_bytes=..., bounce_slots=..., bounce_slot_bytes=...,
-  min_bounce_bytes=...)`. Default budgets changed from 50% physical RAM to
-  70% pinned / 10% private overflow on Linux (bounded by cgroups) and 45%
-  pinned / 30% private overflow on Windows. Migrate callers from
-  `max_offered_bytes` to `max_private_bytes` (pass `0` to disable overflow
-  retention or `None` for an unbounded overflow pool), read
-  `stats.private_copy_bytes` and `stats.bounce_bytes` instead of
-  `stats.offered_bytes`, and pass `bounce_slots=0` to disable bounce staging
-  without disabling `max_pinned_bytes`.
+  `PinStats.max_offered_bytes`) and weakref owner-disposal retirement with
+  chunked pre-pinned checkpoint caching, direct unbuffered reads with page-cache
+  fallback, an independent Tier 2b private overflow pool bounded by
+  `PinManager(..., max_private_bytes=...)` (`PinManager.max_private_bytes` and
+  `PinStats.max_private_bytes` / `PinStats.private_copy_bytes`), sticky
+  fixed-geometry bounce-ring staging inside `PinManager.transfer()` /
+  `transfer_()` for overflow, uncached checkpoint, and pageable CUDA transfers
+  (`PinStats.bounce_bytes`, tracked separately from `max_pinned_bytes` /
+  `PinStats.pinned_bytes`, disabled when `bounce_slots == 0` or
+  `max_pinned_bytes == 0`, and detached/closed off-lock on `clear()` or
+  `max_pinned_bytes = 0`), configurable via `PinManager(..., slab_bytes=...,
+  bounce_slots=..., bounce_slot_bytes=..., min_bounce_bytes=...)`, and pure-LRU
+  entry lifetimes paired with explicit `PinManager.forget(tensors)` invalidation
+  (and `PinManager` GC finalizer cleanup for non-global instances). In-place
+  registrations charge whole OS pages rounded up per storage, reject exact
+  same-pointer size mismatches (distinct overlapping raw storages are
+  unsupported), and detach/retain failed unregistrations safely in process
+  memory without retry loops (matching Tier 2a slabs and `PinnedBounceRing`).
+  Relay and parallel transport staging buffers now call
+  `host_pin_manager.forget(...)` on shutdown or slot discard; callers that free
+  or reuse in-place host buffers independently of `clear()` must likewise call
+  `host_pin_manager.forget(tensors)`.
+  Default budgets changed from 50% physical RAM to 70% pinned / 10% private
+  overflow on Linux (bounded by cgroups) and 45% pinned / 30% private overflow
+  on Windows. Migrate callers from `max_offered_bytes` to `max_private_bytes`
+  (pass `0` to disable overflow retention or `None` for an unbounded overflow
+  pool), read `stats.private_copy_bytes` and `stats.bounce_bytes` instead of
+  `stats.offered_bytes`, pass `bounce_slots=0` to disable bounce staging
+  without disabling `max_pinned_bytes`, and call `forget(tensors)` before
+  freeing custom in-place host buffers.
 - Breaking: Replaced `OffloadConfig(block_paths, block_mode, transient_paths, transient_block_paths)`
   and `BlockMode` with keyword-only `OffloadConfig(offload_paths=(), vram_budget_bytes=None, block_compile=None)`,
   removing rolling compilation (`block_mode="rolling" | "auto"`) and separate

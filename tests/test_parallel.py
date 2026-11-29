@@ -2375,7 +2375,8 @@ def _build_cached_tp_store(tmp_path: Path, ref: _TwoGpuTPModel) -> tuple[MappedC
 def _assert_two_gpu_pin_sharing(store: ModelStore) -> None:
     assert 0 < host_pin_manager.stats.registrations <= len(store.param_names) + 1
     fc1_tensor = store._module_store.params["blocks.0.fc1.weight"].storage_tensors()[0]
-    assert host_pin_manager._registrations[fc1_tensor.untyped_storage().data_ptr()].leases == 2
+    entry = host_pin_manager._entry_locked(fc1_tensor.untyped_storage().data_ptr())
+    assert entry is not None and entry.leases == 2
 
 
 @TWO_GPUS
@@ -2745,8 +2746,10 @@ def test_two_gpu_model_store_bind_tp_convrot_int8_streaming_and_lora_merge(
                 torch.testing.assert_close(outs[rank][1], expected_merged.chunk(2, dim=1)[rank], rtol=tol, atol=tol)
 
             ex.run(lambda r: cast(ModelOffloader, offloaders[r]).activate(f"cuda:{r}"))
-            assert host_pin_manager._registrations[fc1_ptrs[0]].leases >= 2
-            assert host_pin_manager._registrations[fc2_ptr].leases >= 2
+            fc1_entry = host_pin_manager._entry_locked(fc1_ptrs[0])
+            fc2_entry = host_pin_manager._entry_locked(fc2_ptr)
+            assert fc1_entry is not None and fc1_entry.leases >= 2
+            assert fc2_entry is not None and fc2_entry.leases >= 2
             for off in offloaders:
                 assert off is not None
                 off.deactivate()

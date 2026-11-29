@@ -20,7 +20,6 @@ import torch
 
 import piper_offload.checkpoint as checkpoint_module
 import piper_offload.file_tensor as file_tensor_module
-import piper_offload.pin_manager as pin_module
 from piper_offload import (
     ArenaCapacityError,
     DeviceTransferContext,
@@ -1568,7 +1567,6 @@ def _install_file_read_spies(monkeypatch: pytest.MonkeyPatch) -> list[tuple[int,
         return orig_read_aligned(self, file, aligned_offset, aligned_length, min_required_bytes, dst)
 
     monkeypatch.setattr(file_tensor_module, "_read_opened_exact", spy_read_exact)
-    monkeypatch.setattr(pin_module, "_read_opened_exact", spy_read_exact)
     monkeypatch.setattr(DirectFileReader, "read_into", spy_read_into)
     monkeypatch.setattr(DirectFileReader, "read_aligned", spy_read_aligned)
     return read_spans
