@@ -312,6 +312,7 @@ class ResidencyEngine:
         self._budget_handle: BudgetTenantHandle | None = None
         self._no_record_trace_depth = 0
         self._unit_hooks: list[torch.utils.hooks.RemovableHandle] = []
+        self._cpu_materialized = False
 
     @property
     def _copy_stream(self) -> torch.cuda.Stream | None:
@@ -351,18 +352,20 @@ class ResidencyEngine:
 
     @property
     def failed(self) -> bool:
-        """Whether an ended session left unreleased CUDA, pin, or compile state."""
+        """Whether an ended session left unreleased CUDA, pin, compile, or CPU state."""
         return self._active_device is None and (
             self._working_set_state is not WorkingSetState.RELEASED
             or self._block_compile.installed
+            or self._cpu_materialized
         )
 
     @property
     def retains_resources(self) -> bool:
-        """Whether any GPU targets, hooks, pin leases, or compiled forwards remain open."""
+        """Whether any GPU targets, hooks, pin leases, compiled forwards, or materialized CPU state remain open."""
         return (
             self._working_set_state is not WorkingSetState.RELEASED
             or self._block_compile.installed
+            or self._cpu_materialized
             or self._resident_lease is not None
             or self._resident_reservation is not None
             or (self._pool is not None and self._pool.live_slot_count > 0)
@@ -419,7 +422,7 @@ class ResidencyEngine:
             hook.remove()
         self._unit_hooks.clear()
 
-    def _all_unit_storage_tensors(self) -> Iterable[torch.Tensor]:
+    def _all_unit_storage_tensors(self) -> Iterable[_pin_manager.HostSource]:
         for plan in self._unit_plans:
             yield from plan.storage_tensors()
 
@@ -602,6 +605,32 @@ class ResidencyEngine:
         self._register_unit_hooks()
         self._block_compile.install()
 
+    def _has_file_backed_state(self) -> bool:
+        for inst in (self._resident, *self._units):
+            if inst is None:
+                continue
+            if any(host.is_file_backed for host in inst.params.values()):
+                return True
+            if any(buf.is_file_backed for buf in inst.buffers.values()):
+                return True
+        return False
+
+    def _restore_resting_host(self) -> None:
+        first_error: BaseException | None = None
+        if self._resident is not None:
+            try:
+                self._resident.install_host()
+            except BaseException as exc:
+                first_error = exc
+        for unit in self._units:
+            try:
+                unit.install_host()
+            except BaseException as exc:
+                if first_error is None:
+                    first_error = exc
+        if first_error is not None:
+            raise first_error
+
     def _activate_cpu(
         self,
         active_device: torch.device,
@@ -610,14 +639,40 @@ class ResidencyEngine:
     ) -> None:
         if resident_overrides or any(bool(ovr) for ovr in per_unit_overrides):
             raise ValueError("Parameter overrides require CUDA activation.")
-        if self._resident is not None:
-            self._resident.install_host()
-        for unit in self._units:
-            unit.install_host()
+        if not self._has_file_backed_state():
+            if self._resident is not None:
+                self._resident.install_host()
+            for unit in self._units:
+                unit.install_host()
+            try:
+                self._block_compile.install()
+            except BaseException:
+                self._block_compile.restore()
+                raise
+            self._active_device = active_device
+            return
+
+        self._cpu_materialized = True
         try:
+            param_cache: dict[int, nn.Parameter] = {}
+            buffer_cache: dict[int, torch.Tensor] = {}
+            if self._resident is not None:
+                self._resident.install_materialized_cpu(param_cache, buffer_cache)
+            for unit in self._units:
+                unit.install_materialized_cpu(param_cache, buffer_cache)
+            param_cache.clear()
+            buffer_cache.clear()
             self._block_compile.install()
-        except BaseException:
-            self._block_compile.restore()
+        except BaseException as exc:
+            try:
+                self._block_compile.restore()
+            except BaseException as cleanup_exc:
+                exc.add_note(f"block_compile.restore failed during cleanup: {cleanup_exc!r}")
+            try:
+                self._restore_resting_host()
+                self._cpu_materialized = False
+            except BaseException as restore_exc:
+                exc.add_note(f"_restore_resting_host failed during cleanup: {restore_exc!r}")
             raise
         self._active_device = active_device
 
@@ -1036,13 +1091,20 @@ class ResidencyEngine:
             raise prefetch_error
 
     def deactivate(self) -> None:
-        """Restore compiled forwards, release CUDA storage, and end the session."""
+        """Restore compiled forwards, release CUDA/CPU session state, and end the session."""
         first_error: BaseException | None = None
         try:
             try:
                 self._block_compile.restore()
             except BaseException as exc:
                 first_error = exc
+            if self._cpu_materialized:
+                try:
+                    self._restore_resting_host()
+                    self._cpu_materialized = False
+                except BaseException as exc:
+                    if first_error is None:
+                        first_error = exc
             try:
                 self.release()
             except BaseException as exc:

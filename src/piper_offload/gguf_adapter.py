@@ -26,7 +26,10 @@ from ._convrot_int8_source import (
     convrot_int8_target_bytes,
     stage_packed_tensors,
 )
-from .gguf_parameter import GGUF_COMPUTE_DTYPE
+from .checkpoint import GgufEntry
+from .file_tensor import FileTensor
+from .gguf_parameter import GGUF_COMPUTE_DTYPE, GgufParameter
+from .pin_manager import HostSource
 from .tensor_adapters import (
     capture_host_tensor,
     is_plain_meta_placeholder,
@@ -101,7 +104,7 @@ def _convrot_group_size(features: int) -> int:
 
 @dataclass(slots=True, frozen=True)
 class _GgufHost:
-    data: torch.Tensor
+    data: HostSource
     quant_type: int
     logical_shape: tuple[int, int]
     group_size: int
@@ -155,6 +158,28 @@ class GgufAdapter(ConvRotInt8SourceAdapter):
         )
 
     @staticmethod
+    def capture_entry(
+        entry: GgufEntry,
+    ) -> tuple[_GgufHost, tuple[object, ...], torch.dtype]:
+        """Capture a :class:`GgufEntry` without reading its packed payload."""
+        if not isinstance(entry, GgufEntry):
+            raise TypeError(f"Expected GgufEntry, got {type(entry).__name__}.")
+        group_size = _convrot_group_size(entry.logical_shape[1])
+        host = _GgufHost(
+            data=entry.data,
+            quant_type=entry.quant_type,
+            logical_shape=entry.logical_shape,
+            group_size=group_size,
+            parameter_type=GgufParameter,
+        )
+        sig = (
+            entry.logical_shape,
+            GGUF_COMPUTE_DTYPE,
+            group_size,
+        )
+        return host, sig, GGUF_COMPUTE_DTYPE
+
+    @staticmethod
     def capture_host(
         t: torch.Tensor,
     ) -> _GgufHost:
@@ -171,11 +196,17 @@ class GgufAdapter(ConvRotInt8SourceAdapter):
         )
 
     @staticmethod
-    def storage_tensors(state: _GgufHost) -> tuple[torch.Tensor, ...]:
+    def storage_tensors(state: _GgufHost) -> tuple[HostSource, ...]:
         return (state.data,)
 
     @staticmethod
     def cpu_param(state: _GgufHost) -> nn.Parameter:
+        if isinstance(state.data, FileTensor):
+            with torch.inference_mode(False):
+                return nn.Parameter(
+                    torch.empty(state.logical_shape, dtype=GGUF_COMPUTE_DTYPE, device="meta"),
+                    requires_grad=False,
+                )
         parameter = cast(Any, state.parameter_type)(
             state.data,
             requires_grad=False,
@@ -184,6 +215,26 @@ class GgufAdapter(ConvRotInt8SourceAdapter):
         if not isinstance(parameter, nn.Parameter):
             raise TypeError("GGUF parameter constructor must return nn.Parameter")
         return parameter
+
+    @staticmethod
+    def materialize_cpu_param(
+        state: _GgufHost,
+        *,
+        clone: bool = False,
+    ) -> nn.Parameter:
+        """Materialize a CPU :class:`GgufParameter` from file backing when needed."""
+        with torch.inference_mode(False):
+            data = state.data.read_cpu() if isinstance(state.data, FileTensor) else state.data
+            if clone:
+                data = data.clone(memory_format=torch.contiguous_format)
+            parameter = cast(Any, state.parameter_type)(
+                data,
+                requires_grad=False,
+                quant_type=state.quant_type,
+            )
+            if not isinstance(parameter, nn.Parameter):
+                raise TypeError("GGUF parameter constructor must return nn.Parameter")
+            return parameter
 
     @staticmethod
     def alloc_gpu(state: _GgufHost, device: torch.device) -> ConvRotInt8GpuTarget:

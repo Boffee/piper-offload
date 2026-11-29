@@ -230,12 +230,14 @@ job. `transfer_()` rejects asynchronous reads of registered storage without a
 lease, while synchronous (`non_blocking=False`) transfers complete before
 returning.
 
-For captured model backing, pass the plain tensors returned by
+For captured model backing, pass the sources returned by
 `HostParam.storage_tensors()` and `HostBuffer.storage_tensors()`. Enumeration
-does not copy or pin; it includes quantized payloads and tensor metadata,
-delegates DTensor to its local shard, and returns nothing for meta parameters.
-For allocation sizes use `tensor.untyped_storage()`: a tensor's `data_ptr()`
-and `nbytes` describe only its view. Deduplicate storages when counting them.
+does not copy, pin, or read disk; it returns plain tensors and handle-free
+`FileTensor` descriptors, delegates DTensor to its local shard, and returns
+nothing for meta parameters.
+For plain CPU tensor allocation sizes use `tensor.untyped_storage()`: a tensor's
+`data_ptr()` and `nbytes` describe only its view. Deduplicate storages when
+counting them.
 
 ### Registration and failure behavior
 

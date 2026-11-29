@@ -16,7 +16,7 @@ from ._devices import canonical_device
 from ._parameter_update import (
     AdapterTargetUpdates,
     group_adapter_updates,
-    plan_merge_targets,
+    plan_host_merge_targets,
 )
 from .adapter import (
     Adapter,
@@ -144,11 +144,15 @@ class ModelOffloader:
                 f"got {active_device}."
             )
 
-        params_by_name = dict(self._model.named_parameters(remove_duplicate=False))
-        targets = plan_merge_targets(params_by_name, updates, stochastic_rounding=stochastic_rounding)
+        hosts_by_name = self._partition.host_params()
+        targets = plan_host_merge_targets(
+            hosts_by_name,
+            updates,
+            stochastic_rounding=stochastic_rounding,
+        )
         overrides: dict[str, ParameterOverride] = {}
-        for param_name, param, plan in targets:
-            plan.validate_parameter(param)
+        for param_name, host, plan in targets:
+            plan.validate_host_param(host)
             overrides[param_name] = ParameterOverride(source=plan.source, update=plan.update)
         return overrides
 

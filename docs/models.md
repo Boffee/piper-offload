@@ -72,9 +72,13 @@ Frozen host bytes are immutable while captured. File mappings are never written.
 See [memory](memory.md) for checkpoint loading and storage lifetimes.
 
 CUDA buffer mutations are discarded at deactivation. CPU activation uses
-host-backed buffers directly, so mutations there have ordinary PyTorch
-semantics. Models with persistent CUDA buffer state, such as RNN/SSM recurrent
-state or a registered KV cache, do not fit this lifecycle.
+RAM-backed buffers directly (preserving ordinary PyTorch in-place mutations),
+while handle-free file-backed stores read weights and buffers on demand per
+session so mutations remain session-local and reset to resting `meta`
+placeholders on `deactivate()`. If reading a file-backed parameter or buffer
+fails midway through CPU activation, every already-updated slot rolls back to
+resting state. Models with persistent CUDA buffer state, such as RNN/SSM
+recurrent state or a registered KV cache, do not fit this lifecycle.
 
 ## Releasing and inspecting resources
 
@@ -160,15 +164,26 @@ preserve tied aliases, and leaves the model on MPS when deactivated. See its
 
 ## Share backing across models
 
-Capture flat host backing once with `ModelStore.from_module(model)` and bind
-separate fresh shells or `OffloadConfig` instances via `store.bind(shell,
-config=...)`. Each `ModelOffloader` owns its bound shell exclusively; binding
-another offloader onto a shell with a live binding is rejected. Preflight
-validation rejections leave the target shell untouched, whereas a failure mid-way
-through installation requires discarding that shell and binding a fresh one. Extra
-unmanaged parameters on the target shell (including inside occupied units)
-are ignored and stay on the caller-selected device, while extra non-empty
-modules or blocks inside configured `offload_paths` are rejected:
+Capture flat host backing once with `ModelStore.from_module(model)` or assemble a
+handle-free entry store from `CheckpointManifest`, `FileTensor`,
+`QuantizedEntry`, `TrellisEntry`, `GgufEntry`, and plain CPU tensors with
+`ModelStore.from_entries(entries)` without eagerly reading weights from disk.
+Inspect `store.entry_names` or `store.schema()` (mapping each entry key to an
+`EntrySchema(shape, dtype, cache_bytes, representation)`) to build compatible
+`meta` shells; entry-built stores classify parameters vs. buffers against the
+target shell during `bind()` (rejecting quantized/meta entries matched to a
+registered buffer), so `param_names` and `buffer_names` are queried on the
+returned `ModelOffloader` (whereas `from_module()` stores know them upfront).
+Bind separate fresh shells or `OffloadConfig` instances via `store.bind(shell,
+config=...)`. File-backed weights rest on frozen `meta` wrappers on the bound
+shell until CPU or CUDA activation. Each `ModelOffloader` owns its bound shell
+exclusively; binding another offloader onto a shell with a live binding is
+rejected. Preflight validation rejections leave the target shell untouched,
+whereas a failure mid-way through installation requires discarding that shell
+and binding a fresh one. Extra unmanaged parameters on the target shell
+(including inside occupied units) are ignored and stay on the caller-selected
+device, while extra non-empty modules or blocks inside configured `offload_paths`
+are rejected:
 
 ```python
 import torch

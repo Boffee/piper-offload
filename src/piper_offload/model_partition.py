@@ -12,6 +12,7 @@ from functools import partial
 from torch import nn
 
 from .host_module import HostModuleInstance, HostModuleStore, ParameterOverride
+from .host_param import HostParam
 from .module_names import resolve_parent_leaf, walk_attr_path
 from .offload_config import OffloadConfig
 from .residency_engine import ResidencyEngine
@@ -587,6 +588,17 @@ class ModelPartition:
         self._unit_param_index = dict(unit_param_index)
         self.param_names = resident_params | frozenset(unit_param_index)
         self.buffer_names = resident_buffers | unit_buffer_names
+
+    def host_params(self) -> dict[str, HostParam]:
+        """Map every managed parameter name to its bound :class:`HostParam`."""
+        hosts: dict[str, HostParam] = {}
+        resident = self.engine.resident
+        if resident is not None:
+            for name in self._resident_params:
+                hosts[name] = resident.params[name]
+        for full_name, (unit_idx, local_name) in self._unit_param_index.items():
+            hosts[full_name] = self.engine.units[unit_idx].params[local_name]
+        return hosts
 
     def route_overrides(
         self,

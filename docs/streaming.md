@@ -79,8 +79,10 @@ unit to host storage. See
 [`ModelPartition`](../src/piper_offload/model_partition.py).
 
 With `offload_paths=()`, activation uploads the whole model once without pinning.
-CPU activation uses the captured CPU state directly: no VRAM pool, offloading
-hooks, or weight copies.
+RAM-backed CPU activation uses captured CPU state directly: no VRAM pool,
+offloading hooks, or weight copies. File-backed stores read weights and buffers
+into session-owned CPU state on activation and restore resting `meta` wrappers
+on `deactivate()`.
 
 ## Control the VRAM budget
 

@@ -1906,9 +1906,10 @@ class PinManager:
             nbytes=source.nbytes,
             min_bytes=1,
         ):
-            with open_verified_file_ref(source.file_ref) as handle:
-                with torch.inference_mode(destination.is_inference()):
-                    dst_u8 = _as_flat_uint8(destination)
+            with open_verified_file_ref(source.file_ref) as handle, torch.inference_mode(
+                destination.is_inference()
+            ):
+                dst_u8 = _as_flat_uint8(destination)
                 if to_cuda and non_blocking:
                     items = _buffered_async_cuda_copy(
                         handle, source.slice.offset, source.nbytes, dst_u8, destination.device
@@ -1919,19 +1920,20 @@ class PinManager:
             return
 
         staged = source.read_cpu()
-        if to_cuda and non_blocking:
-            stream = torch.cuda.current_stream(destination.device)
-            try:
-                transfer_priority.copy_host_to_device(destination, staged)
-                ev = torch.cuda.Event()
-                ev.record(stream)
-            except BaseException:
-                with contextlib.suppress(Exception):
-                    stream.synchronize()
-                raise
-            self._record_pending_staging(((ev, staged),))
-            return
-        destination.copy_(staged, non_blocking=False)
+        with torch.inference_mode(destination.is_inference()):
+            if to_cuda and non_blocking:
+                stream = torch.cuda.current_stream(destination.device)
+                try:
+                    transfer_priority.copy_host_to_device(destination, staged)
+                    ev = torch.cuda.Event()
+                    ev.record(stream)
+                except BaseException:
+                    with contextlib.suppress(Exception):
+                        stream.synchronize()
+                    raise
+                self._record_pending_staging(((ev, staged),))
+                return
+            destination.copy_(staged, non_blocking=False)
 
     def _transfer_unpinned_cuda(
         self,
