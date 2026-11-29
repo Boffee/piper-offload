@@ -1763,6 +1763,8 @@ class PinManager:
                 continue
             callback = self._make_owner_gone_callback(key, tid, tracker)
             owners[tid] = weakref.ref(tensor, callback)
+        if owners:
+            tracker.retired = False
 
     def _hold_locked(
         self, registration: _Registration, request: _Request, held: dict[_EntryKey, _Registration]

@@ -3690,6 +3690,99 @@ def test_file_tensor_shared_range_refcounted_owners_and_typed_views(
     assert backend.registered == {}
 
 
+class _PausingCpuDestination:
+    device = torch.device("cpu")
+
+    def __init__(self, target: torch.Tensor, in_copy: threading.Event, release_copy: threading.Event) -> None:
+        self._target = target
+        self._in_copy = in_copy
+        self._release_copy = release_copy
+
+    def copy_(self, view: torch.Tensor, *, non_blocking: bool) -> None:
+        self._in_copy.set()
+        assert self._release_copy.wait(timeout=5.0)
+        self._target.copy_(view, non_blocking=non_blocking)
+
+
+def _start_paused_sync_transfer(
+    manager: PinManager,
+    source: FileTensor,
+    target: torch.Tensor,
+) -> tuple[threading.Thread, threading.Event, list[BaseException]]:
+    in_copy, release_copy = threading.Event(), threading.Event()
+    pausing_dst = _PausingCpuDestination(target, in_copy, release_copy)
+    errors: list[BaseException] = []
+
+    def worker() -> None:
+        try:
+            manager.transfer(pausing_dst, source, non_blocking=False)  # type: ignore[arg-type]
+        except BaseException as exc:  # pragma: no cover - surfaced below
+            errors.append(exc)
+
+    thread = threading.Thread(target=worker)
+    thread.start()
+    assert in_copy.wait(timeout=5.0)
+    return thread, release_copy, errors
+
+
+def test_file_tensor_new_owner_clears_stale_retired_during_sync_transfer(
+    backend: FakeBackend,
+    tmp_path: Path,
+) -> None:
+    expected = torch.arange(2 * PAGE // 4, dtype=torch.float32)
+    ft1, _ = _make_file_tensor(tmp_path, expected, "stale_retired")
+    ft2 = FileTensor(ft1.slice, ft1.dtype, ft1.shape)
+    ft3: FileTensor | None = FileTensor(ft1.slice, ft1.dtype, ft1.shape)
+    file_key = (ft1.file_ref, ft1.slice.offset, ft1.slice.length)
+
+    manager = PinManager(4 * PAGE, max_private_bytes=0, slab_bytes=2 * PAGE, backend=backend)
+    real_dst = torch.zeros_like(expected)
+    lease3: PinLease | None = None
+    try:
+        with manager.acquire([ft1], pin=True):
+            pass
+        assert file_key in manager._registrations and manager.stats.copy_bytes == 2 * PAGE
+
+        thread, release_copy, transfer_errors = _start_paused_sync_transfer(manager, ft2, real_dst)
+        try:
+            # Drop sole owner ft1 while sync transfer holds reg.leases == 1 -> retired=True, owners empty.
+            ft1_ref = weakref.ref(ft1)
+            del ft1
+            gc.collect()
+            assert ft1_ref() is None and manager._registrations[file_key].retired
+
+            # Acquire a new live owner ft3 over the same range before sync transfer finishes.
+            assert ft3 is not None
+            lease3 = manager.acquire([ft3], pin=True)
+            assert not manager._registrations[file_key].retired
+        finally:
+            release_copy.set()
+            thread.join(timeout=5.0)
+            assert not thread.is_alive()
+
+        assert not transfer_errors
+        torch.testing.assert_close(real_dst, expected, rtol=0, atol=0)
+
+        # Closing lease3 while ft3 is still alive must keep the registration warm.
+        assert lease3 is not None
+        lease3.close()
+        lease3 = None
+        assert file_key in manager._registrations and manager.stats.copy_bytes == 2 * PAGE
+        torch.testing.assert_close(_file_tensor_transfer_cpu(manager, ft3), expected, rtol=0, atol=0)
+
+        # Dropping ft3 (the last live owner) retires the registration and frees the Tier 2a slab.
+        ft3_ref = weakref.ref(ft3)
+        ft3 = None
+        gc.collect()
+        assert ft3_ref() is None
+        assert file_key not in manager._registrations and manager.stats.copy_bytes == 0
+    finally:
+        if lease3 is not None:
+            lease3.close()
+        manager.clear()
+    assert backend.registered == {}
+
+
 def test_file_tensor_empty_is_noop_without_io_or_slab(
     backend: FakeBackend,
     tmp_path: Path,
