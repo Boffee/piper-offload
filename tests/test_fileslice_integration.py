@@ -21,7 +21,7 @@ from piper_offload import (
     Uint8DualArena,
     transfer_,
 )
-from piper_offload._direct_io import DirectFileReader
+from piper_offload._direct_io import DirectFileReader, FileSource
 from piper_offload.pin_manager import TransferLease
 from tests.test_checkpoint import _write as _write_safetensors
 from tests.test_checkpoint import _write_index
@@ -63,9 +63,16 @@ def _install_read_spy(monkeypatch: pytest.MonkeyPatch) -> list[tuple[int, int]]:
             reads.append((req.source.offset, req.source.length))
         return orig_read_into(self, requests)
 
-    def spy_read_aligned(self, source, destination, **kwargs):
-        reads.append((source.offset, source.length))
-        return orig_read_aligned(self, source, destination, **kwargs)
+    def spy_read_aligned(
+        self: DirectFileReader,
+        file: FileSource,
+        aligned_offset: int,
+        aligned_length: int,
+        min_required_bytes: int,
+        destination: memoryview,
+    ) -> int:
+        reads.append((aligned_offset, aligned_length))
+        return orig_read_aligned(self, file, aligned_offset, aligned_length, min_required_bytes, destination)
 
     monkeypatch.setattr(pin_module, "read_file_slice_buffered", spy_buffered)
     monkeypatch.setattr(DirectFileReader, "read_into", spy_read_into)
