@@ -1,36 +1,38 @@
-"""Read-only safetensors and GGUF mappings with file provenance per storage.
+"""Handle-free checkpoint manifests and legacy read-only checkpoint mappings.
+
+``CheckpointManifest`` validates safetensors, sharded safetensors index, and
+GGUF v2/v3 headers, captures immutable :class:`FileRef` fingerprints, and
+closes every OS file descriptor before returning. Entries are exposed raw as
+:class:`FileTensor` or :class:`GgufEntry` descriptors, and bounded inspection
+reads open, verify, read, and close immediately.
 
 ``MappedCheckpoint`` maps a checkpoint file read-only and hands out tensors
 that are views into the mapping, like ``safetensors.safe_open`` with
-``device="cpu"``. Two things differ, both for the pin manager. The mapping
-can never be written, so registering or transferring it can never make the
-kernel copy a page. And every tensor's storage records the open file and the
-byte range it came from (:func:`file_slice`), so a pinned copy can be filled
-by positional reads instead of through the mapping.
-
-The mapping and the open file live exactly as long as any tensor over them
-and are never closed explicitly. The file must not change while any tensor
-maps it.
+``device="cpu"``. Its mapping and open file live exactly as long as any tensor
+over them and are never closed explicitly. The file must not change while any
+tensor maps it.
 """
 
 import contextlib
 import io
 import json
-import math
 import mmap
 import os
+import stat
 import struct
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from types import EllipsisType
 from typing import Any, NoReturn, Self, TypeGuard
 
 import torch
 from piper_kernels.gguf import GGUF_QUANT_SIZES, GGUFQuantizationType
 
-from ._mapped_file import FileSlice, MappedFile, file_slice
-from .gguf_parameter import GgufParameter
+from ._host_region import _validate_int
+from ._mapped_file import MappedFile, file_slice
+from .file_tensor import FileRef, FileSlice, FileTensor, _validate_exact_int
+from .gguf_parameter import GGUF_COMPUTE_DTYPE, GgufParameter
 
 _DTYPES: dict[str, torch.dtype] = {
     "BF16": torch.bfloat16,
@@ -122,6 +124,342 @@ class _UnsupportedTensor:
     quant_type: int
 
 
+@dataclass(frozen=True, slots=True)
+class _UnsupportedGgufShape:
+    """A quantized GGUF tensor whose rank is not 2-D; requesting it raises."""
+
+    shape: tuple[int, ...]
+
+
+@dataclass(frozen=True, slots=True, weakref_slot=True)
+class GgufEntry:
+    """Handle-free descriptor for a quantized 2-D GGUF weight matrix.
+
+    ``data`` holds the contiguous packed ``uint8`` block rows via a
+    :class:`FileTensor`. :meth:`slice_rows` slices logical matrix rows without
+    disk I/O, and :meth:`read_cpu` reads exact packed bytes into a
+    :class:`GgufParameter`.
+    """
+
+    data: FileTensor
+    quant_type: int
+    logical_shape: tuple[int, int]
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.data, FileTensor):
+            raise TypeError(f"GgufEntry.data must be a FileTensor, got {type(self.data).__name__}.")
+        if self.data.dtype is not torch.uint8:
+            raise ValueError(f"GgufEntry.data must have dtype torch.uint8, got {self.data.dtype}.")
+        _validate_exact_int(self.quant_type, "GgufEntry.quant_type")
+        try:
+            quant_enum = GGUFQuantizationType(int(self.quant_type))
+        except ValueError:
+            raise ValueError(f"Unsupported GGUF quantization type {self.quant_type!r}.") from None
+        if quant_enum not in GGUF_QUANT_SIZES:
+            raise ValueError(f"Unsupported GGUF quantization type {self.quant_type!r}.")
+        object.__setattr__(self, "quant_type", int(quant_enum))
+
+        if not isinstance(self.logical_shape, tuple):
+            raise TypeError(
+                f"GgufEntry.logical_shape must be a 2-tuple of ints, got {type(self.logical_shape).__name__}."
+            )
+        if len(self.logical_shape) != 2:
+            raise ValueError(f"GgufEntry.logical_shape must be 2-D (rows, cols), got {self.logical_shape!r}.")
+        rows, cols = self.logical_shape
+        _validate_exact_int(rows, "GgufEntry.logical_shape[0]")
+        _validate_exact_int(cols, "GgufEntry.logical_shape[1]")
+        if rows < 0:
+            raise ValueError(f"GgufEntry rows must be >= 0, got {rows}.")
+        if cols <= 0:
+            raise ValueError(f"GgufEntry cols must be > 0, got {cols}.")
+        block_size, type_size = GGUF_QUANT_SIZES[quant_enum]
+        if cols % block_size != 0:
+            raise ValueError(
+                f"GgufEntry cols {cols} must be divisible by {quant_enum.name} block size {block_size}."
+            )
+        row_bytes = (cols // block_size) * type_size
+        expected_shape = (rows, row_bytes)
+        if self.data.shape != expected_shape or self.data.nbytes != rows * row_bytes:
+            raise ValueError(
+                f"GgufEntry.data shape {self.data.shape} ({self.data.nbytes} bytes) does not match "
+                f"logical_shape {self.logical_shape} for {quant_enum.name}: expected {expected_shape} "
+                f"({rows * row_bytes} bytes)."
+            )
+        try:
+            torch.empty(self.logical_shape, dtype=GGUF_COMPUTE_DTYPE, device="meta")
+        except (RuntimeError, TypeError, OverflowError) as error:
+            raise ValueError(
+                f"GgufEntry.logical_shape {self.logical_shape} cannot be represented by PyTorch: {error}"
+            ) from None
+
+    @property
+    def shape(self) -> tuple[int, int]:
+        """Logical 2-D matrix shape ``(rows, cols)``."""
+        return self.logical_shape
+
+    @property
+    def nbytes(self) -> int:
+        """Exact packed byte size of the quantized payload."""
+        return self.data.nbytes
+
+    @property
+    def file_ref(self) -> FileRef:
+        """The immutable :class:`FileRef` backing this entry."""
+        return self.data.file_ref
+
+    def slice_rows(self, start: int, end: int) -> GgufEntry:
+        """Return a metadata-only logical row slice ``[start, end)`` without I/O."""
+        _validate_exact_int(start, "start")
+        _validate_exact_int(end, "end")
+        rows = self.logical_shape[0]
+        if start < 0 or end < start or end > rows:
+            raise ValueError(f"slice_rows bounds [{start}, {end}) out of range for row count {rows}.")
+        sliced_data = self.data.slice_dim0(start, end)
+        return GgufEntry(
+            data=sliced_data,
+            quant_type=self.quant_type,
+            logical_shape=(end - start, self.logical_shape[1]),
+        )
+
+    def read_cpu(self, *, max_bytes: int | None = None) -> GgufParameter:
+        """Read exact packed bytes into CPU memory and wrap them in a :class:`GgufParameter`."""
+        packed = self.data.read_cpu(max_bytes=max_bytes)
+        with torch.inference_mode(False):
+            return GgufParameter(packed, quant_type=self.quant_type)
+
+
+type _StoredManifestEntry = FileTensor | GgufEntry | _UnsupportedTensor | _UnsupportedGgufShape
+
+
+class CheckpointManifest(Mapping[str, FileTensor | GgufEntry]):
+    """Handle-free, raw manifest of tensors in a safetensors, sharded index, or GGUF checkpoint.
+
+    :meth:`open` validates checkpoint headers, captures immutable
+    :class:`FileRef` fingerprints, and closes every OS file descriptor before
+    returning. Entries are exposed raw without auto-folding quantized companion
+    tensors:
+
+    - Single ``.safetensors`` files emit :class:`FileTensor` entries.
+    - Sharded ``*.safetensors.index.json`` files treat ``weight_map`` as an
+      authoritative allowlist, open each referenced shard sequentially to parse
+      its header and ``__metadata__``, reject mapped keys missing from their
+      assigned shard, ignore unindexed tensors (including unindexed duplicates
+      in other shards), and record per-shard metadata in :meth:`shard_metadata`.
+    - ``.gguf`` files parse v2/v3 headers through buffered file reads (never
+      ``mmap.mmap``), skip tokenizer metadata, emit :class:`FileTensor` for
+      plain floats (``F32``, ``F16``, ``BF16``) and :class:`GgufEntry` for
+      supported 2-D quantized matrices, and defer unsupported encodings or
+      non-matrix quantized shapes until entry access so selective loads can
+      skip them.
+
+    Bounded inspection reads (:meth:`read_bytes` and :meth:`read_tensor`)
+    always require an explicit ``max_bytes`` cap enforced before allocation,
+    open the backing file, verify its :class:`FileRef`, read exact bytes, and
+    close the handle immediately.
+    """
+
+    def __init__(
+        self,
+        *,
+        path: Path,
+        entries: Mapping[str, _StoredManifestEntry],
+        shard_metadata: Mapping[Path, dict[str, str] | None],
+    ) -> None:
+        self._path = path
+        self._entries: dict[str, _StoredManifestEntry] = dict(entries)
+        self._shard_metadata: dict[Path, dict[str, str] | None] = {
+            shard: dict(meta) if meta is not None else None
+            for shard, meta in shard_metadata.items()
+        }
+
+    @classmethod
+    def open(cls, path: str | Path) -> Self:
+        """Open ``path``, validate its header(s), close all handles, and return a manifest."""
+        raw_path = Path(path)
+        suffix = raw_path.suffix.lower()
+        if suffix == ".json":
+            return cls._open_sharded_index(raw_path)
+        if suffix == ".gguf":
+            return cls._open_gguf(raw_path)
+        return cls._open_safetensors(raw_path)
+
+    @classmethod
+    def _open_safetensors(cls, raw_path: Path) -> Self:
+        ref, raw_entries, metadata = _read_safetensors_file(raw_path)
+        entries: dict[str, _StoredManifestEntry] = {
+            name: FileTensor(
+                slice=FileSlice(ref, entry.offset, entry.length),
+                dtype=entry.storage_dtype,
+                shape=entry.shape,
+            )
+            for name, entry in sorted(raw_entries.items())
+        }
+        return cls(
+            path=raw_path,
+            entries=entries,
+            shard_metadata={ref.path: dict(metadata) if metadata is not None else None},
+        )
+
+    @classmethod
+    def _open_sharded_index(cls, raw_path: Path) -> Self:
+        index_dir = raw_path.parent.resolve()
+        with raw_path.open("rb") as file:
+            fd = file.fileno()
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise CheckpointError(f"sharded index {raw_path} is not a regular file")
+            size = file.seek(0, io.SEEK_END)
+            if size > _HEADER_LIMIT:
+                raise CheckpointError(
+                    f"sharded index length {size} exceeds the {_HEADER_LIMIT}-byte limit"
+                )
+            file.seek(0)
+            raw_json = file.read(size)
+            if len(raw_json) != size:
+                raise CheckpointError("sharded index truncated before expected length")
+
+        weight_map = _parse_sharded_index(raw_json)
+        shard_to_keys: dict[Path, list[str]] = {}
+        shard_display: dict[Path, str] = {}
+        for tensor_name, shard_name in weight_map.items():
+            resolved_shard = _resolve_shard_path(index_dir, shard_name)
+            shard_to_keys.setdefault(resolved_shard, []).append(tensor_name)
+            shard_display.setdefault(resolved_shard, shard_name)
+
+        built_entries: dict[str, FileTensor] = {}
+        shard_metadata: dict[Path, dict[str, str] | None] = {}
+        for resolved_shard in sorted(shard_to_keys):
+            display_name = shard_display[resolved_shard]
+            expected_keys = shard_to_keys[resolved_shard]
+            ref, raw_entries, shard_meta = _read_safetensors_file(
+                resolved_shard,
+                missing_error=f"shard {display_name!r} referenced by {raw_path} does not exist",
+            )
+            for tensor_name in expected_keys:
+                raw_entry = raw_entries.get(tensor_name)
+                if raw_entry is None:
+                    raise CheckpointError(
+                        f"tensor {tensor_name!r} assigned to shard {display_name!r} is missing from that shard"
+                    )
+                built_entries[tensor_name] = FileTensor(
+                    slice=FileSlice(ref, raw_entry.offset, raw_entry.length),
+                    dtype=raw_entry.storage_dtype,
+                    shape=raw_entry.shape,
+                )
+            shard_metadata[ref.path] = dict(shard_meta) if shard_meta is not None else None
+
+        sorted_entries: dict[str, _StoredManifestEntry] = dict(sorted(built_entries.items()))
+        return cls(path=raw_path, entries=sorted_entries, shard_metadata=shard_metadata)
+
+    @classmethod
+    def _open_gguf(cls, raw_path: Path) -> Self:
+        with raw_path.open("rb") as file:
+            fd = file.fileno()
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise CheckpointError(f"checkpoint {raw_path} is not a regular file")
+            ref = FileRef.from_fd(raw_path, fd)
+            raw_entries = _read_gguf_header(file, ref.size)
+            ref.verify_fd(fd)
+
+        entries: dict[str, _StoredManifestEntry] = {}
+        for name, raw in sorted(raw_entries.items()):
+            if isinstance(raw, _UnsupportedTensor):
+                entries[name] = raw
+            elif raw.quant_type is not None:
+                if len(raw.shape) != 2:
+                    entries[name] = _UnsupportedGgufShape(raw.shape)
+                else:
+                    assert raw.packed_shape is not None
+                    packed = FileTensor(
+                        slice=FileSlice(ref, raw.offset, raw.length),
+                        dtype=torch.uint8,
+                        shape=raw.packed_shape,
+                    )
+                    entries[name] = GgufEntry(
+                        data=packed,
+                        quant_type=raw.quant_type,
+                        logical_shape=(raw.shape[0], raw.shape[1]),
+                    )
+            else:
+                entries[name] = FileTensor(
+                    slice=FileSlice(ref, raw.offset, raw.length),
+                    dtype=raw.storage_dtype,
+                    shape=raw.shape,
+                )
+        return cls(path=raw_path, entries=entries, shard_metadata={ref.path: None})
+
+    @property
+    def path(self) -> Path:
+        """Path to the checkpoint file or sharded index that produced this manifest."""
+        return self._path
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.close()
+
+    def close(self) -> None:
+        """No-op: ``CheckpointManifest`` retains no open file descriptors."""
+
+    def __getitem__(self, name: str) -> FileTensor | GgufEntry:
+        try:
+            entry = self._entries[name]
+        except KeyError:
+            raise KeyError(f"{self._path} has no tensor {name!r}") from None
+        if isinstance(entry, _UnsupportedTensor):
+            raise CheckpointError(f"unsupported GGUF quantization type {entry.quant_type!r} for {name!r}")
+        if isinstance(entry, _UnsupportedGgufShape):
+            raise CheckpointError(f"quantized GGUF tensor {name!r} must be a matrix, got {entry.shape}")
+        return entry
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self._entries)
+
+    def __len__(self) -> int:
+        return len(self._entries)
+
+    def __contains__(self, key: object) -> bool:
+        return isinstance(key, str) and key in self._entries
+
+    def __repr__(self) -> str:
+        return f"CheckpointManifest(path={str(self._path)!r}, tensors={len(self._entries)})"
+
+    def metadata(self) -> dict[str, str] | None:
+        """Return checkpoint ``__metadata__`` when single-file or consistent across all shards.
+
+        Returns a fresh ``dict[str, str]`` copy for a single safetensors file
+        with ``__metadata__``, or for a sharded index whose referenced shards
+        all declare identical non-``None`` ``__metadata__``. Returns ``None``
+        for GGUF files, safetensors files without ``__metadata__``, or sharded
+        checkpoints whose shards have missing or differing ``__metadata__``
+        (inspect :meth:`shard_metadata` for exact per-shard values).
+        """
+        values = list(self._shard_metadata.values())
+        if values and values[0] is not None and all(meta == values[0] for meta in values[1:]):
+            return dict(values[0])
+        return None
+
+    def shard_metadata(self) -> Mapping[Path, dict[str, str] | None]:
+        """Return a fresh mapping from each resolved shard path to its ``__metadata__`` dict (or ``None``)."""
+        return {
+            shard: dict(meta) if meta is not None else None
+            for shard, meta in self._shard_metadata.items()
+        }
+
+    def read_bytes(self, name: str, *, max_bytes: int) -> bytes:
+        """Read exact raw payload bytes for ``name``, enforcing ``nbytes <= max_bytes`` before allocation."""
+        _validate_int(max_bytes, "max_bytes", minimum=0)
+        entry = self[name]
+        source = entry.data if isinstance(entry, GgufEntry) else entry
+        return source.read_bytes(max_bytes=max_bytes)
+
+    def read_tensor(self, name: str, *, max_bytes: int) -> torch.Tensor | GgufParameter:
+        """Read ``name`` into CPU memory, enforcing ``nbytes <= max_bytes`` before allocation."""
+        _validate_int(max_bytes, "max_bytes", minimum=0)
+        entry = self[name]
+        return entry.read_cpu(max_bytes=max_bytes)
+
+
 class MappedCheckpoint:
     """A safetensors or GGUF file mapped read-only, with ``safe_open``'s reading surface.
 
@@ -151,13 +489,15 @@ class MappedCheckpoint:
             else:
                 self._entries, self._metadata = _read_header(file, size)
             mapping = mmap.mmap(file.fileno(), 0, access=mmap.ACCESS_READ)
-            if hasattr(os, "posix_fadvise"):
+            posix_fadvise = getattr(os, "posix_fadvise", None)
+            fadv_sequential = getattr(os, "POSIX_FADV_SEQUENTIAL", None)
+            if posix_fadvise is not None and fadv_sequential is not None:
                 # Doubles the kernel's readahead window for this file, as
                 # PyTorch's own file mapping does; cold loads run twice as
                 # fast. It is only advice: a file system or sandbox that
                 # rejects it costs the readahead, not the checkpoint.
                 with contextlib.suppress(OSError):
-                    os.posix_fadvise(file.fileno(), 0, size, os.POSIX_FADV_SEQUENTIAL)
+                    posix_fadvise(file.fileno(), 0, size, fadv_sequential)
         except BaseException:
             file.close()
             raise
@@ -228,93 +568,244 @@ _GGUF_PLAIN_TAGS: dict[int, str] = {
     GGUFQuantizationType.F16: "F16",
     GGUFQuantizationType.BF16: "BF16",
 }
+_GGUF_READ_CHUNK_BYTES = 64 * 1024
+_GGUF_MAX_NESTING_DEPTH = 64
+
+
+class _GgufReader:
+    """Bounded, non-mmap buffered reader for GGUF v2/v3 headers."""
+
+    __slots__ = ("_buf", "_buf_len", "_buf_pos", "_file", "_file_pos", "_size")
+
+    def __init__(self, file: io.BufferedReader, size: int) -> None:
+        self._file = file
+        self._size = size
+        self._buf = b""
+        self._buf_pos = 0
+        self._buf_len = 0
+        self._file_pos = 0
+
+    @property
+    def pos(self) -> int:
+        return self._file_pos
+
+    @property
+    def remaining(self) -> int:
+        return self._size - self._file_pos
+
+    def _refill(self, min_bytes: int) -> None:
+        if min_bytes > self.remaining:
+            raise CheckpointError("malformed GGUF header: unexpected end of file")
+        tail = self._buf[self._buf_pos :]
+        need = max(_GGUF_READ_CHUNK_BYTES, min_bytes) - len(tail)
+        to_read = min(need, self.remaining - len(tail))
+        chunks = [tail] if tail else []
+        got = len(tail)
+        while got < min_bytes:
+            chunk_size = max(to_read, min_bytes - got)
+            chunk = self._file.read(min(chunk_size, self.remaining - got))
+            if not chunk:
+                raise CheckpointError("malformed GGUF header: unexpected end of file")
+            chunks.append(chunk)
+            got += len(chunk)
+            to_read = max(0, to_read - len(chunk))
+        self._buf = b"".join(chunks) if len(chunks) > 1 else chunks[0]
+        self._buf_pos = 0
+        self._buf_len = len(self._buf)
+
+    def read_exact(self, n: int) -> bytes:
+        if n == 0:
+            return b""
+        if n > self.remaining:
+            raise CheckpointError("malformed GGUF header: unexpected end of file")
+        avail = self._buf_len - self._buf_pos
+        if n <= avail:
+            start = self._buf_pos
+            self._buf_pos = start + n
+            self._file_pos += n
+            return self._buf[start : start + n]
+        if n >= _GGUF_READ_CHUNK_BYTES:
+            tail = self._buf[self._buf_pos :]
+            self._buf = b""
+            self._buf_pos = 0
+            self._buf_len = 0
+            chunks = [tail] if tail else []
+            remaining = n - len(tail)
+            while remaining > 0:
+                chunk = self._file.read(remaining)
+                if not chunk:
+                    raise CheckpointError("malformed GGUF header: unexpected end of file")
+                chunks.append(chunk)
+                remaining -= len(chunk)
+            self._file_pos += n
+            return b"".join(chunks) if len(chunks) > 1 else chunks[0]
+        self._refill(n)
+        start = self._buf_pos
+        self._buf_pos = start + n
+        self._file_pos += n
+        return self._buf[start : start + n]
+
+    def read_u32(self) -> int:
+        if self._buf_len - self._buf_pos < 4:
+            self._refill(4)
+        (value,) = _GGUF_U32.unpack_from(self._buf, self._buf_pos)
+        self._buf_pos += 4
+        self._file_pos += 4
+        return value
+
+    def read_u64(self) -> int:
+        if self._buf_len - self._buf_pos < 8:
+            self._refill(8)
+        (value,) = _GGUF_U64.unpack_from(self._buf, self._buf_pos)
+        self._buf_pos += 8
+        self._file_pos += 8
+        return value
+
+    def read_type_and_count(self) -> tuple[int, int]:
+        if self._buf_len - self._buf_pos < 12:
+            self._refill(12)
+        item_type, count = _GGUF_TYPE_AND_COUNT.unpack_from(self._buf, self._buf_pos)
+        self._buf_pos += 12
+        self._file_pos += 12
+        return item_type, count
+
+    def skip(self, n: int) -> None:
+        if n == 0:
+            return
+        if n > self.remaining:
+            raise CheckpointError("malformed GGUF header: value extends past the end of the file")
+        avail = self._buf_len - self._buf_pos
+        if n <= avail:
+            self._buf_pos += n
+            self._file_pos += n
+            return
+        self._file_pos += n
+        self._buf = b""
+        self._buf_pos = 0
+        self._buf_len = 0
+        self._file.seek(self._file_pos)
+
+    def read_string(self) -> bytes:
+        length = self.read_u64()
+        if length > self.remaining:
+            raise CheckpointError("malformed GGUF header: a string extends past the end of the file")
+        if length > _HEADER_LIMIT:
+            raise CheckpointError(
+                f"malformed GGUF header: string length {length} exceeds the {_HEADER_LIMIT}-byte limit"
+            )
+        return self.read_exact(length)
+
+    def skip_string(self) -> None:
+        length = self.read_u64()
+        if length > self.remaining:
+            raise CheckpointError("malformed GGUF header: a string extends past the end of the file")
+        self.skip(length)
 
 
 def _read_gguf_header(file: io.BufferedReader, size: int) -> dict[str, _TensorEntry | _UnsupportedTensor]:
-    """Tensor entries from a little-endian GGUF v2 or v3 header.
+    """Tensor entries from a little-endian GGUF v2 or v3 header via buffered file reads.
 
-    Reads the counts, the ``general.alignment`` value and each tensor's info.
-    Every other metadata value is skipped by its length, never decoded: a
-    chat model's tokenizer keeps hundreds of thousands of strings there.
-    Tensors whose encoding Piper Kernels cannot convert are listed but not
-    laid out, so a selective load can skip them.
+    Reads the counts, the ``general.alignment`` value and each tensor's info
+    without mapping the file. Every other metadata value is skipped by its
+    length, never decoded: a chat model's tokenizer keeps hundreds of thousands
+    of strings there. Tensors whose encoding Piper Kernels cannot convert are
+    listed but not laid out, so a selective load can skip them.
     """
     if size < _GGUF_PREFIX.size:
         raise CheckpointError(f"not a GGUF file: shorter than its {_GGUF_PREFIX.size}-byte header")
-    with mmap.mmap(file.fileno(), 0, access=mmap.ACCESS_READ) as data:
-        try:
-            return _parse_gguf_header(data)
-        except (struct.error, UnicodeDecodeError) as error:
-            raise CheckpointError(f"malformed GGUF header: {error}") from None
+    file.seek(0)
+    reader = _GgufReader(file, size)
+    try:
+        return _parse_gguf_header(reader, size)
+    except (struct.error, UnicodeDecodeError) as error:
+        raise CheckpointError(f"malformed GGUF header: {error}") from None
 
 
-def _parse_gguf_header(data: mmap.mmap) -> dict[str, _TensorEntry | _UnsupportedTensor]:
-    magic, version, tensor_count, metadata_count = _GGUF_PREFIX.unpack_from(data)
+def _read_gguf_metadata_alignment(reader: _GgufReader, metadata_count: int) -> int:
+    if metadata_count * 12 > reader.remaining:
+        raise CheckpointError("malformed GGUF header: metadata count exceeds file size")
+    alignment = 32
+    for _ in range(metadata_count):
+        key = reader.read_string()
+        value_type = reader.read_u32()
+        if key == b"general.alignment":
+            if value_type != _GGUF_UINT32:
+                raise CheckpointError("GGUF general.alignment must be a UINT32")
+            alignment = reader.read_u32()
+            if alignment == 0 or alignment & (alignment - 1):
+                raise CheckpointError(f"GGUF alignment {alignment} is not a power of two")
+        else:
+            _skip_gguf_value(reader, value_type)
+    return alignment
+
+
+def _read_gguf_tensor_infos(reader: _GgufReader, tensor_count: int) -> list[tuple[str, tuple[int, ...], int, int]]:
+    if tensor_count * 24 > reader.remaining:
+        raise CheckpointError("malformed GGUF header: tensor count exceeds file size")
+    infos: list[tuple[str, tuple[int, ...], int, int]] = []
+    for _ in range(tensor_count):
+        name = reader.read_string()
+        dimension_count = reader.read_u32()
+        dims_bytes = 8 * dimension_count
+        if dims_bytes + _GGUF_TYPE_AND_COUNT.size > reader.remaining:
+            raise CheckpointError("malformed GGUF header: tensor dimensions extend past the end of the file")
+        dims: tuple[int, ...] = (
+            struct.unpack(f"<{dimension_count}Q", reader.read_exact(dims_bytes)) if dimension_count else ()
+        )
+        quant_type, offset = reader.read_type_and_count()
+        infos.append((name.decode(), tuple(reversed(dims)), quant_type, offset))
+    return infos
+
+
+def _parse_gguf_header(reader: _GgufReader, size: int) -> dict[str, _TensorEntry | _UnsupportedTensor]:
+    magic, version, tensor_count, metadata_count = _GGUF_PREFIX.unpack(reader.read_exact(_GGUF_PREFIX.size))
     if magic != b"GGUF":
         raise CheckpointError("not a GGUF file: it does not begin with 'GGUF'")
     if version & 0xFFFF == 0:  # a big-endian version number, such as 3 << 24
         raise CheckpointError("GGUF byte-swapped weights cannot be used by the native conversion kernels")
     if version not in (2, 3):
         raise CheckpointError(f"unsupported GGUF version {version}")
-    pos = _GGUF_PREFIX.size
-    alignment = 32
-    for _ in range(metadata_count):
-        key, pos = _gguf_string(data, pos)
-        (value_type,) = _GGUF_U32.unpack_from(data, pos)
-        pos += 4
-        if key == b"general.alignment":
-            if value_type != _GGUF_UINT32:
-                raise CheckpointError("GGUF general.alignment must be a UINT32")
-            (alignment,) = _GGUF_U32.unpack_from(data, pos)
-            if alignment == 0 or alignment & (alignment - 1):
-                raise CheckpointError(f"GGUF alignment {alignment} is not a power of two")
-        pos = _skip_gguf_value(data, pos, value_type)
-    infos: list[tuple[str, tuple[int, ...], int, int]] = []
-    for _ in range(tensor_count):
-        name, pos = _gguf_string(data, pos)
-        (dimension_count,) = _GGUF_U32.unpack_from(data, pos)
-        dims = struct.unpack_from(f"<{dimension_count}Q", data, pos + 4)
-        quant_type, offset = _GGUF_TYPE_AND_COUNT.unpack_from(data, pos + 4 + 8 * dimension_count)
-        pos += 4 + 8 * dimension_count + _GGUF_TYPE_AND_COUNT.size
-        infos.append((name.decode(), tuple(reversed(dims)), quant_type, offset))
-    data_start = -(-pos // alignment) * alignment
+    alignment = _read_gguf_metadata_alignment(reader, metadata_count)
+    infos = _read_gguf_tensor_infos(reader, tensor_count)
+    data_start = -(-reader.pos // alignment) * alignment
     entries: dict[str, _TensorEntry | _UnsupportedTensor] = {}
     for name, shape, quant_type, offset in infos:
         if name in entries:
             raise CheckpointError(f"duplicate GGUF tensor {name!r}")
-        entries[name] = _gguf_entry(name, shape, quant_type, data_start + offset, len(data))
+        entries[name] = _gguf_entry(name, shape, quant_type, data_start + offset, size)
     return entries
 
 
-def _gguf_string(data: mmap.mmap, pos: int) -> tuple[bytes, int]:
-    (length,) = _GGUF_U64.unpack_from(data, pos)
-    end = pos + 8 + length
-    if end > len(data):  # slicing would clamp and copy the rest of the file
-        raise CheckpointError("malformed GGUF header: a string extends past the end of the file")
-    return data[pos + 8:end], end
-
-
-def _skip_gguf_value(data: mmap.mmap, pos: int, value_type: int) -> int:
-    """The position after a metadata value, found from lengths alone."""
+def _skip_gguf_value(reader: _GgufReader, value_type: int, depth: int = 0) -> None:
+    """Advance ``reader`` past a metadata value using lengths alone."""
     if value_type == _GGUF_STRING:
-        return pos + 8 + _GGUF_U64.unpack_from(data, pos)[0]
+        reader.skip_string()
+        return
     if value_type != _GGUF_ARRAY:
         try:
-            return pos + _GGUF_SCALAR_BYTES[value_type]
+            reader.skip(_GGUF_SCALAR_BYTES[value_type])
         except KeyError:
             raise CheckpointError(f"unknown GGUF metadata value type {value_type}") from None
-    item_type, count = _GGUF_TYPE_AND_COUNT.unpack_from(data, pos)
-    pos += _GGUF_TYPE_AND_COUNT.size
+        return
+    if depth >= _GGUF_MAX_NESTING_DEPTH:
+        raise CheckpointError("malformed GGUF header: metadata array nesting too deep")
+    item_type, count = reader.read_type_and_count()
     if item_type in _GGUF_SCALAR_BYTES:
-        return pos + count * _GGUF_SCALAR_BYTES[item_type]
+        reader.skip(count * _GGUF_SCALAR_BYTES[item_type])
+        return
     if item_type == _GGUF_STRING:
-        # Inlined: tokenizer vocabularies and merges hold most of the strings.
+        if count * 8 > reader.remaining:
+            raise CheckpointError("malformed GGUF header: string array extends past the end of the file")
         for _ in range(count):
-            pos += 8 + _GGUF_U64.unpack_from(data, pos)[0]
-        return pos
-    for _ in range(count):
-        pos = _skip_gguf_value(data, pos, item_type)
-    return pos
+            reader.skip_string()
+        return
+    if item_type == _GGUF_ARRAY:
+        if count * _GGUF_TYPE_AND_COUNT.size > reader.remaining:
+            raise CheckpointError("malformed GGUF header: nested array extends past the end of the file")
+        for _ in range(count):
+            _skip_gguf_value(reader, item_type, depth + 1)
+        return
+    raise CheckpointError(f"unknown GGUF metadata value type {item_type}")
 
 
 def _gguf_entry(
@@ -323,14 +814,23 @@ def _gguf_entry(
     if quant_type in _GGUF_PLAIN_TAGS:
         tag = _GGUF_PLAIN_TAGS[quant_type]
         dtype = _DTYPES[tag]
-        entry = _TensorEntry(dtype, tag, shape, offset, math.prod(shape) * dtype.itemsize)
+        try:
+            meta = torch.empty(shape, dtype=dtype, device="meta")
+        except (RuntimeError, TypeError, OverflowError) as error:
+            raise CheckpointError(f"GGUF tensor {name!r} has a shape PyTorch cannot represent: {error}") from None
+        entry = _TensorEntry(dtype, tag, shape, offset, meta.numel() * meta.element_size())
     elif quant_type in GGUF_QUANT_SIZES:
         block_size, type_size = GGUF_QUANT_SIZES[GGUFQuantizationType(quant_type)]
-        if not shape or shape[-1] % block_size:
+        if not shape or shape[-1] == 0 or shape[-1] % block_size:
             raise CheckpointError(f"GGUF tensor {name!r} has rows that are not whole {block_size}-value blocks")
         packed_shape = (*shape[:-1], shape[-1] // block_size * type_size)
+        try:
+            torch.empty(shape, dtype=GGUF_COMPUTE_DTYPE, device="meta")
+            packed_meta = torch.empty(packed_shape, dtype=torch.uint8, device="meta")
+        except (RuntimeError, TypeError, OverflowError) as error:
+            raise CheckpointError(f"GGUF tensor {name!r} has a shape PyTorch cannot represent: {error}") from None
         entry = _TensorEntry(
-            torch.uint8, "BF16", shape, offset, math.prod(packed_shape),
+            torch.uint8, "BF16", shape, offset, packed_meta.numel(),
             quant_type=quant_type, packed_shape=packed_shape,
         )
     else:
@@ -340,13 +840,87 @@ def _gguf_entry(
     return entry
 
 
+def _read_safetensors_file(
+    path: Path,
+    *,
+    missing_error: str | None = None,
+) -> tuple[FileRef, dict[str, _TensorEntry], dict[str, str] | None]:
+    if missing_error is not None and path.is_dir():
+        raise CheckpointError(missing_error)
+    try:
+        file = path.open("rb")
+    except (FileNotFoundError, IsADirectoryError) as error:
+        if missing_error is not None:
+            raise CheckpointError(missing_error) from error
+        raise
+    with file:
+        fd = file.fileno()
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise CheckpointError(f"checkpoint {path} is not a regular file")
+        ref = FileRef.from_fd(path, fd)
+        raw_entries, metadata = _read_header(file, ref.size)
+        ref.verify_fd(fd)
+    return ref, raw_entries, metadata
+
+
+def _parse_sharded_index(raw_json: bytes) -> dict[str, str]:
+    try:
+        payload = json.loads(
+            raw_json.decode("utf-8"),
+            object_pairs_hook=_reject_duplicates,
+            parse_constant=_reject_constant,
+        )
+    except (UnicodeDecodeError, ValueError) as error:
+        if isinstance(error, CheckpointError):
+            raise
+        raise CheckpointError(f"sharded index is not valid JSON: {error}") from None
+    if not isinstance(payload, dict):
+        raise CheckpointError("sharded index must be a JSON object")
+    weight_map = payload.get("weight_map")
+    if not isinstance(weight_map, dict) or not weight_map:
+        raise CheckpointError("sharded index must contain a non-empty 'weight_map' object")
+    validated: dict[str, str] = {}
+    for tensor_name, shard_name in weight_map.items():
+        if not isinstance(tensor_name, str) or not isinstance(shard_name, str) or not shard_name:
+            raise CheckpointError(
+                f"sharded index 'weight_map' entry {tensor_name!r} must map to a non-empty shard path string"
+            )
+        validated[tensor_name] = shard_name
+    return validated
+
+
+def _resolve_shard_path(index_dir: Path, shard_name: str) -> Path:
+    if not shard_name or "\x00" in shard_name:
+        raise CheckpointError(f"invalid shard path {shard_name!r} in sharded index")
+    posix_rel = PurePosixPath(shard_name)
+    win_rel = PureWindowsPath(shard_name)
+    if (
+        posix_rel.is_absolute()
+        or win_rel.is_absolute()
+        or bool(win_rel.drive)
+        or bool(win_rel.anchor)
+        or ".." in posix_rel.parts
+        or ".." in win_rel.parts
+    ):
+        raise CheckpointError(f"shard path {shard_name!r} must be a relative path inside {index_dir}")
+    resolved = (index_dir / Path(shard_name)).resolve()
+    if not resolved.is_relative_to(index_dir) or resolved == index_dir:
+        raise CheckpointError(f"shard path {shard_name!r} escapes index directory {index_dir}")
+    return resolved
+
+
 def _read_header(file: io.BufferedReader, size: int) -> tuple[dict[str, _TensorEntry], dict[str, str] | None]:
     if size < 8:
         raise CheckpointError("not a safetensors file: shorter than its 8-byte header length")
-    (header_size,) = struct.unpack("<Q", file.read(8))
+    prefix = file.read(8)
+    if len(prefix) != 8:
+        raise CheckpointError("not a safetensors file: shorter than its 8-byte header length")
+    (header_size,) = struct.unpack("<Q", prefix)
     if header_size > _HEADER_LIMIT or 8 + header_size > size:
         raise CheckpointError(f"header length {header_size} exceeds the file or the {_HEADER_LIMIT}-byte limit")
     raw = file.read(header_size)
+    if len(raw) != header_size:
+        raise CheckpointError("safetensors header truncated before expected length")
     # Strict UTF-8 starting at the brace, as safetensors requires: no BOM, no
     # leading whitespace, no other encoding json.loads would guess.
     if not raw.startswith(b"{"):
@@ -420,4 +994,14 @@ def _reject_duplicates(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return result
 
 
-__all__ = ["CheckpointError", "FileSlice", "MappedCheckpoint", "TensorSlice", "file_slice"]
+__all__ = [
+    "CheckpointError",
+    "CheckpointManifest",
+    "FileRef",
+    "FileSlice",
+    "FileTensor",
+    "GgufEntry",
+    "MappedCheckpoint",
+    "TensorSlice",
+    "file_slice",
+]
