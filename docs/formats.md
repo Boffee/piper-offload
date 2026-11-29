@@ -100,6 +100,13 @@ handles every `piper_kernels.weights.QuantizedWeight` subclass uniformly via the
   `as_storage()` / `from_storage()` and `QuantizedWeight` device/copy ops
   automatically offloads for inference and accepts unscaled `ParameterValue`
   updates without registering a separate offload adapter.
+- **Handle-free structured entries ([entries.py](../src/piper_offload/entries.py)).**
+  `QuantizedEntry(wrapper_type, storage, metadata, logical_shape=None)`,
+  `TrellisEntry(bitstreams, block_scales, scale, *, block_size, group_size, ...)`,
+  and `GgufEntry` ([checkpoint.py](../src/piper_offload/checkpoint.py)) pass
+  `FileTensor` storage slots into `ModelStore.from_entries()` without reading or
+  reconstructing quantized tensors until activation or explicit CPU extraction
+  (file-backed `TrellisEntry.row_widths` are validated before GPU decode).
 
 ## Load a GGUF checkpoint
 

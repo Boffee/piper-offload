@@ -13,9 +13,11 @@ import torch
 from torch import nn
 
 from .host_param import HostParam
+from .pin_manager import HostSource
 from .seeding import derive_seed
 from .tensor_adapter_registry import param_representation, select_adapter
 from .tensor_adapters import (
+    BroadcastMergeTensorAdapter,
     LoRAMergeTensorAdapter,
     LoRAMergeValidationTensorAdapter,
     MergeLocalityTensorAdapter,
@@ -363,6 +365,50 @@ class LoRATransform:
         self._weight_plan = None
         self._weight_plan = self._build_weight_plan(param)
 
+    def validate_host_param(self, host: HostParam) -> None:
+        """Validate bound :class:`HostParam` state without reading file backing."""
+        self._weight_plan = None
+        self._weight_plan = self._build_weight_plan_from_host(host)
+
+    def _build_weight_plan_from_host(self, host: HostParam) -> _LoRAWeightPlan:
+        """Validate bound :class:`HostParam` metadata/structure and return its reusable plan."""
+        if host.is_meta:
+            raise ValueError(
+                "Meta parameters can be populated only by parameter values; low-rank A/B factors are unsupported."
+            )
+        adapter = host.adapter
+        if not isinstance(adapter, LoRAMergeTensorAdapter):
+            raise ValueError(f"{adapter_name(adapter)} does not support LoRA merge.")
+        compute_dtype = host.compute_dtype
+        if not compute_dtype.is_floating_point:
+            raise ValueError(f"LoRA merge requires a floating-point compute dtype, got {compute_dtype}.")
+        logical_shape = host.logical_shape
+        rounding_seed = self._rounding_seed()
+        _validate_factor_shapes(self._factors, logical_shape)
+        representation: torch.Tensor | None = None
+        if any(factor.produced_shape != logical_shape for factor in self._factors):
+            if not isinstance(adapter, BroadcastMergeTensorAdapter):
+                raise ValueError(
+                    f"{adapter_name(adapter)} does not support broadcast additive merges; "
+                    "updates must match the target's full logical shape."
+                )
+            representation = host.validation_representation()
+            adapter.validate_broadcast_merge(representation)
+        factors = _materialize_weight_factors(self._factors)
+        if isinstance(adapter, MergeLocalityTensorAdapter):
+            if representation is None:
+                representation = host.validation_representation()
+            factors = self._localize_weight_factors(representation, adapter, factors)
+        if isinstance(adapter, LoRAMergeValidationTensorAdapter):
+            if representation is None:
+                representation = host.validation_representation()
+            adapter.validate_lora_merge(representation, rounding_seed=rounding_seed)
+        return _LoRAWeightPlan(
+            adapter,
+            tuple(factors),
+            compute_dtype,
+        )
+
     def _build_weight_plan(self, param: nn.Parameter) -> _LoRAWeightPlan:
         """Validate a weight target and return its reusable merge plan."""
         representation = param_representation(param)
@@ -417,8 +463,8 @@ class LoRATransform:
         )
         self._merge_index += 1
 
-    def storage_tensors(self) -> tuple[torch.Tensor, ...]:
-        """Return the physical host tensors used to stage all factors."""
+    def storage_tensors(self) -> tuple[HostSource, ...]:
+        """Return the physical host sources used to stage all factors."""
         return tuple(
             tensor
             for factor in self._factors

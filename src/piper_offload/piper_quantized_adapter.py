@@ -27,8 +27,10 @@ from piper_kernels.weights.nvfp4 import PiperNVFP4Tensor
 from piper_kernels.weights.sharding import shard_quantized_weight, trellis_row_shard_byte_range
 
 from ._nvfp4_projection import project_nvfp4_storage
-from .structured_adapter import StructuredHost, StructuredSnapshot, _KernelMergeStructuredAdapter
-from .tensor_adapters import metadata_key
+from .entries import QuantizedEntry
+from .file_tensor import FileTensor
+from .structured_adapter import StructuredHost, StructuredSlot, StructuredSnapshot, _KernelMergeStructuredAdapter
+from .tensor_adapters import capture_host_tensor, metadata_key
 
 __all__ = ["PiperQuantizedAdapter", "_PiperQuantizedMeta"]
 
@@ -339,6 +341,39 @@ class PiperQuantizedAdapter(_KernelMergeStructuredAdapter[_PiperQuantizedMeta]):
 
     _TAG = "piper-kernels-quantized"
 
+    @classmethod
+    def capture_entry(
+        cls,
+        entry: QuantizedEntry,
+    ) -> tuple[StructuredHost[_PiperQuantizedMeta], tuple[object, ...], torch.dtype]:
+        """Capture a :class:`QuantizedEntry` into host state without reading file slots."""
+        if not isinstance(entry, QuantizedEntry):
+            raise TypeError(f"Expected QuantizedEntry, got {type(entry).__name__}.")
+        storage: tuple[StructuredSlot | None, ...] = tuple(
+            slot
+            if isinstance(slot := entry.storage[name], FileTensor)
+            else capture_host_tensor(slot)
+            for name in entry._storage_names
+        )
+        host = StructuredHost(
+            storage=storage,
+            meta=_PiperQuantizedMeta(
+                wrapper_type=entry.wrapper_type,
+                storage_names=entry._storage_names,
+                metadata=entry._canonical_metadata,
+            ),
+            logical_shape=entry.shape,
+        )
+        layout_sig: tuple[object, ...] = (
+            entry.shape,
+            entry.dtype,
+            entry._probe_stride,
+            entry.wrapper_type,
+            tuple((key, metadata_key(val)) for key, val in entry._canonical_metadata),
+            *entry._slot_layouts,
+        )
+        return host, layout_sig, entry.dtype
+
     @staticmethod
     def _is_tensor(t: torch.Tensor) -> bool:
         return isinstance(t, QuantizedWeight)
@@ -417,7 +452,14 @@ class PiperQuantizedAdapter(_KernelMergeStructuredAdapter[_PiperQuantizedMeta]):
         local_shape: tuple[int, ...],
     ) -> tuple[StructuredHost[_PiperQuantizedMeta], tuple[object, ...]]:
         """Project a host shard across supported ``QuantizedWeight`` subclasses."""
-        storage_map = dict(zip(state.meta.storage_names, state.storage, strict=True))
+        if any(isinstance(slot, FileTensor) for slot in state.storage):
+            raise NotImplementedError(
+                "DTensor shard projection for file-backed QuantizedWeight is not yet supported."
+            )
+        storage_map = cast(
+            dict[str, torch.Tensor | None],
+            dict(zip(state.meta.storage_names, state.storage, strict=True)),
+        )
         meta_map = dict(state.meta.metadata)
         weight_type = state.meta.wrapper_type
 

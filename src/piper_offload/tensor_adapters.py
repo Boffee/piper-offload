@@ -34,7 +34,8 @@ import torch
 from torch import nn
 
 from ._devices import canonical_device
-from .pin_manager import transfer_
+from .file_tensor import FileTensor
+from .pin_manager import HostSource, transfer_
 
 __all__ = [
     "ArenaBindableTensorAdapter",
@@ -48,14 +49,17 @@ __all__ = [
     "LoRAMergeTensorAdapter",
     "LoRAMergeValidationTensorAdapter",
     "LogicalShapeTensorAdapter",
+    "MaterializeCpuTensorAdapter",
     "MergeLocalityTensorAdapter",
     "PermanentUpdateValidationTensorAdapter",
     "ShardProjectionTensorAdapter",
     "SliceableTensorAdapter",
     "TensorAdapter",
+    "ValidationRepresentationTensorAdapter",
     "accepts_bind_target",
     "adapter_name",
     "capture_host_tensor",
+    "contiguous_strides",
     "empty_like_strided",
     "gpu_target_bytes",
     "host_state_is_owned",
@@ -83,7 +87,10 @@ def host_state_is_owned[HostStateT](
     checkpoint storage stays read-only while owned copies or direct I/O serve
     transfers, so merge targets modified in place must be owned first.
     """
-    return all(tensor.untyped_storage().resizable() for tensor in adapter.storage_tensors(state))
+    return all(
+        isinstance(tensor, torch.Tensor) and tensor.untyped_storage().resizable()
+        for tensor in adapter.storage_tensors(state)
+    )
 
 
 def view_host_state[S](adapter: TensorAdapter[S, Any], tensor: torch.Tensor) -> S:
@@ -96,8 +103,14 @@ def clone_host_state[S](adapter: TensorAdapter[S, Any], tensor: torch.Tensor, so
     """Capture writable CPU storage disjoint from the source's physical tensors."""
     with _host_capture_mode.set("copy"):
         clone = adapter.capture_host(tensor)
-    source_pointers = {t.untyped_storage().data_ptr() for t in adapter.storage_tensors(source) if t.numel()}
+    source_pointers = {
+        t.untyped_storage().data_ptr()
+        for t in adapter.storage_tensors(source)
+        if isinstance(t, torch.Tensor) and t.numel()
+    }
     for part in adapter.storage_tensors(clone):
+        if not isinstance(part, torch.Tensor):
+            raise ValueError(f"{adapter_name(adapter)} did not produce independent, owned CPU storage.")
         storage = part.untyped_storage()
         if not storage.resizable() or (part.numel() and storage.data_ptr() in source_pointers):
             raise ValueError(f"{adapter_name(adapter)} did not produce independent, owned CPU storage.")
@@ -161,7 +174,7 @@ class TensorAdapter[HostStateT, GpuStateT](Protocol):
         ...
 
     @staticmethod
-    def storage_tensors(state: HostStateT) -> tuple[torch.Tensor, ...]:
+    def storage_tensors(state: HostStateT) -> tuple[HostSource, ...]:
         """Return the physical CPU tensors retained by captured host state.
 
         Return existing plain strided tensors, including packed data, scales,
@@ -250,6 +263,36 @@ class LogicalShapeTensorAdapter[HostStateT, GpuStateT](
     def logical_shape(t: torch.Tensor) -> tuple[int, ...]:
         """Return the dense logical shape represented by ``t``."""
         ...
+
+
+@runtime_checkable
+class ValidationRepresentationTensorAdapter[HostStateT](Protocol):
+    """Optional zero-I/O CPU/``meta`` validation representation from host state."""
+
+    @staticmethod
+    def validation_representation(state: HostStateT) -> torch.Tensor:
+        """Return a CPU or ``meta`` tensor suitable for preflight checks without disk I/O."""
+        ...
+
+
+@runtime_checkable
+class MaterializeCpuTensorAdapter[HostStateT](Protocol):
+    """Optional on-demand CPU materialization from file-backed or projected host state."""
+
+    @staticmethod
+    def materialize_cpu_param(state: HostStateT, *, clone: bool = False) -> nn.Parameter:
+        """Materialize a CPU-resident :class:`nn.Parameter`, reading file backing when needed."""
+        ...
+
+
+def contiguous_strides(shape: tuple[int, ...]) -> tuple[int, ...]:
+    """Return canonical row-major strides matching PyTorch ``torch.empty(shape).stride()``."""
+    strides = [1] * len(shape)
+    running = 1
+    for idx in range(len(shape) - 1, -1, -1):
+        strides[idx] = running
+        running *= max(shape[idx], 1)
+    return tuple(strides)
 
 
 @runtime_checkable
@@ -759,11 +802,16 @@ def _physical_tensor_id(t: torch.Tensor) -> tuple[object, ...]:
     )
 
 
-def optional_tensor_id(t: torch.Tensor | None) -> tuple[object, ...] | None:
+def optional_tensor_id(t: torch.Tensor | FileTensor | None) -> tuple[object, ...] | None:
     """Identity key fragment for one (possibly absent) inner storage
-    tensor, for use in adapter :meth:`TensorAdapter.tensor_id` keys."""
+    tensor or :class:`FileTensor`, for use in adapter
+    :meth:`TensorAdapter.tensor_id` keys."""
     if t is None:
         return None
+    if isinstance(t, FileTensor):
+        if t.nbytes == 0:
+            return ("file-empty", id(t), t.dtype, t.shape)
+        return ("file", t.file_ref, t.slice.offset, t.slice.length, t.dtype, t.shape)
     return _physical_tensor_id(t)
 
 
@@ -813,9 +861,9 @@ def _make_hashable(value: object) -> object:
 
 @dataclass(slots=True)
 class _RegularHost:
-    """CPU state for a regular tensor, possibly a projected noncontiguous view."""
+    """CPU state for a regular tensor, possibly a projected noncontiguous view or :class:`FileTensor`."""
 
-    data: torch.Tensor
+    data: torch.Tensor | FileTensor
 
 
 @dataclass(slots=True)
@@ -880,6 +928,49 @@ class RegularAdapter:
         return _RegularHost(data=view.detach())
 
     @staticmethod
+    def capture_file_tensor(ft: FileTensor) -> _RegularHost:
+        """Capture a strictly contiguous handle-free :class:`FileTensor` without I/O."""
+        if not isinstance(ft, FileTensor):
+            raise TypeError(f"Expected FileTensor, got {type(ft).__name__}.")
+        return _RegularHost(data=ft)
+
+    @staticmethod
+    def host_data(state: object) -> torch.Tensor | FileTensor:
+        """Expose the underlying host tensor or :class:`FileTensor`."""
+        if not isinstance(state, _RegularHost):
+            raise TypeError(f"Expected _RegularHost, got {type(state).__name__}.")
+        return state.data
+
+    @staticmethod
+    def layout_signature_from_host(state: _RegularHost) -> tuple:
+        """Compute canonical ``layout_signature`` from host state without reading disk."""
+        return (tuple(state.data.shape), state.data.dtype, torch.strided)
+
+    @staticmethod
+    def validation_representation(state: _RegularHost) -> torch.Tensor:
+        """Return a CPU tensor or lightweight ``meta`` tensor for preflight validation."""
+        if isinstance(state.data, torch.Tensor):
+            return state.data
+        with torch.inference_mode(False):
+            return torch.empty(state.data.shape, dtype=state.data.dtype, device="meta")
+
+    @staticmethod
+    def materialize_cpu_param(
+        state: _RegularHost,
+        *,
+        clone: bool = False,
+    ) -> nn.Parameter:
+        """Materialize a CPU :class:`nn.Parameter`, reading file backing on demand."""
+        with torch.inference_mode(False):
+            if isinstance(state.data, torch.Tensor):
+                tensor = state.data.clone(memory_format=torch.contiguous_format) if clone else state.data
+            else:
+                tensor = state.data.read_cpu()
+                if clone:
+                    tensor = tensor.clone(memory_format=torch.contiguous_format)
+            return nn.Parameter(tensor, requires_grad=False)
+
+    @staticmethod
     def project_shard(
         state: _RegularHost,
         *,
@@ -888,6 +979,8 @@ class RegularAdapter:
     ) -> tuple[_RegularHost, tuple[object, ...]]:
         """Project a zero-copy host view for a contiguous ``DTensor`` shard."""
         source = state.data
+        if not isinstance(source, torch.Tensor):
+            raise NotImplementedError("DTensor shard projection for FileTensor is not yet supported.")
         if len(offsets) != source.ndim or len(local_shape) != source.ndim:
             raise ValueError(
                 "Shard projection dimensions must match the source tensor: "
@@ -908,23 +1001,33 @@ class RegularAdapter:
         )
 
     @staticmethod
-    def storage_tensors(state: _RegularHost) -> tuple[torch.Tensor, ...]:
+    def storage_tensors(state: _RegularHost) -> tuple[HostSource, ...]:
         return (state.data,)
 
     @staticmethod
     def cpu_param(state: _RegularHost) -> nn.Parameter:
-        return nn.Parameter(state.data, requires_grad=False)
+        if isinstance(state.data, torch.Tensor):
+            return nn.Parameter(state.data, requires_grad=False)
+        with torch.inference_mode(False):
+            return nn.Parameter(
+                torch.empty(state.data.shape, dtype=state.data.dtype, device="meta"),
+                requires_grad=False,
+            )
 
     @staticmethod
     def alloc_gpu(state: _RegularHost, device: torch.device) -> _RegularGpu:
         # Allocate contiguous device storage so projected non-contiguous views
         # (e.g., Shard(1)) materialize contiguously on the device.
-        return _RegularGpu(
-            data=torch.empty_like(
-                state.data,
-                device=device,
-                memory_format=torch.contiguous_format,
+        if isinstance(state.data, torch.Tensor):
+            return _RegularGpu(
+                data=torch.empty_like(
+                    state.data,
+                    device=device,
+                    memory_format=torch.contiguous_format,
+                )
             )
+        return _RegularGpu(
+            data=torch.empty(state.data.shape, dtype=state.data.dtype, device=device)
         )
 
     @staticmethod
@@ -1018,7 +1121,7 @@ class RegularAdapter:
 
     @staticmethod
     def cache_bytes(state: _RegularHost) -> int:
-        return state.data.numel() * state.data.element_size()
+        return state.data.nbytes
 
     @staticmethod
     def gpu_specs(state: _RegularHost) -> tuple[BufferSpec, ...]:
@@ -1027,7 +1130,7 @@ class RegularAdapter:
                 name="data",
                 shape=tuple(state.data.shape),
                 dtype=state.data.dtype,
-                arena_eligible=(state.data.dtype is torch.uint8 and state.data.numel() > 0),
+                arena_eligible=(state.data.dtype is torch.uint8 and state.data.nbytes > 0),
             ),
         )
 
@@ -1082,7 +1185,8 @@ class RegularAdapter:
                     f"data_ptr={allocated.data_ptr()} is not aligned to {spec.alignment} bytes."
                 )
             if (
-                allocated.device == state.data.device
+                isinstance(state.data, torch.Tensor)
+                and allocated.device == state.data.device
                 and allocated.untyped_storage().data_ptr()
                 == state.data.untyped_storage().data_ptr()
             ):
@@ -1113,7 +1217,18 @@ class RegularAdapter:
             raise IndexError(
                 f"Index {index} out of range for dimension {dim} of size {dim_size}."
             )
-        return RegularAdapter.capture_host_view(state.data.select(dim, index))
+        if isinstance(state.data, torch.Tensor):
+            return RegularAdapter.capture_host_view(state.data.select(dim, index))
+        resolved_dim = dim if dim >= 0 else dim + state.data.ndim
+        resolved_idx = index if index >= 0 else index + dim_size
+        target_shape = tuple(s for d, s in enumerate(state.data.shape) if d != resolved_dim)
+        if all(s == 1 for d, s in enumerate(state.data.shape) if d < resolved_dim):
+            flat_rows = state.data.reshape((dim_size, -1))
+            sliced = flat_rows.slice_dim0(resolved_idx, resolved_idx + 1).reshape(target_shape)
+            return _RegularHost(data=sliced)
+        raise NotImplementedError(
+            "RegularAdapter.slice_host on a FileTensor only supports contiguous outer slices (such as dim=0)."
+        )
 
 
 def adapter_name(adapter: TensorAdapter[Any, Any]) -> str:

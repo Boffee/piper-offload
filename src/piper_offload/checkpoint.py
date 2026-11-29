@@ -31,6 +31,7 @@ from piper_kernels.gguf import GGUF_QUANT_SIZES, GGUFQuantizationType
 
 from ._host_region import _validate_int
 from ._mapped_file import MappedFile, file_slice
+from .entries import QuantizedEntry, TrellisEntry
 from .file_tensor import FileRef, FileSlice, FileTensor, _validate_exact_int
 from .gguf_parameter import GGUF_COMPUTE_DTYPE, GgufParameter
 
@@ -1045,6 +1046,8 @@ __all__ = [
     "FileTensor",
     "GgufEntry",
     "MappedCheckpoint",
+    "QuantizedEntry",
     "TensorSlice",
+    "TrellisEntry",
     "file_slice",
 ]

@@ -23,6 +23,7 @@ from .dtensor_adapter import DTensorAdapter, require_initialized_mesh
 from .host_buffer import HostBuffer
 from .host_param import HostParam
 from .module_names import group_names, resolve_parent_leaf
+from .pin_manager import HostSource
 from .tensor_adapter_registry import (
     buffer_tensor_id,
     param_representation,
@@ -38,12 +39,16 @@ class ParameterTransform(Protocol):
         """Validate ``param`` and prepare any reusable execution state."""
         ...
 
+    def validate_host_param(self, host: HostParam) -> None:
+        """Validate bound ``HostParam`` state without reading file backing."""
+        ...
+
     def apply_parameter(self, param: nn.Parameter) -> None:
         """Apply the prepared update to ``param`` in place."""
         ...
 
-    def storage_tensors(self) -> tuple[torch.Tensor, ...]:
-        """Return physical CPU tensors read while applying the update."""
+    def storage_tensors(self) -> tuple[HostSource, ...]:
+        """Return host sources read while applying the update."""
         ...
 
 
@@ -237,25 +242,70 @@ class HostModuleInstance:
         install = self._host_buffer_install
         if install is None:
             buffer_slots = self._resolved_buffer_slots()
-            install = tuple(
-                (*buffer_slots[name], host.tensor)
-                for name, host in self.buffers.items()
-            )
+            by_host: dict[int, torch.Tensor] = {}
+            entries: list[tuple[nn.Module, str, torch.Tensor]] = []
+            for name, host in self.buffers.items():
+                tensor = by_host.get(id(host))
+                if tensor is None:
+                    tensor = host.resting_tensor()
+                    by_host[id(host)] = tensor
+                parent, leaf = buffer_slots[name]
+                entries.append((parent, leaf, tensor))
+            install = tuple(entries)
             self._host_buffer_install = install
         return install
 
     def install_host(self) -> None:
-        """Install the host bytes onto :attr:`module`'s attributes.
+        """Install resting host representations onto :attr:`module`'s attributes.
 
-        Pure CPU repoint: reuses per-instance CPU wrappers (deduped by
-        ``id(host)`` so tied names share one wrapper) and pre-resolved
-        module slots, leaving managed state on host bytes. Mutates
+        Pure CPU repoint: reuses per-instance resting wrappers (deduped by
+        ``id(host)`` so tied names share one wrapper, keeping file-backed state
+        resting on ``meta``) and pre-resolved module slots. Mutates
         :attr:`module` in place.
         """
         for parent, leaf, param in self._resolved_host_param_install():
             _set_param(parent, leaf, param)
         for parent, leaf, tensor in self._resolved_host_buffer_install():
             _set_buffer(parent, leaf, tensor)
+
+    def install_materialized_cpu(
+        self,
+        param_cache: dict[int, nn.Parameter],
+        buffer_cache: dict[int, torch.Tensor],
+    ) -> None:
+        """Install session-owned materialized CPU params/buffers onto :attr:`module`.
+
+        Deduplicates by ``id(host)`` via the caller's session caches so tied
+        aliases stay aliased without caching transient CPU reads inside this
+        instance.
+        """
+        param_slots = self._resolved_param_slots()
+        for name, host in self.params.items():
+            key = id(host)
+            cpu_param = param_cache.get(key)
+            if cpu_param is None:
+                cpu_param = (
+                    host.materialize_cpu_param()
+                    if host.is_file_backed
+                    else host.make_cpu_param()
+                )
+                param_cache[key] = cpu_param
+            parent, leaf = param_slots[name]
+            _set_param(parent, leaf, cpu_param)
+
+        buffer_slots = self._resolved_buffer_slots()
+        for name, host in self.buffers.items():
+            key = id(host)
+            cpu_buffer = buffer_cache.get(key)
+            if cpu_buffer is None:
+                cpu_buffer = (
+                    host.materialize_cpu()
+                    if host.is_file_backed
+                    else host.resting_tensor()
+                )
+                buffer_cache[key] = cpu_buffer
+            parent, leaf = buffer_slots[name]
+            _set_buffer(parent, leaf, cpu_buffer)
 
     def install_target(self, target: HostModuleTarget) -> None:
         """Install already-filled active storage without copying into it."""
@@ -354,7 +404,7 @@ class HostModuleLoadPlan:
         """Effective source backing for every parameter loaded by this plan."""
         return {name: load.source for name, load in self.loads.items()}
 
-    def storage_tensors(self) -> Iterator[torch.Tensor]:
+    def storage_tensors(self) -> Iterator[HostSource]:
         """Host transfer sources without alias deduplication.
 
         Replacements supersede base sources; the pin manager deduplicates
@@ -482,7 +532,7 @@ def _capture_one_buffer_group(module: nn.Module, names: tuple[str, ...]) -> Host
     for name in names:
         target_parent, target_leaf = resolve_parent_leaf(module, name)
         persistent = target_leaf not in target_parent._non_persistent_buffers_set
-        target_parent.register_buffer(target_leaf, host.tensor, persistent=persistent)
+        target_parent.register_buffer(target_leaf, host.resting_tensor(), persistent=persistent)
     return host
 
 
@@ -669,10 +719,11 @@ def _resolve_module_bind(
     buffer_slots: dict[tuple[int, str], tuple[str, HostBuffer]] = {}
     for name, host in host_buffers.items():
         layout = HostBuffer.bind_layout_for(buffers[name])
-        if layout != HostBuffer.bind_layout_for(host.tensor):
+        host_layout = host.bind_layout()
+        if layout != host_layout:
             raise ValueError(
                 f"Buffer {name!r} layout mismatch: store has "
-                f"{HostBuffer.bind_layout_for(host.tensor)!r}, module has {layout!r}."
+                f"{host_layout!r}, module has {layout!r}."
             )
         _record_target_slot(buffer_slots, module, name, host, "Buffer")
 
@@ -814,7 +865,7 @@ def _allocate_buffer_targets(
         target = targets_by_host_id.get(key)
         if target is None:
             target = HostBufferTarget(
-                tensor=torch.empty_like(host.tensor, device=device),
+                tensor=host.allocate_gpu(device),
             )
             targets_by_host_id[key] = target
         targets_by_name[name] = target

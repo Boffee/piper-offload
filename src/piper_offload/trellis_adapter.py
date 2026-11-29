@@ -10,7 +10,7 @@ a Triton accelerator supported by Piper Kernels.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, cast
 
 import torch
@@ -23,6 +23,9 @@ from ._convrot_int8_source import (
     convrot_int8_target_bytes,
     stage_packed_tensors,
 )
+from .entries import TrellisEntry
+from .file_tensor import FileTensor
+from .pin_manager import HostSource
 from .tensor_adapters import (
     capture_host_tensor,
     is_plain_meta_placeholder,
@@ -45,8 +48,66 @@ def _require_trellis_parameter(tensor: torch.Tensor) -> TrellisParameter:
 
 @dataclass(slots=True, frozen=True)
 class _TrellisHost:
-    parameter: TrellisParameter
-    """The captured parameter, whose tensors are the host backing."""
+    """Host state for a trellis-coded source over CPU tensors or :class:`FileTensor`s."""
+
+    bitstreams: HostSource
+    block_scales: HostSource
+    scale: HostSource
+    block_size: int
+    group_size: int
+    dtype: torch.dtype
+    logical_shape: tuple[int, int]
+    act_per_tensor_scale: HostSource | None = None
+    row_widths: HostSource | None = None
+    _validated_row_widths: torch.Tensor | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
+
+
+def _ensure_validated_row_widths(state: _TrellisHost) -> torch.Tensor | None:
+    """Read and validate file-backed ``row_widths`` once before first GPU decode."""
+    widths = state.row_widths
+    if widths is None or isinstance(widths, torch.Tensor):
+        return widths
+    if state._validated_row_widths is not None:
+        return state._validated_row_widths
+    with torch.inference_mode(False):
+        validated = widths.read_cpu(max_bytes=widths.nbytes)
+        validate_row_widths_cpu(
+            validated,
+            rows=state.logical_shape[0],
+            blocks=state.block_scales.shape[1],
+            block_size=state.block_size,
+            bitstream_bytes=state.bitstreams.nbytes,
+        )
+    object.__setattr__(state, "_validated_row_widths", validated)
+    return validated
+
+
+def _trellis_storage_tensors(state: _TrellisHost) -> tuple[HostSource, ...]:
+    tensors: tuple[HostSource, ...] = (state.bitstreams, state.block_scales, state.scale)
+    if state.row_widths is not None:
+        tensors = (*tensors, state.row_widths)
+    if state.act_per_tensor_scale is not None:
+        tensors = (*tensors, state.act_per_tensor_scale)
+    return tensors
+
+
+def _trellis_is_file_backed(state: _TrellisHost) -> bool:
+    return any(isinstance(part, FileTensor) for part in _trellis_storage_tensors(state))
+
+
+def _capture_host_source(source: HostSource) -> HostSource:
+    if isinstance(source, FileTensor):
+        return source
+    return capture_host_tensor(source, memory_format=torch.contiguous_format)
+
+
+def _materialize_host_source(source: HostSource, *, clone: bool) -> torch.Tensor:
+    if isinstance(source, FileTensor):
+        t = source.read_cpu()
+        return t.clone(memory_format=torch.contiguous_format) if clone else t
+    return source.clone(memory_format=torch.contiguous_format) if clone else source
 
 
 class TrellisAdapter(ConvRotInt8SourceAdapter):
@@ -89,9 +150,42 @@ class TrellisAdapter(ConvRotInt8SourceAdapter):
         *,
         layout_signature: object,
     ) -> bool:
-        return is_plain_meta_placeholder(target, tuple(state.parameter.shape)) or (
+        return is_plain_meta_placeholder(target, state.logical_shape) or (
             not target.is_meta and matches_layout_signature(cls, layout_signature, target)
         )
+
+    @staticmethod
+    def capture_entry(
+        entry: TrellisEntry,
+    ) -> tuple[_TrellisHost, tuple[object, ...], torch.dtype]:
+        """Capture a :class:`TrellisEntry` into host state without reading file fields."""
+        if not isinstance(entry, TrellisEntry):
+            raise TypeError(f"Expected TrellisEntry, got {type(entry).__name__}.")
+        captured_widths = (
+            None if entry.row_widths is None else _capture_host_source(entry.row_widths)
+        )
+        host = _TrellisHost(
+            bitstreams=_capture_host_source(entry.bitstreams),
+            block_scales=_capture_host_source(entry.block_scales),
+            scale=_capture_host_source(entry.scale),
+            block_size=entry.block_size,
+            group_size=entry.group_size,
+            dtype=entry.dtype,
+            logical_shape=entry.logical_shape,
+            act_per_tensor_scale=(
+                None
+                if entry.act_per_tensor_scale is None
+                else _capture_host_source(entry.act_per_tensor_scale)
+            ),
+            row_widths=captured_widths,
+        )
+        sig = (
+            entry.logical_shape,
+            entry.dtype,
+            entry.group_size,
+            entry.act_per_tensor_scale is not None,
+        )
+        return host, sig, entry.dtype
 
     @staticmethod
     def capture_host(t: torch.Tensor) -> _TrellisHost:
@@ -124,40 +218,79 @@ class TrellisAdapter(ConvRotInt8SourceAdapter):
             )
         )
         return _TrellisHost(
-            TrellisParameter._wrap_validated(
-                bitstreams,
-                block_scales,
-                scale,
-                block_size=parameter.block_size,
-                group_size=parameter.group_size,
-                dtype=parameter.dtype,
-                act_per_tensor_scale=act_scale,
-                row_widths=captured_widths,
-            )
+            bitstreams=bitstreams,
+            block_scales=block_scales,
+            scale=scale,
+            block_size=parameter.block_size,
+            group_size=parameter.group_size,
+            dtype=parameter.dtype,
+            logical_shape=(int(parameter.shape[0]), int(parameter.shape[1])),
+            act_per_tensor_scale=act_scale,
+            row_widths=captured_widths,
         )
 
     @staticmethod
-    def storage_tensors(state: _TrellisHost) -> tuple[torch.Tensor, ...]:
-        return state.parameter.storage_tensors()
+    def storage_tensors(state: _TrellisHost) -> tuple[HostSource, ...]:
+        return _trellis_storage_tensors(state)
 
     @staticmethod
     def cpu_param(state: _TrellisHost) -> nn.Parameter:
-        # Each binding gets its own wrapper over the shared host tensors.
-        parameter = state.parameter
-        return parameter._rewrap_validated(parameter.storage_tensors())
+        if _trellis_is_file_backed(state):
+            with torch.inference_mode(False):
+                return nn.Parameter(
+                    torch.empty(state.logical_shape, dtype=state.dtype, device="meta"),
+                    requires_grad=False,
+                )
+        # Each RAM-owned binding gets its own wrapper over the shared host tensors.
+        return TrellisParameter._wrap_validated(
+            cast(torch.Tensor, state.bitstreams),
+            cast(torch.Tensor, state.block_scales),
+            cast(torch.Tensor, state.scale),
+            block_size=state.block_size,
+            group_size=state.group_size,
+            dtype=state.dtype,
+            act_per_tensor_scale=cast(torch.Tensor | None, state.act_per_tensor_scale),
+            row_widths=cast(torch.Tensor | None, state.row_widths),
+        )
+
+    @staticmethod
+    def materialize_cpu_param(
+        state: _TrellisHost,
+        *,
+        clone: bool = False,
+    ) -> nn.Parameter:
+        """Materialize file-backed trellis fields on CPU and wrap in a :class:`TrellisParameter`."""
+        with torch.inference_mode(False):
+            return TrellisParameter(
+                _materialize_host_source(state.bitstreams, clone=clone),
+                _materialize_host_source(state.block_scales, clone=clone),
+                _materialize_host_source(state.scale, clone=clone),
+                block_size=state.block_size,
+                group_size=state.group_size,
+                dtype=state.dtype,
+                act_per_tensor_scale=(
+                    None
+                    if state.act_per_tensor_scale is None
+                    else _materialize_host_source(state.act_per_tensor_scale, clone=clone)
+                ),
+                row_widths=(
+                    None
+                    if state.row_widths is None
+                    else _materialize_host_source(state.row_widths, clone=clone)
+                ),
+            )
 
     @staticmethod
     def alloc_gpu(state: _TrellisHost, device: torch.device) -> ConvRotInt8GpuTarget:
-        parameter = state.parameter
-        rows, features = parameter.shape
-        act_scale = parameter.act_per_tensor_scale
+        rows, features = state.logical_shape
+        act_scale = state.act_per_tensor_scale
         return ConvRotInt8GpuTarget(
             target=ConvRotInt8Tensor(
                 torch.empty((rows, features), dtype=torch.int8, device=device),
                 torch.empty((rows, 1), dtype=torch.float32, device=device),
-                parameter.group_size,
-                parameter.dtype,
-                None if act_scale is None else torch.empty_like(act_scale, device=device),
+                state.group_size,
+                state.dtype,
+                None if act_scale is None else torch.empty(act_scale.shape, dtype=act_scale.dtype, device=device),
             ),
         )
 
@@ -168,27 +301,27 @@ class TrellisAdapter(ConvRotInt8SourceAdapter):
         *,
         non_blocking: bool = False,
     ) -> None:
-        parameter = src.parameter
-        host_tensors: tuple[torch.Tensor, ...] = (
-            parameter.bitstreams,
-            parameter.block_scales,
-            parameter.scale,
+        host_tensors: tuple[HostSource, ...] = (
+            src.bitstreams,
+            src.block_scales,
+            src.scale,
         )
-        if parameter.row_widths is not None:
-            host_tensors = (*host_tensors, parameter.row_widths)
+        validated_widths = _ensure_validated_row_widths(src)
+        if validated_widths is not None:
+            host_tensors = (*host_tensors, validated_widths)
         target = cast(Any, dst.target)
         staged = stage_packed_tensors(
             host_tensors,
             dst.target.device,
             non_blocking=non_blocking,
         )
-        if parameter.act_per_tensor_scale is not None:
+        if src.act_per_tensor_scale is not None:
             transfer_(
                 target.act_per_tensor_scale,
-                parameter.act_per_tensor_scale,
+                src.act_per_tensor_scale,
                 non_blocking=non_blocking,
             )
-        if parameter.row_widths is None:
+        if src.row_widths is None:
             target.copy_from_trellis_(*staged)
         else:
             target.copy_from_trellis_(*staged[:3], row_widths=staged[3])
@@ -203,13 +336,13 @@ class TrellisAdapter(ConvRotInt8SourceAdapter):
 
     @staticmethod
     def cache_bytes(state: _TrellisHost) -> int:
-        return sum(tensor.nbytes for tensor in state.parameter.storage_tensors())
+        return sum(tensor.nbytes for tensor in _trellis_storage_tensors(state))
 
     @staticmethod
     def gpu_target_bytes(state: _TrellisHost) -> int:
-        rows, features = state.parameter.shape
+        rows, features = state.logical_shape
         return convrot_int8_target_bytes(
             rows,
             features,
-            state.parameter.act_per_tensor_scale,
+            state.act_per_tensor_scale,
         )

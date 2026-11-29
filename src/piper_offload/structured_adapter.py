@@ -29,6 +29,8 @@ from typing import Any, ClassVar, NoReturn, cast
 import torch
 from torch import nn
 
+from .file_tensor import FileTensor
+from .pin_manager import HostSource
 from .tensor_adapters import (
     DenseMergeTensorAdapter,
     DenseMergeValidationTensorAdapter,
@@ -36,6 +38,7 @@ from .tensor_adapters import (
     LoRAMergeValidationTensorAdapter,
     adapter_name,
     capture_host_tensor,
+    contiguous_strides,
     empty_like_strided,
     is_plain_meta_placeholder,
     matches_layout_signature,
@@ -44,24 +47,18 @@ from .tensor_adapters import (
     transfer_,
 )
 
+type StructuredSlot = torch.Tensor | FileTensor
+
 __all__ = [
     "StructuredGpu",
     "StructuredHost",
+    "StructuredSlot",
     "StructuredSnapshot",
     "StructuredTensorAdapter",
     "_KernelMergeStructuredAdapter",
     "_ProjectedStructuredShard",
     "_ProjectedStructuredShardAdapter",
 ]
-
-
-def _contiguous_strides(shape: tuple[int, ...]) -> tuple[int, ...]:
-    strides = [1] * len(shape)
-    running = 1
-    for idx in range(len(shape) - 1, -1, -1):
-        strides[idx] = running
-        running *= shape[idx]
-    return tuple(strides)
 
 
 @dataclass(slots=True, frozen=True)
@@ -80,23 +77,78 @@ class StructuredHost[MetaT]:
 
     ``storage`` holds the inner storage tensors positionally, parallel to
     the slots returned by :meth:`StructuredTensorAdapter._extract`; an entry
-    may be ``None`` for an absent optional tensor. ``meta`` is the immutable
-    metadata snapshot used to rebuild the wrapper on each move, and
-    ``logical_shape`` is the dense wrapper shape preserved across offload.
+    may be ``None`` for an absent optional tensor, a :class:`torch.Tensor`,
+    or a :class:`FileTensor`. ``meta`` is
+    the immutable metadata snapshot used to rebuild the wrapper on each move,
+    and ``logical_shape`` is the dense wrapper shape preserved across offload.
     When ``target_shapes`` is not ``None`` (e.g., non-canonical projected host
-    views such as ``Shard(1)`` or swizzled tile-grid slices), CPU stays behind
-    :class:`_ProjectedStructuredShard` and device activation allocates
-    contiguous buffers matching each slot's target shape.
+    views such as ``Shard(1)`` or swizzled tile-grid slices), RAM-owned CPU
+    rests behind :class:`_ProjectedStructuredShard` (and file-backed storage
+    rests on frozen ``meta``) until CUDA activation allocates contiguous buffers
+    matching each slot's target shape.
     """
 
-    storage: tuple[torch.Tensor | None, ...]
+    storage: tuple[StructuredSlot | None, ...]
     meta: MetaT
     logical_shape: tuple[int, ...]
     target_shapes: tuple[tuple[int, ...] | None, ...] | None = None
 
 
+def _slot_numel(slot: StructuredSlot) -> int:
+    return slot.numel() if isinstance(slot, torch.Tensor) else slot.numel
+
+
+def _is_file_backed(state: StructuredHost[Any]) -> bool:
+    return any(isinstance(slot, FileTensor) for slot in state.storage)
+
+
+def _is_canonical_slot(
+    slot: StructuredSlot | None,
+    target_shape: tuple[int, ...] | None,
+) -> bool:
+    if slot is None:
+        return True
+    if target_shape is None:
+        return False
+    if isinstance(slot, FileTensor):
+        return tuple(slot.shape) == target_shape
+    return (
+        tuple(slot.shape) == target_shape
+        and slot.is_contiguous()
+        and slot.stride() == contiguous_strides(tuple(slot.shape))
+    )
+
+
+def _materialize_structured_slot(
+    slot: StructuredSlot | None,
+    target_shape: tuple[int, ...] | None,
+    *,
+    clone: bool,
+) -> torch.Tensor | None:
+    if slot is None:
+        return None
+    if isinstance(slot, FileTensor):
+        t = slot.read_cpu()
+        if target_shape is not None and tuple(t.shape) != target_shape:
+            t = t.reshape(target_shape)
+        if clone:
+            t = t.clone(memory_format=torch.contiguous_format)
+        return t
+    if target_shape is not None and tuple(slot.shape) != target_shape:
+        reshaped = (slot if slot.is_contiguous() else slot.contiguous()).view(target_shape)
+        if clone and (
+            reshaped.untyped_storage().data_ptr() == slot.untyped_storage().data_ptr()
+            or not reshaped.untyped_storage().resizable()
+        ):
+            return reshaped.clone(memory_format=torch.contiguous_format)
+        return reshaped
+    if clone:
+        return slot.clone(memory_format=torch.contiguous_format)
+    return slot
+
+
 def _resolve_target_shapes(
-    storage: tuple[torch.Tensor | None, ...],
+    storage: tuple[StructuredSlot | None, ...],
     target_shapes: tuple[tuple[int, ...] | None, ...] | None,
 ) -> tuple[tuple[int, ...] | None, ...]:
     """Validate and resolve per-slot target buffer shapes."""
@@ -122,10 +174,11 @@ def _resolve_target_shapes(
                 f"Projected storage slot target shape {target} cannot contain "
                 "negative dimensions."
             )
-        if math.prod(target) != s.numel():
+        slot_numel = _slot_numel(s)
+        if math.prod(target) != slot_numel:
             raise ValueError(
                 f"Projected storage slot target shape {target} ({math.prod(target)} "
-                f"elements) does not match view element count {s.numel()}."
+                f"elements) does not match view element count {slot_numel}."
             )
         resolved.append(target)
     return tuple(resolved)
@@ -168,8 +221,8 @@ class _ProjectedStructuredShard(torch.Tensor):
         tensor._layout_signature = layout_signature
         return tensor
 
-    def storage_tensors(self) -> tuple[torch.Tensor, ...]:
-        """Return the underlying host storage tensors backing this projected shard."""
+    def storage_tensors(self) -> tuple[HostSource, ...]:
+        """Return the underlying host storage tensors or :class:`FileTensor` backing this shard."""
         return tuple(t for t in self._state.storage if t is not None)
 
     def __repr__(self, *, tensor_contents: object = None) -> str:
@@ -502,18 +555,19 @@ class StructuredTensorAdapter[MetaT](ABC):
     def _meta_representation(cls, state: StructuredHost[MetaT]) -> torch.Tensor:
         """Build a 0-byte ``meta`` wrapper with canonical target buffer shapes."""
         slot_shapes = _resolve_target_shapes(state.storage, state.target_shapes)
-        meta_storage = tuple(
-            torch.empty(shape, dtype=s.dtype, device="meta")
-            if s is not None and shape is not None
-            else None
-            for s, shape in zip(state.storage, slot_shapes, strict=True)
-        )
-        return cls._reconstruct(meta_storage, state.meta)
+        with torch.inference_mode(False):
+            meta_storage = tuple(
+                torch.empty(shape, dtype=s.dtype, device="meta")
+                if s is not None and shape is not None
+                else None
+                for s, shape in zip(state.storage, slot_shapes, strict=True)
+            )
+            return cls._reconstruct(meta_storage, state.meta)
 
     @classmethod
     def _finalize_projected_shard(
         cls,
-        storage: tuple[torch.Tensor | None, ...],
+        storage: tuple[StructuredSlot | None, ...],
         meta: MetaT,
         logical_shape: tuple[int, ...],
         *,
@@ -522,19 +576,13 @@ class StructuredTensorAdapter[MetaT](ABC):
         """Build zero-copy projected host state and its canonical layout signature.
 
         Contiguous views matching their target buffer shapes stay native host
-        wrappers on CPU; non-contiguous or reshaped tile views keep zero-copy
-        slices in ``storage`` while populating ``target_shapes`` for
-        contiguous device allocation.
+        wrappers on CPU (or resting ``meta`` when file-backed); non-contiguous
+        or reshaped tile views populate ``target_shapes`` for contiguous
+        device allocation.
         """
         resolved_shapes = _resolve_target_shapes(storage, target_shapes)
         canonical_host = all(
-            s is None
-            or (
-                shape is not None
-                and tuple(s.shape) == shape
-                and s.is_contiguous()
-                and s.stride() == _contiguous_strides(tuple(s.shape))
-            )
+            _is_canonical_slot(s, shape)
             for s, shape in zip(storage, resolved_shapes, strict=True)
         )
         host = StructuredHost(
@@ -544,8 +592,8 @@ class StructuredTensorAdapter[MetaT](ABC):
             target_shapes=None if canonical_host else resolved_shapes,
         )
         probe = (
-            cls._reconstruct(storage, meta)
-            if canonical_host
+            cls._reconstruct(cast(tuple[torch.Tensor | None, ...], storage), meta)
+            if canonical_host and not _is_file_backed(host)
             else cls._meta_representation(host)
         )
         cls._validate_layout(probe)
@@ -575,11 +623,18 @@ class StructuredTensorAdapter[MetaT](ABC):
         )
 
     @staticmethod
-    def storage_tensors(state: StructuredHost[MetaT]) -> tuple[torch.Tensor, ...]:
+    def storage_tensors(state: StructuredHost[MetaT]) -> tuple[HostSource, ...]:
         return tuple(tensor for tensor in state.storage if tensor is not None)
 
     @classmethod
     def cpu_param(cls, state: StructuredHost[MetaT]) -> nn.Parameter:
+        if _is_file_backed(state):
+            meta_tensor = cls._meta_representation(state)
+            with torch.inference_mode(False):
+                return nn.Parameter(
+                    torch.empty(state.logical_shape, dtype=cls._compute_dtype(meta_tensor), device="meta"),
+                    requires_grad=False,
+                )
         if state.target_shapes is not None:
             meta_tensor = cls._meta_representation(state)
             return nn.Parameter(
@@ -592,9 +647,35 @@ class StructuredTensorAdapter[MetaT](ABC):
                 requires_grad=False,
             )
         return nn.Parameter(
-            cls._reconstruct(state.storage, state.meta),
+            cls._reconstruct(cast(tuple[torch.Tensor | None, ...], state.storage), state.meta),
             requires_grad=False,
         )
+
+    @classmethod
+    def validation_representation(cls, state: StructuredHost[MetaT]) -> torch.Tensor:
+        """Return a structured wrapper (on CPU or ``meta``) suitable for merge validation."""
+        if _is_file_backed(state) or state.target_shapes is not None:
+            return cls._meta_representation(state)
+        return cls._reconstruct(cast(tuple[torch.Tensor | None, ...], state.storage), state.meta)
+
+    @classmethod
+    def materialize_cpu_param(
+        cls,
+        state: StructuredHost[MetaT],
+        *,
+        clone: bool = False,
+    ) -> nn.Parameter:
+        """Materialize file-backed or projected slots on CPU and reconstruct the wrapper."""
+        slot_shapes = _resolve_target_shapes(state.storage, state.target_shapes)
+        with torch.inference_mode(False):
+            materialized = tuple(
+                _materialize_structured_slot(slot, shape, clone=clone)
+                for slot, shape in zip(state.storage, slot_shapes, strict=True)
+            )
+            return nn.Parameter(
+                cls._reconstruct(materialized, state.meta),
+                requires_grad=False,
+            )
 
     @classmethod
     def alloc_gpu(
@@ -612,7 +693,13 @@ class StructuredTensorAdapter[MetaT](ABC):
             )
         return StructuredGpu(
             storage=tuple(
-                empty_like_strided(s, device) if s is not None else None
+                None
+                if s is None
+                else (
+                    empty_like_strided(s, device)
+                    if isinstance(s, torch.Tensor)
+                    else torch.empty(s.shape, dtype=s.dtype, device=device)
+                )
                 for s in state.storage
             )
         )

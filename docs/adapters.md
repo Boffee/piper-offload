@@ -94,12 +94,17 @@ components. Missing names are ignored. For activation-scoped adapters and perman
 active complete value provider, leaving those parameters meta. If every target
 is skipped, application is a valid no-op.
 
-Availability is resolved after collecting all active adapters. A physical model
-parameter or an active complete value supplies the base; a zero-strength value
-provider does not. With a base, every additive contribution merges normally,
-regardless of adapter order. Shapes, representations, value conflicts, and
-strengths retain their normal validation. A strict additive adapter targeting
-the same unpopulated parameter still raises; partial adapters cannot suppress
+Availability during `ModelOffloader` CUDA activation is resolved from each bound
+parameter's `HostParam` backing rather than inspecting the resting shell tensor's
+device: file-backed base weights keep lightweight `meta` wrappers while resting,
+so partial LoRAs still merge onto them and `ParameterValue` replacements still
+reject overwriting them. On both activation and `merge_adapter()`, availability
+resolves after collecting all active adapters. A physical model parameter (RAM
+or file-backed) or an active complete value supplies the base; a zero-strength
+value provider does not. With a base, every additive contribution merges
+normally, regardless of adapter order. Shapes, representations, value conflicts,
+and strengths retain their normal validation. A strict additive adapter targeting
+the same unpopulated meta parameter still raises; partial adapters cannot suppress
 its requirement for a base.
 
 For activation-scoped adapters and permanent `merge_adapter()`, use one target name per

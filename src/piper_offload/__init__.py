@@ -16,7 +16,8 @@
 - :class:`Adapter` holds reusable model updates; :func:`merge_adapter` applies
   them permanently.
 - :class:`CheckpointManifest`, :class:`FileRef`, :class:`FileSlice`,
-  :class:`FileTensor`, :class:`GgufEntry`, :class:`MappedCheckpoint`, and
+  :class:`FileTensor`, :class:`GgufEntry`, :class:`QuantizedEntry`,
+  :class:`TrellisEntry`, :class:`MappedCheckpoint`, and
   :data:`host_pin_manager` provide checkpoint backing and host transfer controls.
 - :class:`TensorAdapter` and :func:`register_adapter` integrate tensor formats.
 - :class:`MpsWeights` materializes frozen CPU models on Apple MPS.
@@ -45,6 +46,7 @@ from .dual_arena import (
     SlotSchema,
     Uint8DualArena,
 )
+from .entries import QuantizedEntry, TrellisEntry
 from .expert_slab_pool import ExpertPoolStats, ExpertSlabPool, ExpertWave
 from .file_tensor import FileRef, FileSlice, FileTensor
 from .gguf_parameter import GgufParameter
@@ -53,7 +55,7 @@ from .lora import LoRAFactor, ScaledLoRAFactor
 from .merge import merge_adapter
 from .model_cache import ModelCache
 from .model_offloader import ModelOffloader, ModelRuntimeFailedError, ModelRuntimeInUseError
-from .model_store import ModelStore
+from .model_store import EntrySchema, ModelStore
 from .mps_weights import MpsWeights
 from .offload_config import OffloadConfig, auto_offload_paths
 from .parameter_delta import ParameterDelta, ScaledParameterDelta
@@ -107,6 +109,7 @@ __all__ = [
     "CheckpointManifest",
     "DeviceTransferContext",
     "DuplicateResourceKeyError",
+    "EntrySchema",
     "EvictionCandidate",
     "EvictionContext",
     "EvictionPolicy",
@@ -141,6 +144,7 @@ __all__ = [
     "PinLease",
     "PinManager",
     "PinStats",
+    "QuantizedEntry",
     "ResourceBinding",
     "ResourceCache",
     "ResourceCachedError",
@@ -155,6 +159,7 @@ __all__ = [
     "ScaledParameterValue",
     "SlotSchema",
     "TensorAdapter",
+    "TrellisEntry",
     "TrellisParameter",
     "Uint8DualArena",
     "VramBudget",

@@ -79,6 +79,7 @@ from ._dtensor import (
     rebuild_dtensor,
     require_dtensor,
 )
+from .pin_manager import HostSource
 from .seeding import derive_seed
 from .structured_adapter import _ProjectedStructuredShard
 from .tensor_adapters import (
@@ -703,7 +704,7 @@ class DTensorAdapter:
         )
 
     @staticmethod
-    def storage_tensors(state: _DTensorHost) -> tuple[torch.Tensor, ...]:
+    def storage_tensors(state: _DTensorHost) -> tuple[HostSource, ...]:
         return state.inner.storage_tensors(state.inner_state)
 
     @staticmethod

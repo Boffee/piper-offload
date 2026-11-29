@@ -17,17 +17,27 @@ from typing import Any, Self, cast
 import torch
 from torch import nn
 
+from .checkpoint import GgufEntry
 from .dtensor_adapter import DTensorAdapter
+from .entries import QuantizedEntry, TrellisEntry
+from .file_tensor import FileTensor
+from .gguf_adapter import GgufAdapter
+from .pin_manager import HostSource
+from .piper_quantized_adapter import PiperQuantizedAdapter
 from .tensor_adapter_registry import param_representation, select_adapter
 from .tensor_adapters import (
     LogicalShapeTensorAdapter,
+    MaterializeCpuTensorAdapter,
+    RegularAdapter,
     TensorAdapter,
+    ValidationRepresentationTensorAdapter,
     accepts_bind_target,
     clone_host_state,
 )
 from .tensor_adapters import (
     gpu_target_bytes as _adapter_gpu_target_bytes,
 )
+from .trellis_adapter import TrellisAdapter
 
 
 class HostParam:
@@ -68,6 +78,7 @@ class HostParam:
     """
 
     __slots__ = (
+        "_compute_dtype",
         "_logical_shape",
         "_shape",
         "_target_layout",
@@ -140,6 +151,10 @@ class HostParam:
         """
         if source.is_meta:
             raise ValueError("DTensor projection source must own physical host storage.")
+        if source.is_file_backed:
+            raise NotImplementedError(
+                "DTensor projection for file-backed HostParam entries is not yet supported."
+            )
         if target.requires_grad:
             raise ValueError(
                 "DTensor projection supports frozen inference parameters only (requires_grad=False)."
@@ -167,8 +182,103 @@ class HostParam:
                 type(adapter),
                 adapter.layout_signature_from_host(host_state),
             ),
+            compute_dtype=source.compute_dtype,
         )
         return projected
+
+    @classmethod
+    def _from_adapter_state(
+        cls,
+        representation: torch.Tensor,
+        *,
+        adapter: TensorAdapter[Any, Any],
+        host_state: object,
+        layout_signature: tuple[object, ...],
+        compute_dtype: torch.dtype,
+        logical_shape: tuple[int, ...] | None = None,
+    ) -> Self:
+        constructed = cls.__new__(cls)
+        constructed._init_from_host_state(
+            representation,
+            adapter=adapter,
+            host_state=host_state,
+            target_layout=(type(adapter), layout_signature),
+            compute_dtype=compute_dtype,
+            logical_shape=logical_shape,
+        )
+        return constructed
+
+    @classmethod
+    def from_entry(
+        cls,
+        entry: torch.Tensor | FileTensor | QuantizedEntry | TrellisEntry | GgufEntry,
+    ) -> Self:
+        """Capture one raw tensor, :class:`FileTensor`, or quantized entry without disk I/O."""
+        if isinstance(entry, FileTensor):
+            r_adapter = RegularAdapter()
+            host_state = r_adapter.capture_file_tensor(entry)
+            with torch.inference_mode(False):
+                rep = torch.empty(entry.shape, dtype=entry.dtype, device="meta")
+            return cls._from_adapter_state(
+                rep,
+                adapter=r_adapter,
+                host_state=host_state,
+                layout_signature=r_adapter.layout_signature_from_host(host_state),
+                compute_dtype=entry.dtype,
+                logical_shape=entry.shape,
+            )
+        if isinstance(entry, QuantizedEntry):
+            q_adapter = PiperQuantizedAdapter()
+            host_state, sig, compute_dtype = q_adapter.capture_entry(entry)
+            return cls._from_adapter_state(
+                q_adapter.validation_representation(host_state),
+                adapter=q_adapter,
+                host_state=host_state,
+                layout_signature=sig,
+                compute_dtype=compute_dtype,
+                logical_shape=entry.shape,
+            )
+        if isinstance(entry, TrellisEntry):
+            t_adapter = TrellisAdapter()
+            host_state, sig, compute_dtype = t_adapter.capture_entry(entry)
+            with torch.inference_mode(False):
+                rep = torch.empty(entry.shape, dtype=compute_dtype, device="meta")
+            return cls._from_adapter_state(
+                rep,
+                adapter=t_adapter,
+                host_state=host_state,
+                layout_signature=sig,
+                compute_dtype=compute_dtype,
+                logical_shape=entry.shape,
+            )
+        if isinstance(entry, GgufEntry):
+            g_adapter = GgufAdapter()
+            host_state, sig, compute_dtype = g_adapter.capture_entry(entry)
+            with torch.inference_mode(False):
+                rep = torch.empty(entry.logical_shape, dtype=compute_dtype, device="meta")
+            return cls._from_adapter_state(
+                rep,
+                adapter=g_adapter,
+                host_state=host_state,
+                layout_signature=sig,
+                compute_dtype=compute_dtype,
+                logical_shape=entry.logical_shape,
+            )
+        if isinstance(entry, torch.Tensor):
+            if entry.requires_grad:
+                raise ValueError(
+                    "ModelStore/Adapter entries must be frozen (requires_grad=False)."
+                )
+            param = (
+                cast(nn.Parameter, entry)
+                if issubclass(type(entry), nn.Parameter)
+                else nn.Parameter(entry, requires_grad=False)
+            )
+            return cls(param)
+        raise TypeError(
+            "Expected torch.Tensor, FileTensor, QuantizedEntry, TrellisEntry, or "
+            f"GgufEntry; got {type(entry).__name__}."
+        )
 
     def _init_from_host_state(
         self,
@@ -177,16 +287,19 @@ class HostParam:
         adapter: TensorAdapter[Any, Any],
         host_state: object,
         target_layout: tuple[object, object] | None = None,
+        compute_dtype: torch.dtype | None = None,
+        logical_shape: tuple[int, ...] | None = None,
     ) -> None:
         """Install representation metadata and an already-captured host state."""
         self._shape = torch.Size(representation.shape)
         self.adapter = adapter
         self.host_state = host_state
-        self._logical_shape = (
-            adapter.logical_shape(representation)
-            if isinstance(adapter, LogicalShapeTensorAdapter)
-            else tuple(representation.shape)
-        )
+        if logical_shape is not None:
+            self._logical_shape = logical_shape
+        elif isinstance(adapter, LogicalShapeTensorAdapter):
+            self._logical_shape = adapter.logical_shape(representation)
+        else:
+            self._logical_shape = tuple(representation.shape)
         self._target_layout = (
             self._target_layout_from_adapter(
                 adapter,
@@ -195,6 +308,11 @@ class HostParam:
             )
             if target_layout is None
             else target_layout
+        )
+        self._compute_dtype = (
+            adapter.compute_dtype(representation)
+            if compute_dtype is None
+            else compute_dtype
         )
 
     @staticmethod
@@ -282,23 +400,50 @@ class HostParam:
         """Whether the resting parameter representation is meta."""
         return type(self.host_state) is torch.Tensor and self.host_state.is_meta
 
-    def storage_tensors(self) -> tuple[torch.Tensor, ...]:
-        """Enumerate existing CPU backing tensors without rebuilding wrappers.
+    @property
+    def is_file_backed(self) -> bool:
+        """Whether this parameter retains any handle-free file source."""
+        return any(isinstance(part, FileTensor) for part in self.storage_tensors())
 
-        Includes tensor-valued metadata. Views and shared allocations are
-        preserved; consumers own storage deduplication. Meta parameters have
-        no physical backing and return an empty tuple.
+    def storage_tensors(self) -> tuple[HostSource, ...]:
+        """Enumerate existing host sources without rebuilding wrappers.
+
+        Returns plain tensors and handle-free :class:`FileTensor` sources,
+        including tensor-valued metadata. Views and shared allocations are
+        preserved; consumers own storage deduplication. Meta parameters have no
+        physical backing and return an empty tuple.
         """
         if self.is_meta:
             return ()
         return self.adapter.storage_tensors(self.host_state)
 
-    def make_cpu_param(self) -> nn.Parameter:
-        """Build a frozen CPU :class:`nn.Parameter` wrapper over this host state.
+    def validation_representation(self) -> torch.Tensor:
+        """Return a zero-I/O representation (CPU or ``meta``) for preflight checks."""
+        if self.is_meta:
+            return cast(torch.Tensor, self.host_state)
+        if isinstance(self.adapter, ValidationRepresentationTensorAdapter):
+            with torch.inference_mode(False):
+                return self.adapter.validation_representation(self.host_state)
+        return param_representation(self.make_cpu_param())
 
-        Each model-bound binding owns its own wrapper object, while the
-        underlying host storage remains shared through this
-        :class:`HostParam`.
+    def materialize_cpu_param(self, *, clone: bool = False) -> nn.Parameter:
+        """Return a CPU-resident :class:`nn.Parameter`, reading file backing on demand."""
+        if self.is_meta:
+            raise RuntimeError(
+                "A meta parameter cannot be materialized without an active "
+                "parameter value."
+            )
+        if isinstance(self.adapter, MaterializeCpuTensorAdapter):
+            with torch.inference_mode(False):
+                return self.adapter.materialize_cpu_param(self.host_state, clone=clone)
+        return self.clone_cpu_param() if clone else self.make_cpu_param()
+
+    def make_cpu_param(self) -> nn.Parameter:
+        """Build the frozen resting :class:`nn.Parameter` wrapper for this host state.
+
+        RAM-backed states wrap their shared CPU storage zero-copy; file-backed
+        and meta states return a lightweight resting ``meta`` wrapper. Each
+        model binding owns its own wrapper object.
         """
         if self.is_meta:
             return nn.Parameter(
@@ -355,9 +500,10 @@ class HostParam:
         tensor wrappers such as ``DTensor``: the local shard must move and the
         wrapper must then be rebuilt on its original device mesh.
 
-        CPU materialization is a zero-copy wrapper over the host backing.
-        CUDA materialization returns a parameter wrapping fresh adapter
-        storage.
+        RAM-backed CPU materialization returns a zero-copy wrapper over host
+        storage; file-backed CPU materialization reads host backing into a
+        session-owned CPU wrapper via :meth:`materialize_cpu_param`. CUDA
+        materialization returns a parameter wrapping fresh adapter storage.
         """
         if self.is_meta:
             raise RuntimeError(
@@ -365,7 +511,7 @@ class HostParam:
                 "active parameter value."
             )
         if device.type == "cpu":
-            return self.make_cpu_param()
+            return self.materialize_cpu_param()
         if device.type != "cuda":
             raise ValueError(
                 "HostParam materialization supports CPU and CUDA devices; "
@@ -389,6 +535,8 @@ class HostParam:
                 "A meta parameter cannot be cloned without an active "
                 "parameter value."
             )
+        if self.is_file_backed:
+            return self.materialize_cpu_param(clone=True)
         with torch.inference_mode(False):
             representation = param_representation(self.make_cpu_param())
             cloned_state = clone_host_state(self.adapter, representation, self.host_state)
@@ -397,9 +545,7 @@ class HostParam:
     @property
     def compute_dtype(self) -> torch.dtype:
         """Logical compute dtype reported by this host parameter's adapter."""
-        return self.adapter.compute_dtype(
-            param_representation(self.make_cpu_param())
-        )
+        return self._compute_dtype
 
     @property
     def cache_bytes(self) -> int:

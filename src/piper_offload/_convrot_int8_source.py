@@ -12,13 +12,16 @@ be updated permanently. Each subclass owns its capture, identity, and refill.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import ClassVar
+from typing import TYPE_CHECKING, ClassVar
 
 import torch
 from torch import nn
 
 from .piper_quantized_adapter import PiperQuantizedAdapter
 from .tensor_adapters import transfer_
+
+if TYPE_CHECKING:
+    from .pin_manager import HostSource
 
 _SCRATCH_ALIGNMENT = 256
 _SCRATCH_BUCKET_MIN_BYTES = 2 * 1024 * 1024
@@ -45,7 +48,7 @@ def _bucketed_scratch_bytes(total_bytes: int) -> int:
 
 
 def stage_packed_tensors(
-    host_tensors: tuple[torch.Tensor, ...],
+    host_tensors: tuple[HostSource, ...],
     device: torch.device,
     *,
     non_blocking: bool = False,
@@ -63,7 +66,7 @@ def stage_packed_tensors(
     offsets: list[int] = []
     pos = 0
     for host in host_tensors:
-        if not host.is_contiguous():
+        if isinstance(host, torch.Tensor) and not host.is_contiguous():
             raise ValueError("packed decode staging requires contiguous host tensors")
         offsets.append(pos)
         pos += _aligned_size(host.nbytes)
@@ -133,7 +136,7 @@ class ConvRotInt8SourceAdapter:
 def convrot_int8_target_bytes(
     rows: int,
     features: int,
-    act_scale: torch.Tensor | None = None,
+    act_scale: HostSource | None = None,
 ) -> int:
     """Unique GPU target bytes allocated for a ConvRot INT8 target."""
     return rows * features + rows * 4 + (0 if act_scale is None else act_scale.nbytes)
