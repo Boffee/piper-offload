@@ -1,9 +1,9 @@
 """Chunk views and bounded CUDA copy ordering for the host relay.
 
-The caller owns the host allocation and its pin lease, and runs one pipeline
-at a time.
+The caller owns the host allocation and its host registration, and runs one
+pipeline at a time.
 CPU communication runs between generator yields. Closing a pipeline drains
-both copy streams before the caller may release the lease or reuse storage.
+both copy streams before the caller may unregister or reuse storage.
 """
 
 from collections import deque
@@ -94,7 +94,8 @@ class TransferPipeline:
                     download(lane, *span, reuse=True)
         finally:
             # Also drain prefetched downloads and prior uploads on exceptions
-            # or generator.close(). No transfer may outlive the outer pin lease.
+            # or generator.close(). No transfer may outlive the outer host
+            # registration.
             try:
                 self.download.synchronize()
             finally:

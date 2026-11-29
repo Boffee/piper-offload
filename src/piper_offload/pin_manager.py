@@ -13,7 +13,7 @@ Isolated ``PinManager`` instances can use an injected backend for testing.
 
 Every host transfer runs under a lease, so nothing is read or written while
 it could be evicted, and only transfers that repeat ask the lease to pin:
-streaming/budgeted unit offloading and the relay register their storage; a
+streaming/budgeted unit offloading registers its storage; a
 one-shot resident upload leases it pageable.
 
 Storage without checkpoint file provenance registers in place using whole
@@ -57,7 +57,7 @@ import torch
 
 from . import _host_memory as host_memory
 from . import _transfer_priority as transfer_priority
-from ._host_region import _as_flat_uint8
+from ._host_region import _as_flat_uint8, _retain_storage
 from ._host_registration import HostRegistrationBackend, RuntimeHostRegistration
 from ._pin_stores import (
     EntryKey,
@@ -75,7 +75,6 @@ from ._pin_stores import (
     _InPlacePool,
     _page_rounded,
     _PreparedFileCopy,
-    _retain_storage,
 )
 from .checkpoint import file_slice
 from .file_tensor import FileSlice, FileTensor, open_verified_file_ref

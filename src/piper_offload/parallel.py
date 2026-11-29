@@ -1079,8 +1079,9 @@ class ParallelExecutor:
         process group is already initialized.
     TimeoutError
         On ``close()`` if workers, progress execution, or pending transfers fail
-        to finish before ``collective_timeout``. Isolation, channels, pin leases,
-        and the session lock remain held until a subsequent ``close()`` succeeds.
+        to finish before ``collective_timeout``. Isolation, channels, pinned
+        host staging buffers, and the session lock remain held until a
+        subsequent ``close()`` succeeds.
     """
 
     def __init__(

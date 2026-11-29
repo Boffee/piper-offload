@@ -526,16 +526,16 @@ def test_forget_waits_for_active_alias_lease(manager: PinManager, backend: FakeB
 
 
 def _cleanup_retained_storages(before_keys: set[int]) -> None:
-    with pin_stores_mod._RETAINED_STORAGES_LOCK:
-        for key in set(pin_stores_mod._RETAINED_STORAGES) - before_keys:
-            pin_stores_mod._RETAINED_STORAGES.pop(key, None)
+    with host_region_mod._RETAINED_STORAGES_LOCK:
+        for key in set(host_region_mod._RETAINED_STORAGES) - before_keys:
+            host_region_mod._RETAINED_STORAGES.pop(key, None)
 
 
 def test_failed_unregistration_retains_storage_without_retry(
     manager: PinManager, backend: FakeBackend,
 ) -> None:
-    with pin_stores_mod._RETAINED_STORAGES_LOCK:
-        before_keys = set(pin_stores_mod._RETAINED_STORAGES)
+    with host_region_mod._RETAINED_STORAGES_LOCK:
+        before_keys = set(host_region_mod._RETAINED_STORAGES)
     (tensor,) = _tensors((0, PAGE))
     storage_ref = weakref.ref(tensor.untyped_storage())
     pointer = tensor.data_ptr()
@@ -550,8 +550,8 @@ def test_failed_unregistration_retains_storage_without_retry(
         assert manager.stats.unregistration_failures == 1
         assert manager.stats.pinned_bytes == 0
         assert manager.stats.registrations == 0
-        with pin_stores_mod._RETAINED_STORAGES_LOCK:
-            assert len(set(pin_stores_mod._RETAINED_STORAGES) - before_keys) == 1
+        with host_region_mod._RETAINED_STORAGES_LOCK:
+            assert len(set(host_region_mod._RETAINED_STORAGES) - before_keys) == 1
         # Clearing unregister errors and calling clear() does not retry or double-count.
         backend.unregister_errors.clear()
         manager.clear()
@@ -566,8 +566,8 @@ def test_failed_unregistration_retains_storage_without_retry(
 
 
 def test_failed_eviction_detaches_safely_and_does_not_block_or_retry(backend: FakeBackend) -> None:
-    with pin_stores_mod._RETAINED_STORAGES_LOCK:
-        before_keys = set(pin_stores_mod._RETAINED_STORAGES)
+    with host_region_mod._RETAINED_STORAGES_LOCK:
+        before_keys = set(host_region_mod._RETAINED_STORAGES)
     manager = PinManager(PAGE, backend=backend)
     a, b = _tensors((0, PAGE), (2 * PAGE, PAGE))
     try:
@@ -579,8 +579,8 @@ def test_failed_eviction_detaches_safely_and_does_not_block_or_retry(backend: Fa
             assert lease.pageable_bytes == 0
             assert manager.stats.unregistration_failures == 1
             assert manager.stats.pinned_bytes == PAGE
-        with pin_stores_mod._RETAINED_STORAGES_LOCK:
-            assert len(set(pin_stores_mod._RETAINED_STORAGES) - before_keys) == 1
+        with host_region_mod._RETAINED_STORAGES_LOCK:
+            assert len(set(host_region_mod._RETAINED_STORAGES) - before_keys) == 1
     finally:
         backend.unregister_errors.clear()
         manager.clear()
@@ -2839,8 +2839,8 @@ def test_acquire_post_commit_error_closes_lease_without_double_rollback(
 def test_lowered_budget_while_leased_evicts_and_retains_without_retry_on_close(
     backend: FakeBackend, new_budget: int,
 ) -> None:
-    with pin_stores_mod._RETAINED_STORAGES_LOCK:
-        before_keys = set(pin_stores_mod._RETAINED_STORAGES)
+    with host_region_mod._RETAINED_STORAGES_LOCK:
+        before_keys = set(host_region_mod._RETAINED_STORAGES)
     manager = PinManager(8 * PAGE, backend=backend)
     (tensor,) = _tensors((0, 2 * PAGE))
     ptr = tensor.untyped_storage().data_ptr()
@@ -2863,8 +2863,8 @@ def test_lowered_budget_while_leased_evicts_and_retains_without_retry_on_close(
             assert manager.stats.registrations == 0
             assert manager.stats.pinned_bytes == 0
             assert len(backend.unregister_calls) == 1
-            with pin_stores_mod._RETAINED_STORAGES_LOCK:
-                assert len(set(pin_stores_mod._RETAINED_STORAGES) - before_keys) == 1
+            with host_region_mod._RETAINED_STORAGES_LOCK:
+                assert len(set(host_region_mod._RETAINED_STORAGES) - before_keys) == 1
         else:
             assert manager.stats.unregistration_failures == 0
             assert manager.stats.registrations == 1
@@ -4438,11 +4438,11 @@ def test_interrupted_unregister_retained_in_cleanup_state_and_finalized_on_gc() 
         gc.collect()
         assert mgr2_ref() is None
         assert err_ptr in err_backend.registered
-        with pin_stores_mod._RETAINED_STORAGES_LOCK:
-            retained = pin_stores_mod._RETAINED_STORAGES.get(retained_id)
+        with host_region_mod._RETAINED_STORAGES_LOCK:
+            retained = host_region_mod._RETAINED_STORAGES.get(retained_id)
         assert retained is not None
         assert retained.data_ptr() == err_ptr
     finally:
         if retained_id is not None:
-            with pin_stores_mod._RETAINED_STORAGES_LOCK:
-                pin_stores_mod._RETAINED_STORAGES.pop(retained_id, None)
+            with host_region_mod._RETAINED_STORAGES_LOCK:
+                host_region_mod._RETAINED_STORAGES.pop(retained_id, None)

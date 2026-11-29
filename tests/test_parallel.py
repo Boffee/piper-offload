@@ -40,12 +40,18 @@ from piper_offload import (
     ParameterDelta,
     checkpoint as checkpoint_mod,
     requires_activation,
+    _host_region,
     _parallel_collectives,
     _sequential_runtime,
     _transfer_priority,
     parallel as parallel_mod,
 )
 from piper_offload._dtensor import local_shard
+from piper_offload._host_registration import (
+    HostRegistrationError,
+    HostRegistrationRefusedError,
+    RuntimeHostRegistration,
+)
 from piper_offload._mapped_file import MappedFile
 from piper_offload.parallel import ParallelExecutor
 from piper_offload.pin_manager import host_pin_manager
@@ -1244,20 +1250,20 @@ def test_two_gpu_collectives_and_foreground_transfer(
     seen_foreground: list[dict[Any, int]] = []
     seen_during_acquire: list[dict[Any, int]] = []
     if transport == "host_staged":
-        orig_acquire = _parallel_collectives.host_pin_manager.acquire
+        orig_acquire = _parallel_collectives._ParallelTransport._acquire_stage
         orig_reduce_chunk = _parallel_collectives._ParallelTransport._host_reduce_chunk
 
-        def wrapped_acquire(*args: Any, **kwargs: Any) -> Any:
+        def wrapped_acquire(self: Any, *args: Any, **kwargs: Any) -> Any:
             with _transfer_priority._foreground.condition:
                 seen_during_acquire.append(dict(_transfer_priority._foreground.counts))
-            return orig_acquire(*args, **kwargs)
+            return orig_acquire(self, *args, **kwargs)
 
         def wrapped_reduce_chunk(self: Any, *args: Any, **kwargs: Any) -> None:
             with _transfer_priority._foreground.condition:
                 seen_foreground.append(dict(_transfer_priority._foreground.counts))
             orig_reduce_chunk(self, *args, **kwargs)
 
-        monkeypatch.setattr(_parallel_collectives.host_pin_manager, "acquire", wrapped_acquire)
+        monkeypatch.setattr(_parallel_collectives._ParallelTransport, "_acquire_stage", wrapped_acquire)
         monkeypatch.setattr(_parallel_collectives._ParallelTransport, "_host_reduce_chunk", wrapped_reduce_chunk)
     else:
         orig_sum = _parallel_collectives._load_triton_sum()
@@ -1331,39 +1337,48 @@ def test_two_gpu_p2p_default_stream_stall_coalesced_and_tiny_fp64_reduce_scatter
 
 @TWO_GPUS
 def test_two_gpu_host_staged_pin_budgets_and_cuda_device_guard() -> None:
-    original_budget = host_pin_manager.max_pinned_bytes
-    host_pin_manager.clear()
-    host_pin_manager.max_pinned_bytes = 0
-    try:
-        with ParallelExecutor(["cuda:0", "cuda:1"], transport="host_staged", staging_bytes=256) as ex:
-            def _pin_fallback(rank: int) -> torch.Tensor:
-                tensor = torch.full((128,), float(rank + 2), device=f"cuda:{rank}")
-                dist.all_reduce(tensor)
-                return tensor.cpu()
+    class _RecordingHostRegistration(RuntimeHostRegistration):
+        def __init__(self, *, allow_register: bool) -> None:
+            self.allow_register = allow_register
+            self.register_sizes: list[int] = []
+            self.unregister_calls = 0
 
-            outs = ex.run(_pin_fallback)
+        def register(self, pointer: int, size: int) -> bool:
+            if not self.allow_register:
+                return False
+            ok = super().register(pointer, size)
+            if ok:
+                self.register_sizes.append(size)
+            return ok
+
+        def unregister(self, pointer: int) -> None:
+            self.unregister_calls += 1
+            super().unregister(pointer)
+
+    host_pin_manager.clear()
+    try:
+        refused_backend = _RecordingHostRegistration(allow_register=False)
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(_host_region, "_DEFAULT_HOST_REGISTRATION", refused_backend)
+            with ParallelExecutor(["cuda:0", "cuda:1"], transport="host_staged", staging_bytes=256) as ex:
+                def _pin_fallback(rank: int) -> torch.Tensor:
+                    tensor = torch.full((128,), float(rank + 2), device=f"cuda:{rank}")
+                    dist.all_reduce(tensor)
+                    return tensor.cpu()
+
+                outs = ex.run(_pin_fallback)
         torch.testing.assert_close(outs[0], torch.full((128,), 5.0))
         torch.testing.assert_close(outs[1], torch.full((128,), 5.0))
+        assert refused_backend.register_sizes == []
         assert host_pin_manager.stats.active_leases == 0
-    finally:
-        host_pin_manager.clear()
-        host_pin_manager.max_pinned_bytes = original_budget
+        assert host_pin_manager.stats.pinned_bytes == 0
 
-    # Partial pin budget pins only dma_base and keeps FP32 acc pageable; verify device="cpu" inside device("cuda:1").
-    host_pin_manager.clear()
-    try:
+        # Collective staging registers only dma_base outside host_pin_manager and keeps FP32 acc pageable;
+        # also verify device="cpu" inside device("cuda:1").
         page_size = mmap.PAGESIZE
-        host_pin_manager.max_pinned_bytes = 5 * page_size
-        seen_leases: list[tuple[int, int, int]] = []
-        orig_acquire = _parallel_collectives.host_pin_manager.acquire
-
-        def record_acquire(tensors: Any, *args: Any, **kwargs: Any) -> Any:
-            lease = orig_acquire(tensors, *args, **kwargs)
-            seen_leases.append((len(tensors), lease.registered_bytes, lease.pageable_bytes))
-            return lease
-
+        recording_backend = _RecordingHostRegistration(allow_register=True)
         with pytest.MonkeyPatch.context() as patch:
-            patch.setattr(_parallel_collectives.host_pin_manager, "acquire", record_acquire)
+            patch.setattr(_host_region, "_DEFAULT_HOST_REGISTRATION", recording_backend)
             elems = page_size
             with ParallelExecutor(["cuda:0", "cuda:1"], transport="host_staged", staging_bytes=8 * page_size) as ex:
                 def bf16_reduce(rank: int) -> torch.Tensor:
@@ -1375,10 +1390,12 @@ def test_two_gpu_host_staged_pin_budgets_and_cuda_device_guard() -> None:
                 res = ex.run(bf16_reduce)
                 for out in res:
                     torch.testing.assert_close(out.float(), torch.full((elems,), 3.0))
-            assert seen_leases == [(1, 4 * page_size, 0)]
+        assert recording_backend.register_sizes == [4 * page_size]
+        assert recording_backend.unregister_calls == 1
+        assert host_pin_manager.stats.active_leases == 0
+        assert host_pin_manager.stats.pinned_bytes == 0
     finally:
         host_pin_manager.clear()
-        host_pin_manager.max_pinned_bytes = original_budget
 
 
 @TWO_GPUS
@@ -1495,19 +1512,24 @@ def test_two_gpu_close_retry_after_failed_dma_fence_retains_lease_until_complete
                 lambda rank: dist.broadcast(torch.full((64,), float(rank + 1), device=f"cuda:{rank}"), src=0),
             )
         assert not ex_drain.is_open
-        assert host_pin_manager.stats.active_leases > 0
+        assert ex_drain._transport is not None and ex_drain._transport._pending is not None
+        stage = ex_drain._transport._pending.stage
+        assert stage is not None and stage.pinned and stage._state.storage is not None
+        assert host_pin_manager.stats.active_leases == 0
 
         with pytest.raises(RuntimeError, match="poisoned"):
             ex_drain.run(lambda _rank: dist.barrier())
         with pytest.raises(TimeoutError, match="did not drain"):
             ex_drain.close()
-        assert host_pin_manager.stats.active_leases > 0
+        assert stage.pinned and stage._state.storage is not None
+        assert host_pin_manager.stats.active_leases == 0
         assert ex_drain._runtime is not None
         assert dist.distributed_c10d._world is not original_world
 
         fail_sync = False
         fail_poll = False
         ex_drain.close()
+        assert not stage.pinned and stage._state.storage is None
         assert host_pin_manager.stats.active_leases == 0
         assert ex_drain._runtime is None
         assert dist.distributed_c10d._world is original_world
@@ -1972,12 +1994,15 @@ def test_two_gpu_fn_raise_and_retry_lease_close(monkeypatch: pytest.MonkeyPatch)
         monkeypatch.setattr(_parallel_collectives._ParallelTransport, "_run_host_copy_chunks", boom_copy)
         with pytest.raises(RuntimeError, match="injected copy failure"):
             ex.run(lambda r: dist.broadcast(torch.full((16,), float(r), device=f"cuda:{r}"), src=0))
+        assert ex._transport is not None
+        assert ex._transport._pending is None
+        assert ex._transport._stage.stage is None
         assert host_pin_manager.stats.active_leases == 0
     assert host_pin_manager.stats.active_leases == 0
 
     monkeypatch.undo()
     orig_sync = _parallel_collectives._sync_streams
-    orig_close_lease = host_pin_manager._close_lease
+    orig_buffer_close = _host_region.PinnedHostBuffer.close
     fail_sync = True
     fail_close = True
 
@@ -1986,13 +2011,13 @@ def test_two_gpu_fn_raise_and_retry_lease_close(monkeypatch: pytest.MonkeyPatch)
             raise RuntimeError("injected sync fail")
         orig_sync(streams)
 
-    def flaky_manager_close_lease(key: int) -> None:
+    def flaky_buffer_close(self: Any) -> bool:
         if fail_close:
-            raise KeyboardInterrupt("injected pin manager lock interrupt")
-        orig_close_lease(key)
+            raise KeyboardInterrupt("injected stage close interrupt")
+        return orig_buffer_close(self)
 
     monkeypatch.setattr(_parallel_collectives, "_sync_streams", flaky_sync)
-    monkeypatch.setattr(host_pin_manager, "_close_lease", flaky_manager_close_lease)
+    monkeypatch.setattr(_host_region.PinnedHostBuffer, "close", flaky_buffer_close)
     ex_retry = ParallelExecutor(
         ["cuda:0", "cuda:1"],
         transport="host_staged",
@@ -2003,17 +2028,18 @@ def test_two_gpu_fn_raise_and_retry_lease_close(monkeypatch: pytest.MonkeyPatch)
         with pytest.raises(RuntimeError, match="injected sync fail"):
             ex_retry.run(lambda r: dist.broadcast(torch.full((16,), float(r), device=f"cuda:{r}"), src=0))
         assert ex_retry._transport is not None and ex_retry._transport._pending is not None
-        lease = ex_retry._transport._pending.lease
-        assert lease is not None and not lease.closed
-        assert host_pin_manager.stats.active_leases > 0
+        stage = ex_retry._transport._pending.stage
+        assert stage is not None and stage.pinned and stage._state.storage is not None
+        assert host_pin_manager.stats.active_leases == 0
         fail_sync = False
-        with pytest.raises(KeyboardInterrupt, match="injected pin manager lock interrupt"):
+        with pytest.raises(KeyboardInterrupt, match="injected stage close interrupt"):
             ex_retry.close()
-        assert not lease.closed
-        assert host_pin_manager.stats.active_leases > 0
+        assert stage.pinned and stage._state.storage is not None
+        assert host_pin_manager.stats.active_leases == 0
         fail_close = False
         ex_retry.close()
-        assert lease.closed and host_pin_manager.stats.active_leases == 0
+        assert not stage.pinned and stage._state.storage is None
+        assert host_pin_manager.stats.active_leases == 0
     finally:
         fail_sync = False
         fail_close = False
@@ -2025,13 +2051,12 @@ def test_two_gpu_fn_raise_and_retry_lease_close(monkeypatch: pytest.MonkeyPatch)
 @TWO_GPUS
 def test_two_gpu_uneven_all_gather_drops_stage_before_next_checkout(monkeypatch: pytest.MonkeyPatch) -> None:
     host_pin_manager.clear()
-    observed_active_on_acquire: list[int] = []
+    observed_stages: list[int] = []
     stage_refs: list[weakref.ref[torch.Tensor]] = []
-    orig_acquire = _parallel_collectives.host_pin_manager.acquire
-    orig_checkout = _parallel_collectives._HostStage.checkout
+    orig_acquire_stage = _parallel_collectives._ParallelTransport._acquire_stage
     orig_empty = torch.empty
 
-    def check_checkout(self: Any, min_bytes: int, max_bytes: int) -> torch.Tensor:
+    def check_acquire_stage(self: Any, min_bytes: int, max_bytes: int) -> tuple[Any, bool]:
         def checked_empty(*args: Any, **kwargs: Any) -> torch.Tensor:
             if stage_refs:
                 assert stage_refs[-1]() is None
@@ -2039,16 +2064,13 @@ def test_two_gpu_uneven_all_gather_drops_stage_before_next_checkout(monkeypatch:
 
         with monkeypatch.context() as empty_patch:
             empty_patch.setattr(_parallel_collectives.torch, "empty", checked_empty)
-            buf = orig_checkout(self, min_bytes, max_bytes)
-        stage_refs.append(weakref.ref(buf))
-        return buf
+            stage, pinned = orig_acquire_stage(self, min_bytes, max_bytes)
+        observed_stages.append(stage.size)
+        assert host_pin_manager.stats.active_leases == 0
+        stage_refs.append(weakref.ref(stage.tensor))
+        return stage, pinned
 
-    def check_acquire(*args: Any, **kwargs: Any) -> Any:
-        observed_active_on_acquire.append(host_pin_manager.stats.active_leases)
-        return orig_acquire(*args, **kwargs)
-
-    monkeypatch.setattr(_parallel_collectives._HostStage, "checkout", check_checkout)
-    monkeypatch.setattr(_parallel_collectives.host_pin_manager, "acquire", check_acquire)
+    monkeypatch.setattr(_parallel_collectives._ParallelTransport, "_acquire_stage", check_acquire_stage)
     with ParallelExecutor(["cuda:0", "cuda:1"], transport="host_staged", staging_bytes=1024) as ex_ag:
         def uneven_ag(rank: int) -> None:
             src = (
@@ -2062,8 +2084,9 @@ def test_two_gpu_uneven_all_gather_drops_stage_before_next_checkout(monkeypatch:
             torch.testing.assert_close(outs[1].cpu(), torch.full((256,), 2.0))
 
         ex_ag.run(uneven_ag)
-    assert observed_active_on_acquire == [0, 0]
+    assert len(observed_stages) == 2
     assert len(stage_refs) == 2
+    assert stage_refs[-1]() is None
     assert host_pin_manager.stats.active_leases == 0
 
 
@@ -3149,3 +3172,219 @@ def test_two_gpu_model_store_bind_tp_piper_nvfp4_and_lora_merge() -> None:
                 if off.active_device is not None:
                     off.deactivate()
         host_pin_manager.clear()
+
+
+class _LocalFakeStream:
+    def __init__(self) -> None:
+        self.device = torch.device("cpu")
+
+    def synchronize(self) -> None:
+        return None
+
+    def query(self) -> bool:
+        return True
+
+
+class _LocalStageRegistration(RuntimeHostRegistration):
+    def __init__(self) -> None:
+        self.mode = "ok"
+        self.fail_unregister: BaseException | None = None
+        self.registers: list[tuple[int, int]] = []
+        self.unregisters: list[int] = []
+
+    def register(self, pointer: int, size: int) -> bool:
+        if self.mode == "false":
+            return False
+        if self.mode == "refuse":
+            raise HostRegistrationRefusedError("registration", 1)
+        if self.mode == "error":
+            raise HostRegistrationError("registration", 999)
+        self.registers.append((pointer, size))
+        return True
+
+    def unregister(self, pointer: int) -> None:
+        if self.fail_unregister is not None:
+            raise self.fail_unregister
+        self.unregisters.append(pointer)
+
+
+def _new_cpu_transport() -> _parallel_collectives._ParallelTransport:
+    return _parallel_collectives._ParallelTransport((torch.device("cpu"), torch.device("cpu")), "cpu", 4096)
+
+
+def test_parallel_transport_host_stage_reuse_and_eviction(monkeypatch: pytest.MonkeyPatch) -> None:
+    backend = _LocalStageRegistration()
+    monkeypatch.setattr(_host_region, "_DEFAULT_HOST_REGISTRATION", backend)
+    host_pin_manager.clear()
+    original_budget = host_pin_manager.max_pinned_bytes
+    host_pin_manager.max_pinned_bytes = 0
+
+    transport = _new_cpu_transport()
+    try:
+        stage1, pinned1 = transport._acquire_stage(512, 1024)
+        assert pinned1 and stage1.pinned and len(backend.registers) == 1
+        assert host_pin_manager.stats.active_leases == 0
+        assert host_pin_manager.stats.pinned_bytes == 0
+        ptr1 = stage1.pointer
+        transport._release_stage_or_close(stage1)
+
+        stage2, pinned2 = transport._acquire_stage(256, 1024)
+        assert stage2 is stage1 and pinned2 and stage2.pinned
+        assert len(backend.registers) == 1 and backend.unregisters == []
+
+        transport._release_stage_or_close(stage2)
+        old_ref = weakref.ref(stage2.tensor)
+        del stage1, stage2
+        orig_empty = torch.empty
+        saw_pre_alloc_free = False
+
+        def checked_empty(*args: Any, **kwargs: Any) -> torch.Tensor:
+            nonlocal saw_pre_alloc_free
+            assert backend.unregisters == [ptr1] and old_ref() is None
+            saw_pre_alloc_free = True
+            return orig_empty(*args, **kwargs)
+
+        with monkeypatch.context() as empty_patch:
+            empty_patch.setattr(_parallel_collectives.torch, "empty", checked_empty)
+            stage3, pinned3 = transport._acquire_stage(2048, 4096)
+        assert saw_pre_alloc_free and pinned3 and len(backend.registers) == 2
+        transport._release_stage_or_close(stage3)
+    finally:
+        transport.close()
+        host_pin_manager.max_pinned_bytes = original_budget
+        host_pin_manager.clear()
+    assert not stage3.pinned and len(backend.unregisters) == 2
+    assert host_pin_manager.stats.active_leases == 0
+
+
+def test_parallel_transport_eviction_unregister_failure_retains_and_replaces(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    backend = _LocalStageRegistration()
+    monkeypatch.setattr(_host_region, "_DEFAULT_HOST_REGISTRATION", backend)
+    host_pin_manager.clear()
+    with _host_region._RETAINED_STORAGES_LOCK:
+        before_keys = set(_host_region._RETAINED_STORAGES)
+
+    transport = _new_cpu_transport()
+    try:
+        stage1, pinned1 = transport._acquire_stage(512, 1024)
+        assert pinned1 and stage1.pinned
+        transport._release_stage_or_close(stage1)
+
+        backend.fail_unregister = HostRegistrationError("unregistration", 700)
+        stage2, pinned2 = transport._acquire_stage(2048, 4096)
+        assert stage2 is not stage1 and pinned2 and stage2.pinned
+        assert not stage1.pinned and stage1._state.storage is None
+        with _host_region._RETAINED_STORAGES_LOCK:
+            assert len(set(_host_region._RETAINED_STORAGES) - before_keys) == 1
+        assert host_pin_manager.stats.active_leases == 0 and host_pin_manager.stats.pinned_bytes == 0
+
+        backend.fail_unregister = None
+        transport._release_stage_or_close(stage2)
+    finally:
+        backend.fail_unregister = None
+        transport.close()
+        with _host_region._RETAINED_STORAGES_LOCK:
+            for key in set(_host_region._RETAINED_STORAGES) - before_keys:
+                _host_region._RETAINED_STORAGES.pop(key, None)
+
+
+def test_parallel_transport_host_stage_registration_failures(monkeypatch: pytest.MonkeyPatch) -> None:
+    backend = _LocalStageRegistration()
+    monkeypatch.setattr(_host_region, "_DEFAULT_HOST_REGISTRATION", backend)
+    host_pin_manager.clear()
+
+    transport = _new_cpu_transport()
+    try:
+        backend.mode = "false"
+        s_false, p_false = transport._acquire_stage(256, 512)
+        assert not p_false and not s_false.pinned
+        transport._release_stage_or_close(s_false)
+
+        backend.mode = "refuse"
+        s_ref, p_ref = transport._acquire_stage(256, 512)
+        assert s_ref is s_false and not p_ref and not s_ref.pinned
+        transport._release_stage_or_close(s_ref)
+
+        backend.mode = "error"
+        with pytest.raises(HostRegistrationError, match="failed with CUDA/HIP error 999"):
+            transport._acquire_stage(256, 512)
+    finally:
+        transport.close()
+    assert host_pin_manager.stats.active_leases == 0
+
+
+def test_parallel_transport_drain_interrupt_retries_unregister(monkeypatch: pytest.MonkeyPatch) -> None:
+    backend = _LocalStageRegistration()
+    monkeypatch.setattr(_host_region, "_DEFAULT_HOST_REGISTRATION", backend)
+    host_pin_manager.clear()
+
+    fail_poll = True
+
+    def fail_sync(_streams: Any) -> None:
+        raise RuntimeError("injected sync fail")
+
+    monkeypatch.setattr(_parallel_collectives, "_record_completion_events", lambda _rec: None)
+    monkeypatch.setattr(_parallel_collectives, "_sync_streams", fail_sync)
+    monkeypatch.setattr(_parallel_collectives, "_is_transfer_done", lambda _rec: not fail_poll)
+
+    transport = _new_cpu_transport()
+    try:
+        stage, pinned = transport._acquire_stage(512, 1024)
+        assert pinned and stage.pinned
+        with pytest.raises(RuntimeError, match="injected sync fail"):
+            transport._run_gpu_transfer(cast(Any, [_LocalFakeStream()]), [stage.tensor], lambda: None, stage=stage)
+        assert transport._poisoned and transport._pending is not None and transport._pending.stage is stage
+        assert not transport.drain_unreclaimed(time.monotonic() + 0.01)
+        assert stage.pinned and stage._state.storage is not None
+
+        fail_poll = False
+        backend.fail_unregister = KeyboardInterrupt("injected unregister interrupt")
+        with pytest.raises(KeyboardInterrupt, match="injected unregister interrupt"):
+            transport.drain_unreclaimed(time.monotonic() + 1.0)
+        assert transport._pending is not None and stage.pinned and backend.unregisters == []
+
+        backend.fail_unregister = None
+        assert transport.drain_unreclaimed(time.monotonic() + 1.0) is True
+        assert transport._pending is None and not stage.pinned and stage._state.storage is None
+        assert len(backend.unregisters) == 1
+        assert host_pin_manager.stats.active_leases == 0
+    finally:
+        backend.fail_unregister = None
+        transport.close()
+
+
+def test_parallel_transport_drain_unregister_error_retains_storage(monkeypatch: pytest.MonkeyPatch) -> None:
+    backend = _LocalStageRegistration()
+    monkeypatch.setattr(_host_region, "_DEFAULT_HOST_REGISTRATION", backend)
+    host_pin_manager.clear()
+
+    def fail_sync(_streams: Any) -> None:
+        raise RuntimeError("injected sync fail")
+
+    monkeypatch.setattr(_parallel_collectives, "_record_completion_events", lambda _rec: None)
+    monkeypatch.setattr(_parallel_collectives, "_sync_streams", fail_sync)
+    monkeypatch.setattr(_parallel_collectives, "_is_transfer_done", lambda _rec: True)
+
+    with _host_region._RETAINED_STORAGES_LOCK:
+        before_keys = set(_host_region._RETAINED_STORAGES)
+
+    transport = _new_cpu_transport()
+    try:
+        stage, pinned = transport._acquire_stage(512, 1024)
+        assert pinned and stage.pinned
+        with pytest.raises(RuntimeError, match="injected sync fail"):
+            transport._run_gpu_transfer(cast(Any, [_LocalFakeStream()]), [stage.tensor], lambda: None, stage=stage)
+        backend.fail_unregister = HostRegistrationError("unregistration", 700)
+        assert transport.drain_unreclaimed(time.monotonic() + 1.0) is True
+        assert transport._pending is None and not stage.pinned and stage._state.storage is None
+        with _host_region._RETAINED_STORAGES_LOCK:
+            assert len(set(_host_region._RETAINED_STORAGES) - before_keys) == 1
+        assert host_pin_manager.stats.active_leases == 0
+    finally:
+        backend.fail_unregister = None
+        transport.close()
+        with _host_region._RETAINED_STORAGES_LOCK:
+            for key in set(_host_region._RETAINED_STORAGES) - before_keys:
+                _host_region._RETAINED_STORAGES.pop(key, None)

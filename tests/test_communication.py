@@ -10,6 +10,8 @@ import time
 from collections.abc import Callable, Sequence
 from datetime import timedelta
 from itertools import pairwise
+from types import SimpleNamespace
+from typing import cast
 
 import pytest
 import weakref
@@ -21,17 +23,46 @@ from torch.distributed.device_mesh import DeviceMesh
 from torch.distributed.tensor import DTensor, Partial, Replicate, Shard, distribute_tensor
 from torch.distributed.tensor.parallel import RowwiseParallel, parallelize_module
 
-from piper_offload import _transfer_priority, communication
+from piper_offload import _host_region, _transfer_priority, communication
 from piper_offload._devices import canonical_device
+from piper_offload._host_registration import (
+    HostRegistrationError,
+    HostRegistrationRefusedError,
+    RuntimeHostRegistration,
+)
 from piper_offload.communication import RelayOptions, register_relay_backend
-from piper_offload._host_registration import RuntimeHostRegistration
-from piper_offload.pin_manager import PinManager, host_pin_manager
+from piper_offload.pin_manager import host_pin_manager
 from tests.conftest import Interrupt
 
 pytestmark = pytest.mark.skipif(not dist.is_gloo_available(), reason="CPU Gloo required")
 CUDA = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA/HIP device required")
 WAIT = timedelta(seconds=30)
 DTYPES = (torch.float32, torch.float16, torch.bfloat16)
+
+
+class _CountingRegistration(RuntimeHostRegistration):
+    def __init__(self, *, allow_register: bool = True) -> None:
+        super().__init__()
+        self.allow_register = allow_register
+        self.register_calls = 0
+        self.unregister_calls = 0
+        self.active_pins: set[int] = set()
+
+    def register(self, pointer: int, size: int) -> bool:
+        self.register_calls += 1
+        if not self.allow_register:
+            return False
+        ok = super().register(pointer, size)
+        if ok:
+            self.active_pins.add(pointer)
+        return ok
+
+    def unregister(self, pointer: int) -> None:
+        self.unregister_calls += 1
+        try:
+            super().unregister(pointer)
+        finally:
+            self.active_pins.discard(pointer)
 
 
 def _run_cases(rank: int, worker: Callable[..., None], cases: Sequence[tuple[object, ...]]) -> None:
@@ -58,7 +89,8 @@ def _run_relay(
         torch.cuda.set_device(device)
     register_relay_backend()
     register_relay_backend()
-    original_pin_budget = host_pin_manager.max_pinned_bytes
+    host_pin_manager.clear()
+    registration = _CountingRegistration(allow_register=False)
     dist.init_process_group(
         "piper_relay",
         store=dist.FileStore(store_path, 2),
@@ -71,41 +103,42 @@ def _run_relay(
         assert dist.get_backend() == "piper_relay"
         mesh = DeviceMesh.from_group(dist.group.WORLD, device.type)
 
-        # Repeat with registration disabled and enabled. Both paths must
-        # deliver completed GPU results and release their transient pin leases.
-        for budget in (0, 16 * 1024 * 1024):
-            host_pin_manager.max_pinned_bytes = budget
+        # Repeat with host registration disabled and enabled; host_pin_manager stays unused.
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(_host_region, "_DEFAULT_HOST_REGISTRATION", registration)
+            for allow_register in (False, True):
+                registration.allow_register = allow_register
+                for dtype in DTYPES:
+                    _check_reduction(mesh, rank, device, dtype)
+                    _check_copy_collectives(rank, device, dtype)
+                    _check_dtensor_initialization(mesh, rank, device, dtype)
+                    assert host_pin_manager.stats.active_leases == 0
+                    assert host_pin_manager.stats.pinned_bytes == 0
+
             for dtype in DTYPES:
-                _check_reduction(mesh, rank, device, dtype)
-                _check_copy_collectives(rank, device, dtype)
-                _check_dtensor_initialization(mesh, rank, device, dtype)
-                assert host_pin_manager.stats.active_leases == 0
+                _check_mlp(mesh, rank, device, dtype)
+            for dtype in (torch.float16, torch.bfloat16):
+                _check_payload_bits(rank, device, dtype)
+            _check_scatter_aliases(rank, device)
+            _check_coalesced(device)
+            # Integer metadata takes the same byte-preserving transport path.
+            _check_copy_collectives(rank, device, torch.int64)
+            if device.type == "cuda":
+                _check_streams(device)
 
-        for dtype in DTYPES:
-            _check_mlp(mesh, rank, device, dtype)
-        for dtype in (torch.float16, torch.bfloat16):
-            _check_payload_bits(rank, device, dtype)
-        _check_scatter_aliases(rank, device)
-        _check_coalesced(device)
-        # Integer metadata takes the same byte-preserving transport path.
-        _check_copy_collectives(rank, device, torch.int64)
-        if device.type == "cuda":
-            _check_streams(device)
-
-        # Unsupported accelerator collectives must fail without forwarding
-        # GPU tensors to Gloo. A subsequent valid collective still succeeds.
-        if device.type == "cuda":
-            with pytest.raises(RuntimeError, match="[Bb]ackend"):
-                dist.reduce(torch.ones(1, device=device), dst=0)
-        x = torch.ones(1, device=device)
-        dist.all_reduce(x)
-        torch.testing.assert_close(x, torch.full_like(x, 2))
-        dist.barrier()
+            # Unsupported accelerator collectives must fail without forwarding
+            # GPU tensors to Gloo. A subsequent valid collective still succeeds.
+            if device.type == "cuda":
+                with pytest.raises(RuntimeError, match="[Bb]ackend"):
+                    dist.reduce(torch.ones(1, device=device), dst=0)
+            x = torch.ones(1, device=device)
+            dist.all_reduce(x)
+            torch.testing.assert_close(x, torch.full_like(x, 2))
+            dist.barrier()
     finally:
         dist.destroy_process_group()
         gc.collect()
-        host_pin_manager.clear()
-        host_pin_manager.max_pinned_bytes = original_pin_budget
+    assert not registration.active_pins
     assert host_pin_manager.stats.active_leases == 0
     assert host_pin_manager.stats.pinned_bytes == 0
 
@@ -733,9 +766,8 @@ def test_broadcast_rejects_invalid_root(single_rank_group):
         single_rank_group.broadcast([torch.ones(1)], options)
 
 
-def test_reject_unsupported_reduce_scatter(single_rank_group, monkeypatch):
-    manager = PinManager(1024 * 1024)
-    monkeypatch.setattr(communication, "host_pin_manager", manager)
+def test_reject_unsupported_reduce_scatter(single_rank_group):
+    del single_rank_group
     out = torch.empty(2)
     for op in (dist.ReduceOp.MAX, dist.ReduceOp.PRODUCT):
         with pytest.raises(NotImplementedError, match="only SUM"):
@@ -754,11 +786,11 @@ def test_reject_unsupported_reduce_scatter(single_rank_group, monkeypatch):
     class TensorSubclass(torch.Tensor):
         pass
     with pytest.raises(TypeError, match="plain local tensor"):
-        single_rank_group.reduce_scatter([out], [[TensorSubclass(torch.ones(2))]])
+        dist.group.WORLD.reduce_scatter([out], [[TensorSubclass(torch.ones(2))]])
     with pytest.raises(ValueError, match="one input tensor per rank"):
-        single_rank_group.reduce_scatter([out], [[torch.ones(2), torch.ones(2)]])
+        dist.group.WORLD.reduce_scatter([out], [[torch.ones(2), torch.ones(2)]])
     with pytest.raises(ValueError, match="equal tensor shapes"):
-        single_rank_group.reduce_scatter([torch.empty(1, 2)], [[torch.ones(2)]])
+        dist.group.WORLD.reduce_scatter([torch.empty(1, 2)], [[torch.ones(2)]])
     with pytest.raises(ValueError, match="expected element count"):
         dist.reduce_scatter_single(torch.empty(3), torch.ones(2))
     with pytest.raises(ValueError, match="input dtype"):
@@ -768,14 +800,14 @@ def test_reject_unsupported_reduce_scatter(single_rank_group, monkeypatch):
     with pytest.raises(ValueError, match="exact local input slice"):
         dist.reduce_scatter_single(backing[1:3], backing[:2])
     with pytest.raises(ValueError, match="must not overlap"):
-        single_rank_group.reduce_scatter_single_coalesced([backing[:3], backing[2:4]], [torch.ones(3), torch.ones(2)])
+        dist.group.WORLD.reduce_scatter_single_coalesced([backing[:3], backing[2:4]], [torch.ones(3), torch.ones(2)])
     pair = [torch.ones(2), torch.ones(2)]
     with pytest.raises(ValueError, match="overlap another input"):
-        single_rank_group.reduce_scatter_single_coalesced(pair[::-1], pair)
+        dist.group.WORLD.reduce_scatter_single_coalesced(pair[::-1], pair)
     bad_outputs = [torch.full((2,), -1.0), torch.empty(4)]
     bad_inputs = [torch.ones(2), torch.ones(3)]
     with pytest.raises(ValueError, match="expected element count"):
-        single_rank_group.reduce_scatter_single_coalesced(bad_outputs, bad_inputs)
+        dist.group.WORLD.reduce_scatter_single_coalesced(bad_outputs, bad_inputs)
     torch.testing.assert_close(bad_outputs[0], torch.full((2,), -1.0))
 
     # Valid 1-rank calls (including exact own-slice alias and 0-element tensors) work cleanly.
@@ -786,13 +818,16 @@ def test_reject_unsupported_reduce_scatter(single_rank_group, monkeypatch):
         empty = torch.empty(0, dtype=dtype)
         dist.reduce_scatter_single(empty, empty)
         dist.reduce_scatter(empty, [empty])
-    assert manager.stats.active_leases == 0
+    assert host_pin_manager.stats.active_leases == 0
 
 
 @CUDA
 def test_failed_reduction_releases_staging(single_rank_group, monkeypatch):
-    manager = PinManager(1024 * 1024)
-    monkeypatch.setattr(communication, "host_pin_manager", manager)
+    host_pin_manager.clear()
+    original_budget = host_pin_manager.max_pinned_bytes
+    host_pin_manager.max_pinned_bytes = 0
+    registration = _CountingRegistration()
+    monkeypatch.setattr(_host_region, "_DEFAULT_HOST_REGISTRATION", registration)
     expected = torch.arange(256, dtype=torch.float32)
 
     class FailingTransport:
@@ -800,22 +835,31 @@ def test_failed_reduction_releases_staging(single_rank_group, monkeypatch):
             assert len(tensors) == 1
             assert tensors[0].device.type == "cpu"
             torch.testing.assert_close(tensors[0], expected)
-            assert manager.stats.active_leases == 1
+            assert single_rank_group._staging_pin is not None and single_rank_group._staging_pin.pinned
             return self
 
         def wait(self):
             raise RuntimeError("injected CPU transport failure")
 
-    monkeypatch.setattr(single_rank_group, "_cpu_group", FailingTransport())
-    x = expected.cuda()
     try:
-        with pytest.raises(RuntimeError, match="injected CPU transport failure"):
-            dist.all_reduce(x)
-        assert manager.stats.active_leases == 0
-        torch.testing.assert_close(x.cpu(), expected)
+        monkeypatch.setattr(single_rank_group, "_cpu_group", FailingTransport())
+        x = expected.cuda()
+        try:
+            with pytest.raises(RuntimeError, match="injected CPU transport failure"):
+                dist.all_reduce(x)
+            assert single_rank_group._staging_pin is not None and single_rank_group._staging_pin.pinned
+            assert registration.register_calls == 1 and registration.unregister_calls == 0
+            assert host_pin_manager.stats.active_leases == 0
+            assert host_pin_manager.stats.pinned_bytes == 0
+            torch.testing.assert_close(x.cpu(), expected)
+        finally:
+            single_rank_group.shutdown()
+        assert single_rank_group._staging_pin is None
+        assert not registration.active_pins and registration.unregister_calls == 1
+        assert host_pin_manager.stats.pinned_bytes == 0
     finally:
-        manager.clear()
-    assert manager.stats.pinned_bytes == 0
+        host_pin_manager.max_pinned_bytes = original_budget
+        host_pin_manager.clear()
 
 
 def test_registration_does_not_initialize_cuda(monkeypatch):
@@ -839,21 +883,6 @@ def test_registration_preserves_other_plugins(monkeypatch):
     with pytest.raises(RuntimeError, match="different backend"):
         communication.register_relay_backend()
     assert dist.Backend._plugins["PIPER_RELAY"] is plugin
-
-
-class _CountingRegistration(RuntimeHostRegistration):
-    def __init__(self):
-        super().__init__()
-        self.register_calls = 0
-        self.unregister_calls = 0
-
-    def register(self, pointer, size):
-        self.register_calls += 1
-        return super().register(pointer, size)
-
-    def unregister(self, pointer):
-        self.unregister_calls += 1
-        return super().unregister(pointer)
 
 
 class _MeasuredTransport:
@@ -903,12 +932,11 @@ def _run_chunked_relay(rank, store_path, device_type, world_size, buffers=1, mix
     )
     group = dist.group.WORLD
     assert group._staging_buffer is None
-    registration = _CountingRegistration()
     initial_registrations = int(not mixed_pinning or rank != 0)
-    manager = PinManager(16 * 1024 if initial_registrations else 0, backend=registration)
+    registration = _CountingRegistration(allow_register=bool(initial_registrations))
     measured = _MeasuredTransport(group._cpu_group, 512, device_type == "cuda", world_size=world_size)
     with pytest.MonkeyPatch.context() as patch:
-        patch.setattr(communication, "host_pin_manager", manager)
+        patch.setattr(_host_region, "_DEFAULT_HOST_REGISTRATION", registration)
         patch.setattr(group, "_cpu_group", measured)
         pointer = None
         try:
@@ -921,33 +949,29 @@ def _run_chunked_relay(rank, store_path, device_type, world_size, buffers=1, mix
                     current = group._staging_buffer.data_ptr()
                     assert pointer in (None, current)
                     pointer = current
-                assert manager.stats.active_leases == 0
+                assert host_pin_manager.stats.active_leases == 0
 
             assert all(count >= 3 for count in measured.calls.values())
             if device_type == "cuda":
                 assert measured.storage_pointers == {pointer}
-                assert registration.register_calls == initial_registrations
+                if initial_registrations:
+                    assert registration.register_calls == 1 and len(registration.active_pins) == 1
+                else:
+                    assert not registration.active_pins
                 assert (group._pipeline is not None) == (buffers > 1 and bool(initial_registrations))
-                assert registration.unregister_calls == 0
-                # Idle registrations can be evicted without discarding the
-                # allocation; restore the budget and register it again.
-                manager.max_pinned_bytes = 0
-                assert manager.stats.pinned_bytes == 0
-                _check_chunked_values(rank, world_size, device, torch.bfloat16)
-                assert registration.register_calls == initial_registrations
-                manager.max_pinned_bytes = 16 * 1024
+                assert registration.unregister_calls == 0 and host_pin_manager.stats.pinned_bytes == 0
+                # Unpinned ranks re-attempt registration when registration becomes available later.
+                registration.allow_register = True
                 _check_chunked_values(rank, world_size, device, torch.float16)
-                assert registration.register_calls == initial_registrations + 1
-                assert group._staging_buffer.data_ptr() == pointer
+                assert len(registration.active_pins) == 1 and group._staging_buffer.data_ptr() == pointer
             else:
                 assert registration.register_calls == 0
                 _check_chunked_subgroup(rank)
         finally:
             dist.destroy_process_group()
-        assert group._staging_buffer is None
-        assert manager.stats.active_leases == 0
-        assert manager.stats.pinned_bytes == 0
-        assert registration.unregister_calls == registration.register_calls
+        assert group._staging_buffer is None and not registration.active_pins
+        assert registration.unregister_calls == (1 if device_type == "cuda" else 0)
+        assert host_pin_manager.stats.active_leases == 0 and host_pin_manager.stats.pinned_bytes == 0
 
 
 def _check_chunked_subgroup(rank):
@@ -1132,9 +1156,9 @@ def test_gather_rejects_partial_local_alias(single_rank_group):
                          indirect=True)
 @pytest.mark.parametrize("operation", ["allreduce", "broadcast", "scatter", "allgather"])
 def test_late_chunk_failure_releases_lease(single_rank_group, monkeypatch, operation):
+    host_pin_manager.clear()
     registration = _CountingRegistration()
-    manager = PinManager(16 * 1024, backend=registration)
-    monkeypatch.setattr(communication, "host_pin_manager", manager)
+    monkeypatch.setattr(_host_region, "_DEFAULT_HOST_REGISTRATION", registration)
     original_transport = single_rank_group._cpu_group
     original_unregister = registration.unregister
 
@@ -1156,11 +1180,11 @@ def test_late_chunk_failure_releases_lease(single_rank_group, monkeypatch, opera
             def call(tensors, *args):
                 output = tensors[0][0] if name == "allgather" else tensors[0]
                 output.fill_(9)
-                assert manager.stats.active_leases == 1
+                assert single_rank_group._staging_pin is not None and single_rank_group._staging_pin.pinned
                 pipeline = single_rank_group._pipeline
                 if pipeline is not None and self.calls == 0:
                     # Keep the first upload pending until after the next CPU
-                    # chunk fails; unregister() above verifies explicit draining.
+                    # chunk fails; stream checks below verify explicit draining.
                     with torch.cuda.stream(pipeline.upload):
                         torch.cuda._sleep(5_000_000)
                 return self
@@ -1169,7 +1193,6 @@ def test_late_chunk_failure_releases_lease(single_rank_group, monkeypatch, opera
         def wait(self):
             self.calls += 1
             if self.calls == 2:
-                manager.max_pinned_bytes = 0
                 assert registration.unregister_calls == 0
                 raise RuntimeError("injected second-chunk failure")
 
@@ -1186,8 +1209,10 @@ def test_late_chunk_failure_releases_lease(single_rank_group, monkeypatch, opera
     with pytest.raises(RuntimeError, match="second-chunk failure"):
         calls[operation]()
     assert transport.calls == 2
-    assert manager.stats.active_leases == 0
-    assert registration.unregister_calls == 1
+    assert registration.unregister_calls == 0
+    if single_rank_group._pipeline is not None:
+        assert single_rank_group._pipeline.download.query()
+        assert single_rank_group._pipeline.upload.query()
     # Completed chunks stay committed; neither the failed chunk nor the tail
     # is uploaded. Bounded staging deliberately does not provide rollback.
     expected = torch.ones_like(tensor, device="cpu")
@@ -1198,15 +1223,15 @@ def test_late_chunk_failure_releases_lease(single_rank_group, monkeypatch, opera
     assert torch.equal(tensor.view(torch.int16).cpu(), expected.view(torch.int16))
     pointer = single_rank_group._staging_buffer.data_ptr()
     monkeypatch.setattr(single_rank_group, "_cpu_group", original_transport)
-    manager.max_pinned_bytes = 16 * 1024
     dist.all_reduce(source)
     torch.testing.assert_close(source, torch.zeros_like(source))
     assert single_rank_group._staging_buffer.data_ptr() == pointer
-    assert registration.register_calls == 2
-    # Keep the group reference alive to verify shutdown still releases storage.
+    assert registration.register_calls == 1
+    # Shutdown drains and unregisters the staging buffer.
     single_rank_group.shutdown()
     assert single_rank_group._staging_buffer is None
-    assert manager.stats.pinned_bytes == 0
+    assert not registration.active_pins and registration.unregister_calls == 1
+    assert host_pin_manager.stats.pinned_bytes == 0
 
 
 @pytest.mark.parametrize("buffers", [0, -1, 4, True, 2.0])
@@ -1290,10 +1315,8 @@ def _run_shared_chunks(rank, path, device_type, size, mixed_pinning, pipeline_bu
         allow_allreduce=(device_type != "cuda"),
         allow_control=(not isinstance(shared._control, SharedControl)),
     )
-    registration = _CountingRegistration()
-    pin_budget = max(16384, staging_bytes * 2)
-    manager = PinManager(0 if mixed_pinning and rank == 0 else pin_budget, backend=registration)
-    initial = int(device_type == "cuda" and manager.max_pinned_bytes != 0)
+    initial = int(device_type == "cuda" and not (mixed_pinning and rank == 0))
+    registration = _CountingRegistration(allow_register=bool(initial or device_type != "cuda"))
     pointer = shared.buffer.data_ptr()
     counts = [0, 0]
     control_counts = [0, 0]
@@ -1319,7 +1342,7 @@ def _run_shared_chunks(rank, path, device_type, size, mixed_pinning, pipeline_bu
         original_signal(peers, tag, sequence)
 
     with pytest.MonkeyPatch.context() as patch:
-        patch.setattr(communication, "host_pin_manager", manager)
+        patch.setattr(_host_region, "_DEFAULT_HOST_REGISTRATION", registration)
         patch.setattr(group, "_cpu_group", guard)
         patch.setattr(shared, "_slot", slot)
         patch.setattr(shared._control, "agree", tracked_agree)
@@ -1359,31 +1382,32 @@ def _run_shared_chunks(rank, path, device_type, size, mixed_pinning, pipeline_bu
             assert scratch.nbytes == 3 * shared.capacity
             _check_shared_reduction_precision(rank, size, device, shared.capacity)
             assert shared._reduction_buffer is scratch
-        _check_shared_coalesced(group, shared, control_counts, manager, counts, rank, size, device)
+        _check_shared_coalesced(group, shared, control_counts, counts, rank, size, device)
         if device_type == "cuda":
             assert shared._reduction_buffer is scratch
             assert guard.gloo_calls == 0
         assert control_counts[0] > 10 and control_counts[1] > 20
         assert group._staging_buffer is None
         assert shared.buffer.data_ptr() == pointer
-        assert manager.stats.active_leases == 0
-        assert registration.register_calls == initial
+        assert len(registration.active_pins) == initial
+        if initial:
+            assert registration.register_calls == 1
+        assert host_pin_manager.stats.active_leases == 0
+        assert host_pin_manager.stats.pinned_bytes == 0
         if device_type == "cuda":
-            manager.max_pinned_bytes = 0
-            assert registration.unregister_calls == initial
-            _check_chunked_values(rank, size, device, torch.bfloat16)
-            manager.max_pinned_bytes = pin_budget
+            registration.allow_register = True
             _check_chunked_values(rank, size, device, torch.float16)
-            assert registration.register_calls == initial + 1
+            assert len(registration.active_pins) == 1
+            assert shared._buffer_pin.pinned
             assert shared._reduction_buffer is scratch
-        # Drop test-owned references so shutdown can retire the arena owner.
         del shared
         dist.destroy_process_group()
         assert group._shared is None
     gc.collect()
-    manager.clear()
-    assert manager.stats.active_leases == 0
-    assert manager.stats.pinned_bytes == 0
+    assert not registration.active_pins
+    assert registration.unregister_calls == (1 if device_type == "cuda" else 0)
+    assert host_pin_manager.stats.active_leases == 0
+    assert host_pin_manager.stats.pinned_bytes == 0
 
 
 def _check_shared_reduction_precision(rank, size, device, capacity):
@@ -1434,7 +1458,7 @@ def _check_shared_reduction_precision(rank, size, device, capacity):
         torch.testing.assert_close(out_backing[[0, -1]], torch.full_like(out_backing[:2], contributions[rank]))
 
 
-def _check_shared_coalesced(group, shared, control_counts, manager, counts, rank, size, device):
+def _check_shared_coalesced(group, shared, control_counts, counts, rank, size, device):
     before_agree, before_signal = control_counts
     small_inputs = [
         torch.arange(3, dtype=torch.bfloat16, device=device) + rank,
@@ -1478,7 +1502,7 @@ def _check_shared_coalesced(group, shared, control_counts, manager, counts, rank
     if device.type == "cuda":
         group.allreduce_coalesced(empty_inputs).wait()
     else:
-        shared.allreduce(empty_inputs, manager)
+        shared.allreduce(empty_inputs)
     assert counts == [0, 0]
 
     def make_reduce_batch(r: int) -> list[torch.Tensor]:
@@ -1507,7 +1531,7 @@ def _check_shared_coalesced(group, shared, control_counts, manager, counts, rank
     if device.type == "cuda":
         group.allreduce_coalesced(reduce_inputs).wait()
     else:
-        shared.allreduce(reduce_inputs, manager)
+        shared.allreduce(reduce_inputs)
     for actual, expected in zip(reduce_inputs, expected_outputs, strict=True):
         torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
 
@@ -1594,7 +1618,6 @@ def _run_shared_registration_refusal(rank, path):
     registration = RuntimeHostRegistration()
     runtime = registration._runtime
     assert runtime is not None
-    manager = PinManager(16384, backend=registration)
     refusing = True
     refusals = 0
 
@@ -1608,31 +1631,30 @@ def _run_shared_registration_refusal(rank, path):
     try:
         with pytest.MonkeyPatch.context() as patch:
             patch.setattr(registration, "_runtime", replace(runtime, register=register))
-            patch.setattr(communication, "host_pin_manager", manager)
+            patch.setattr(_host_region, "_DEFAULT_HOST_REGISTRATION", registration)
             # One peer repeatedly refuses registration while the other pins.
             # All operations must finish and the same group must remain usable.
             for _ in range(2):
                 _check_chunked_values(rank, 2, device, torch.float32)
                 assert not shared.broken
-                assert manager.stats.active_leases == 0
-            assert manager.stats.registration_failures == refusals
+                assert host_pin_manager.stats.active_leases == 0
             if rank == 0:
                 assert refusals > 1
-                assert manager.stats.pinned_bytes == 0
+                assert not shared._buffer_pin.pinned
                 assert shared.device is None
             else:
-                assert manager.stats.registrations == 1
+                assert shared._buffer_pin.pinned
                 assert shared.device == device
             # A later successful registration can use asynchronous copies.
             refusing = False
             _check_chunked_values(rank, 2, device, torch.float32)
-            assert manager.stats.registrations == 1
+            assert shared._buffer_pin.pinned
             assert shared.device == device
             assert not shared.broken
     finally:
         dist.destroy_process_group()
-        manager.clear()
-    assert manager.stats.active_leases == manager.stats.pinned_bytes == 0
+    assert not shared._buffer_pin.pinned
+    assert host_pin_manager.stats.active_leases == host_pin_manager.stats.pinned_bytes == 0
 
 
 @CUDA
@@ -1652,7 +1674,6 @@ def _run_shared_failure(rank, path, operation):
     group = dist.group.WORLD
     shared = group._shared
     registration = _CountingRegistration()
-    manager = PinManager(16384, backend=registration)
     signal = shared._signal
     unregister = registration.unregister
 
@@ -1661,8 +1682,6 @@ def _run_shared_failure(rank, path, operation):
             with torch.cuda.stream(shared.upload):
                 torch.cuda._sleep(5_000_000)
         if tag == 1:
-            manager.max_pinned_bytes = 0
-            assert manager.stats.active_leases == 1
             assert registration.unregister_calls == 0
             raise RuntimeError("injected shared acknowledgement failure")
         signal(peers, tag, sequence)
@@ -1673,23 +1692,26 @@ def _run_shared_failure(rank, path, operation):
         unregister(pointer)
 
     with pytest.MonkeyPatch.context() as patch:
-        patch.setattr(communication, "host_pin_manager", manager)
+        patch.setattr(_host_region, "_DEFAULT_HOST_REGISTRATION", registration)
         patch.setattr(shared, "_signal", fail_release)
         patch.setattr(registration, "unregister", check_unregister)
         local = torch.full((257,), rank + 1, device="cuda", dtype=torch.bfloat16)
         output = torch.empty((2, 257), device="cuda", dtype=torch.bfloat16)
-        with pytest.raises(RuntimeError, match="acknowledgement failure"):
+        with pytest.raises(RuntimeError, match="acknowledgement failure|aborted by peer"):
             if operation == "allreduce":
                 dist.all_reduce(local)
             else:
                 dist.all_gather_single(output, local)
         assert shared.broken
-        assert manager.stats.active_leases == 0
-        assert manager.stats.pinned_bytes == 0
-        assert registration.unregister_calls == 1
+        assert shared.download.query()
+        assert shared.upload.query()
+        assert registration.unregister_calls == 0
         with pytest.raises(RuntimeError, match="failed previously"):
             dist.all_reduce(local)
         dist.destroy_process_group()
+        assert registration.unregister_calls == 1
+        assert not registration.active_pins
+        assert host_pin_manager.stats.pinned_bytes == 0
 
 
 @CUDA
@@ -1764,7 +1786,7 @@ def test_ipc_transport_cpu_collectives_leave_ipc_inactive(tmp_path):
 
 def test_shared_mapping_survives_failed_unregistration(monkeypatch, tmp_path):
     import weakref
-    from piper_offload import _pin_stores, _relay_shared
+    from piper_offload import _relay_shared
 
     create = _relay_shared._create_mapping
     mappings = []
@@ -1776,46 +1798,47 @@ def test_shared_mapping_survives_failed_unregistration(monkeypatch, tmp_path):
 
     class Registration:
         fail = True
+        unregister_calls = 0
 
         def register(self, pointer, size):
             return True
 
         def unregister(self, pointer):
+            self.unregister_calls += 1
             if self.fail:
                 raise RuntimeError("injected unregister failure")
 
-    with _pin_stores._RETAINED_STORAGES_LOCK:
-        before_keys = set(_pin_stores._RETAINED_STORAGES)
+    with _host_region._RETAINED_STORAGES_LOCK:
+        before_keys = set(_host_region._RETAINED_STORAGES)
 
     monkeypatch.setattr(_relay_shared, "_create_mapping", capture)
     store = dist.FileStore(str(tmp_path / "mapping-lifetime"), 1)
     tensor = _relay_shared.create_shared_buffer(store, 0, 1, 4096, timedelta(seconds=2))
     backend = Registration()
-    manager = PinManager(backend=backend)
+    pin_buf = _host_region.PinnedHostBuffer(tensor, backend=backend)
     try:
-        manager.acquire([tensor]).close()
-        manager.forget([tensor])
+        assert pin_buf.ensure_pinned()
+        assert not pin_buf.close()
         del tensor
         gc.collect()
         assert mappings[0]() is not None
         assert not mappings[0]().closed
-        assert manager.stats.unregistration_failures == 1
-        assert manager.stats.pinned_bytes == 0
-        with _pin_stores._RETAINED_STORAGES_LOCK:
-            assert len(set(_pin_stores._RETAINED_STORAGES) - before_keys) == 1
+        assert backend.unregister_calls == 1
+        with _host_region._RETAINED_STORAGES_LOCK:
+            assert len(set(_host_region._RETAINED_STORAGES) - before_keys) == 1
 
         backend.fail = False
-        manager.clear()
+        assert pin_buf.close()
         gc.collect()
-        assert manager.stats.unregistration_failures == 1
+        assert backend.unregister_calls == 1
         assert mappings[0]() is not None
         assert not mappings[0]().closed
     finally:
         backend.fail = False
-        manager.clear()
-        with _pin_stores._RETAINED_STORAGES_LOCK:
-            for key in set(_pin_stores._RETAINED_STORAGES) - before_keys:
-                _pin_stores._RETAINED_STORAGES.pop(key, None)
+        pin_buf.close()
+        with _host_region._RETAINED_STORAGES_LOCK:
+            for key in set(_host_region._RETAINED_STORAGES) - before_keys:
+                _host_region._RETAINED_STORAGES.pop(key, None)
     gc.collect()
     assert mappings[0]() is None
 
@@ -2396,7 +2419,6 @@ def test_shared_relay_gloo_control_fallback(tmp_path, monkeypatch):
 
 
 def test_shared_prepare_streams_failure_propagates_original_error(tmp_path):
-    from contextlib import contextmanager
     from types import SimpleNamespace
     from piper_offload._relay_shared import SharedRelay
 
@@ -2409,17 +2431,35 @@ def test_shared_prepare_streams_failure_propagates_original_error(tmp_path):
             gathered[0][0].copy_(metadata[0])
             return MetadataWork()
 
-    class StubManager:
-        def __init__(self) -> None:
-            self.closed = False
+    from contextlib import contextmanager
 
-        @contextmanager
-        def acquire(self, tensors: list[torch.Tensor]):
-            del tensors
-            try:
-                yield SimpleNamespace(pageable_bytes=0)
-            finally:
-                self.closed = True
+    active_devices: list[object] = []
+
+    @contextmanager
+    def track_device(device: object):
+        active_devices.append(device)
+        try:
+            yield
+        finally:
+            active_devices.pop()
+
+    class StubPinBackend:
+        def __init__(self) -> None:
+            self.register_calls = 0
+            self.unregister_calls = 0
+            self.register_devices: list[object] = []
+            self.unregister_devices: list[object] = []
+
+        def register(self, pointer: int, size: int) -> bool:
+            del pointer, size
+            self.register_devices.append(active_devices[-1] if active_devices else None)
+            self.register_calls += 1
+            return True
+
+        def unregister(self, pointer: int) -> None:
+            del pointer
+            self.unregister_devices.append(active_devices[-1] if active_devices else None)
+            self.unregister_calls += 1
 
     class DummyStream:
         def __init__(self) -> None:
@@ -2436,7 +2476,8 @@ def test_shared_prepare_streams_failure_propagates_original_error(tmp_path):
         nbytes=192,
         timeout=timedelta(seconds=5),
     )
-    manager = StubManager()
+    stub_backend = StubPinBackend()
+    shared._buffer_pin = _host_region.PinnedHostBuffer(shared.buffer, backend=stub_backend)
     current = DummyStream()
     fake_tensor = SimpleNamespace(device=torch.device("cuda", 0), nbytes=16, dtype=torch.float32)
     stream_calls = 0
@@ -2450,25 +2491,33 @@ def test_shared_prepare_streams_failure_propagates_original_error(tmp_path):
         return DummyStream()
 
     with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(torch.cuda, "is_available", lambda: True)
+        patch.setattr(torch.cuda, "device", track_device)
         patch.setattr(torch.cuda, "Stream", failing_stream)
         patch.setattr(torch.cuda, "current_stream", lambda _device: current)
         with pytest.raises(RuntimeError, match="injected stream creation failure"):
-            with shared._collective("allreduce", [fake_tensor], -1, manager):
+            with shared._collective("allreduce", [fake_tensor], -1):
                 pytest.fail("collective body ran after stream creation failure")
 
     assert shared.broken
-    assert manager.closed
+    assert stub_backend.register_calls == 1
+    assert stub_backend.register_devices == [torch.device("cuda", 0)]
     assert current.synchronized
     assert shared.device is None
     assert shared.download is None
     assert shared.upload is None
     assert shared.ready == []
     assert shared.uploaded == []
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(torch.cuda, "is_available", lambda: True)
+        patch.setattr(torch.cuda, "device", track_device)
+        shared.close()
+    assert stub_backend.unregister_calls == 1
+    assert stub_backend.unregister_devices == [torch.device("cuda", 0)]
 
 
 def _make_fake_collective_relay(tmp_path):
     from contextlib import contextmanager
-    from types import SimpleNamespace
     from piper_offload._relay_shared import SharedRelay
 
     class StubControl:
@@ -2490,14 +2539,15 @@ def _make_fake_collective_relay(tmp_path):
         def abort(self) -> None:
             self.abort_count += 1
 
-    class StubManager:
+    class StubPin:
         def __init__(self) -> None:
-            self.pageable_bytes = 0
+            self.allow_pin = True
 
-        @contextmanager
-        def acquire(self, tensors: list[torch.Tensor]):
-            del tensors
-            yield SimpleNamespace(pageable_bytes=self.pageable_bytes)
+        def ensure_pinned(self, _device: object = None) -> bool:
+            return self.allow_pin
+
+        def close(self) -> bool:
+            return True
 
     class DummyStream:
         def __init__(self, name: str) -> None:
@@ -2551,17 +2601,18 @@ def _make_fake_collective_relay(tmp_path):
         timeout=timedelta(seconds=5),
     )
     control = StubControl()
-    manager = StubManager()
+    pin = StubPin()
+    shared._buffer_pin = pin
     shared._control = control
     shared.capacity = 64
     return (
-        shared, control, manager, download_stream, upload_stream,
+        shared, control, pin, download_stream, upload_stream,
         current, stream_entries, track_stream, DummyEvent, FakeCudaTensor,
     )
 
 
 def _check_async_stream_syncs(
-    shared, manager, fake_cuda_tensor, syncs, reset_counts, copy_streams,
+    shared, fake_cuda_tensor, syncs, reset_counts, copy_streams,
 ) -> None:
     # Async allgather (world_size=2): _local_copy on upload, 0 final stream syncs.
     shared.world_size = 2
@@ -2569,7 +2620,7 @@ def _check_async_stream_syncs(
     ag_src = torch.arange(8, dtype=torch.float32)
     ag_outs = [torch.zeros(8, dtype=torch.float32), torch.zeros(8, dtype=torch.float32)]
     shared._slot(1, 0, 32).copy_(torch.full((8,), 9.0, dtype=torch.float32).view(torch.uint8))
-    shared.allgather([fake_cuda_tensor(ag_src)], [[fake_cuda_tensor(t) for t in ag_outs]], manager)
+    shared.allgather([fake_cuda_tensor(ag_src)], [[fake_cuda_tensor(t) for t in ag_outs]])
     assert syncs() == (0, 0, 0)
     assert copy_streams[-1] == (True, ["upload"])
     assert torch.equal(ag_outs[0], ag_src)
@@ -2578,12 +2629,12 @@ def _check_async_stream_syncs(
     # Async broadcast root & non-root (world_size=2): 0 final stream syncs.
     reset_counts()
     bc = torch.arange(8, dtype=torch.float32)
-    shared.broadcast(fake_cuda_tensor(bc), root=0, manager=manager)
+    shared.broadcast(fake_cuda_tensor(bc), root=0)
     assert syncs() == (0, 0, 0)
     reset_counts()
     bc_recv = torch.zeros(8, dtype=torch.float32)
     shared._slot(1, 0, 32).copy_(torch.full((8,), 4.0, dtype=torch.float32).view(torch.uint8))
-    shared.broadcast(fake_cuda_tensor(bc_recv), root=1, manager=manager)
+    shared.broadcast(fake_cuda_tensor(bc_recv), root=1)
     assert syncs() == (0, 0, 0)
     assert torch.equal(bc_recv, torch.full((8,), 4.0, dtype=torch.float32))
 
@@ -2591,12 +2642,12 @@ def _check_async_stream_syncs(
     reset_counts()
     sc_srcs = [torch.arange(8, dtype=torch.float32), torch.arange(8, dtype=torch.float32) + 1]
     sc_out = torch.zeros(8, dtype=torch.float32)
-    shared.scatter([fake_cuda_tensor(t) for t in sc_srcs], fake_cuda_tensor(sc_out), root=0, manager=manager)
+    shared.scatter([fake_cuda_tensor(t) for t in sc_srcs], fake_cuda_tensor(sc_out), root=0)
     assert syncs() == (0, 1, 0)
     assert copy_streams[-1] == (True, ["upload"])
     assert torch.equal(sc_out, sc_srcs[0])
     reset_counts()
-    shared.scatter([fake_cuda_tensor(t) for t in sc_srcs], fake_cuda_tensor(sc_srcs[0]), root=0, manager=manager)
+    shared.scatter([fake_cuda_tensor(t) for t in sc_srcs], fake_cuda_tensor(sc_srcs[0]), root=0)
     assert syncs() == (0, 0, 0)
 
     # Async reduce_scatter (world_size=1, non-alias): _local_copy on upload; only upload synced.
@@ -2605,7 +2656,7 @@ def _check_async_stream_syncs(
     shared._peers = ()
     rs_src = torch.arange(8, dtype=torch.float32) + 3
     rs_out = torch.zeros(8, dtype=torch.float32)
-    shared.reduce_scatter([fake_cuda_tensor(rs_out)], [[fake_cuda_tensor(rs_src)]], manager)
+    shared.reduce_scatter([fake_cuda_tensor(rs_out)], [[fake_cuda_tensor(rs_src)]])
     assert syncs() == (0, 1, 0)
     assert copy_streams[-1] == (True, ["upload"])
     assert torch.equal(rs_out, rs_src)
@@ -2613,7 +2664,7 @@ def _check_async_stream_syncs(
 
 def test_shared_collective_synchronizes_only_dirty_or_failed_streams(tmp_path):
     (
-        shared, control, manager, download_stream, upload_stream,
+        shared, control, pin, download_stream, upload_stream,
         current, stream_entries, track_stream, dummy_event, fake_cuda_tensor,
     ) = _make_fake_collective_relay(tmp_path)
 
@@ -2640,32 +2691,32 @@ def test_shared_collective_synchronizes_only_dirty_or_failed_streams(tmp_path):
         patch.setattr(torch.cuda, "stream", track_stream)
         patch.setattr(shared, "_local_copy", tracked_local_copy)
 
-        _check_async_stream_syncs(shared, manager, fake_cuda_tensor, syncs, reset_counts, copy_streams)
+        _check_async_stream_syncs(shared, fake_cuda_tensor, syncs, reset_counts, copy_streams)
 
         # Pageable fallback (asynchronous=False): _local_copy on current; only current synced.
         reset_counts()
-        manager.pageable_bytes = 64
+        pin.allow_pin = False
         pg_src = torch.arange(8, dtype=torch.float32) + 5
         pg_out = torch.zeros(8, dtype=torch.float32)
-        shared.reduce_scatter([fake_cuda_tensor(pg_out)], [[fake_cuda_tensor(pg_src)]], manager)
+        shared.reduce_scatter([fake_cuda_tensor(pg_out)], [[fake_cuda_tensor(pg_src)]])
         assert syncs() == (0, 0, 1)
         assert copy_streams[-1] == (False, [])
         assert torch.equal(pg_out, pg_src)
 
         # Exception mid-collective: download, upload, AND current are all synchronized.
         reset_counts()
-        manager.pageable_bytes = 0
+        pin.allow_pin = True
         shared.world_size = 2
         shared._peers = ((1, 1),)
         control.fail_on_signal = True
         with pytest.raises(RuntimeError, match="injected signal failure"):
-            shared.broadcast(fake_cuda_tensor(torch.arange(8, dtype=torch.float32)), root=0, manager=manager)
+            shared.broadcast(fake_cuda_tensor(torch.arange(8, dtype=torch.float32)), root=0)
         assert syncs() == (1, 1, 1)
         assert shared.broken
 
 
-def _raise_after(error: BaseException, before: Callable[[], None] | None = None) -> Callable[[], None]:
-    def raise_error() -> None:
+def _raise_after(error: BaseException, before: Callable[[], None] | None = None) -> Callable[..., None]:
+    def raise_error(*_args: object, **_kwargs: object) -> None:
         if before is not None:
             before()
         raise error
@@ -2675,10 +2726,10 @@ def _raise_after(error: BaseException, before: Callable[[], None] | None = None)
 
 def _patched_fake_collective_relay(tmp_path, monkeypatch):
     (
-        shared, control, manager, download_stream, upload_stream,
+        shared, control, pin, download_stream, upload_stream,
         current, _stream_entries, track_stream, dummy_event, fake_cuda_tensor,
     ) = _make_fake_collective_relay(tmp_path)
-    orig = (manager.acquire, download_stream.synchronize, upload_stream.synchronize, current.synchronize)
+    orig = (pin.ensure_pinned, download_stream.synchronize, upload_stream.synchronize, current.synchronize)
     stream_iter = iter((download_stream, upload_stream))
     monkeypatch.setattr(torch.cuda, "Stream", lambda device: next(stream_iter))
     monkeypatch.setattr(torch.cuda, "Event", dummy_event)
@@ -2691,48 +2742,35 @@ def _patched_fake_collective_relay(tmp_path, monkeypatch):
         control.fail_on_signal = False
         shared.world_size = 1
         shared._peers = ()
-        manager.pageable_bytes = 0
-        monkeypatch.setattr(manager, "acquire", orig[0])
+        pin.allow_pin = True
+        monkeypatch.setattr(pin, "ensure_pinned", orig[0])
         monkeypatch.setattr(download_stream, "synchronize", orig[1])
         monkeypatch.setattr(upload_stream, "synchronize", orig[2])
         monkeypatch.setattr(current, "synchronize", orig[3])
         download_stream.sync_count = upload_stream.sync_count = current.sync_count = 0
 
-    return shared, control, manager, download_stream, upload_stream, current, fake_cuda_tensor, reset, orig
+    return shared, control, pin, download_stream, upload_stream, current, fake_cuda_tensor, reset, orig
 
 
 def test_shared_collective_marks_broken_on_acquire_and_pre_acquire_failures(tmp_path, monkeypatch):
-    from contextlib import contextmanager
-
-    shared, control, manager, _dl, _ul, _cur, fake_cuda_tensor, reset, orig = (
+    shared, control, pin, _dl, _ul, _cur, fake_cuda_tensor, reset, _orig = (
         _patched_fake_collective_relay(tmp_path, monkeypatch)
     )
     sample = fake_cuda_tensor(torch.arange(8, dtype=torch.float32))
 
-    @contextmanager
-    def failing_enter(_tensors: list[torch.Tensor]):
-        raise Interrupt
-        yield  # pragma: no cover
-
-    @contextmanager
-    def failing_exit(tensors: list[torch.Tensor]):
-        with orig[0](tensors) as lease:
-            yield lease
-            raise RuntimeError("injected release failure")
-
-    # 1. Interrupt during manager.acquire.__enter__ after agreement.
-    monkeypatch.setattr(manager, "acquire", failing_enter)
+    # 1. Interrupt during ensure_pinned after agreement.
+    monkeypatch.setattr(pin, "ensure_pinned", _raise_after(Interrupt()))
     with pytest.raises(Interrupt):
-        with shared._collective("broadcast", [sample], 0, manager):
-            pytest.fail("collective body ran after acquire failure")
+        with shared._collective("broadcast", [sample], 0):
+            pytest.fail("collective body ran after pin failure")
     assert shared.broken
     assert control.abort_count == 1
 
-    # 2. Failure during manager.acquire.__exit__ after body completes.
+    # 2. RuntimeError during ensure_pinned after agreement.
     reset()
-    monkeypatch.setattr(manager, "acquire", failing_exit)
-    with pytest.raises(RuntimeError, match="injected release failure"):
-        shared.broadcast(sample, root=0, manager=manager)
+    monkeypatch.setattr(pin, "ensure_pinned", _raise_after(RuntimeError("injected pin failure")))
+    with pytest.raises(RuntimeError, match="injected pin failure"):
+        shared.broadcast(sample, root=0)
     assert shared.broken
     assert control.abort_count == 1
 
@@ -2740,7 +2778,7 @@ def test_shared_collective_marks_broken_on_acquire_and_pre_acquire_failures(tmp_
     reset()
     with pytest.raises(ValueError, match="mismatched splits"):
         with shared._collective(
-            "alltoall", [sample], -1, manager, pre_acquire=_raise_after(ValueError("mismatched splits")),
+            "alltoall", [sample], -1, pre_acquire=_raise_after(ValueError("mismatched splits")),
         ):
             pytest.fail("collective body ran after pre_acquire ValueError")
     assert not shared.broken
@@ -2748,14 +2786,14 @@ def test_shared_collective_marks_broken_on_acquire_and_pre_acquire_failures(tmp_
 
     # 4. pre_acquire Interrupt marks broken and aborts once.
     with pytest.raises(Interrupt):
-        with shared._collective("alltoall", [sample], -1, manager, pre_acquire=_raise_after(Interrupt())):
+        with shared._collective("alltoall", [sample], -1, pre_acquire=_raise_after(Interrupt())):
             pytest.fail("collective body ran after pre_acquire Interrupt")
     assert shared.broken
     assert control.abort_count == 1
 
 
 def test_shared_collective_marks_broken_on_sync_and_body_failures(tmp_path, monkeypatch):
-    shared, control, manager, download_stream, upload_stream, current, fake_cuda_tensor, reset, orig = (
+    shared, control, pin, download_stream, upload_stream, current, fake_cuda_tensor, reset, orig = (
         _patched_fake_collective_relay(tmp_path, monkeypatch)
     )
     sample = fake_cuda_tensor(torch.arange(8, dtype=torch.float32))
@@ -2765,7 +2803,7 @@ def test_shared_collective_marks_broken_on_sync_and_body_failures(tmp_path, monk
     # 1. Interrupt during finally upload.synchronize() after clean async body.
     monkeypatch.setattr(upload_stream, "synchronize", _raise_after(Interrupt(), before=orig[2]))
     with pytest.raises(Interrupt):
-        shared.reduce_scatter([rs_out], [[rs_src]], manager)
+        shared.reduce_scatter([rs_out], [[rs_src]])
     assert upload_stream.sync_count == 1
     assert shared.broken
     assert control.abort_count == 1
@@ -2777,7 +2815,7 @@ def test_shared_collective_marks_broken_on_sync_and_body_failures(tmp_path, monk
         _raise_after(RuntimeError("injected download sync failure"), before=orig[1]),
     )
     with pytest.raises(RuntimeError, match="injected download sync failure"):
-        with shared._collective("allreduce", [sample], -1, manager) as asynchronous:
+        with shared._collective("allreduce", [sample], -1) as asynchronous:
             assert asynchronous
             shared._download_dirty = True
             shared._upload_dirty = True
@@ -2787,10 +2825,10 @@ def test_shared_collective_marks_broken_on_sync_and_body_failures(tmp_path, monk
 
     # 3. current_stream.synchronize() interrupt on pageable fallback.
     reset()
-    manager.pageable_bytes = 64
+    pin.allow_pin = False
     monkeypatch.setattr(current, "synchronize", _raise_after(Interrupt(), before=orig[3]))
     with pytest.raises(Interrupt):
-        shared.reduce_scatter([rs_out], [[rs_src]], manager)
+        shared.reduce_scatter([rs_out], [[rs_src]])
     assert current.sync_count == 1
     assert shared.broken
     assert control.abort_count == 1
@@ -2810,7 +2848,7 @@ def test_shared_collective_marks_broken_on_sync_and_body_failures(tmp_path, monk
     shared._peers = ((1, 1),)
     control.fail_on_signal = True
     with pytest.raises(RuntimeError, match="injected signal failure"):
-        shared.broadcast(sample, root=0, manager=manager)
+        shared.broadcast(sample, root=0)
     assert sync_states == [("download", True, 1), ("upload", True, 1)]
     assert control.abort_count == 1
 
@@ -2969,7 +3007,7 @@ def test_shared_allreduce_fused_and_reference_chunk_reduction(tmp_path, monkeypa
         ref_calls += 1
 
     monkeypatch.setattr(shared, "_reduce_chunk_reference", spy_reference)
-    shared.allreduce([torch.ones(8, dtype=torch.float16)], PinManager(0))
+    shared.allreduce([torch.ones(8, dtype=torch.float16)])
     assert ref_calls == 1
 
     _relay_shared._load_triton_sum.cache_clear()
@@ -3063,7 +3101,7 @@ def test_shared_reduce_scatter_partition_and_selection():
     assert not _use_reduce_scatter(8, 1024 * 1024, 48)
 
 
-def _check_rs_small_fallback(shared, manager: PinManager) -> None:
+def _check_rs_small_fallback(shared) -> None:
     calls = [0, 0]
     orig_direct = shared._allreduce_direct
     orig_rs = shared._allreduce_reduce_scatter
@@ -3080,12 +3118,12 @@ def _check_rs_small_fallback(shared, manager: PinManager) -> None:
         patch.setattr(shared, "_allreduce_direct", tracked_direct)
         patch.setattr(shared, "_allreduce_reduce_scatter", tracked_rs)
         sample = torch.ones(64, dtype=torch.float32)
-        shared.allreduce([sample], manager)
+        shared.allreduce([sample])
     assert calls == [1, 0]
     torch.testing.assert_close(sample, torch.full_like(sample, 4.0), rtol=0, atol=0)
 
 
-def _check_rs_precision_and_sentinels(shared, rank: int, manager: PinManager) -> None:
+def _check_rs_precision_and_sentinels(shared, rank: int) -> None:
     from piper_offload._relay_shared import _REDUCE_SCATTER_MIN_BYTES
 
     rows = {
@@ -3098,13 +3136,13 @@ def _check_rs_precision_and_sentinels(shared, rank: int, manager: PinManager) ->
         backing = torch.full((count + 2,), contributions[rank], dtype=dtype)
         local = backing[1:-1]
         assert local.storage_offset() == 1
-        shared.allreduce([local], manager)
+        shared.allreduce([local])
         expected = functools.reduce(torch.add, (torch.tensor(v, dtype=dtype).float() for v in contributions)).to(dtype)
         torch.testing.assert_close(local, torch.full_like(local, expected.item()), rtol=0, atol=0)
         torch.testing.assert_close(backing[[0, -1]], torch.full((2,), contributions[rank], dtype=dtype))
 
 
-def _check_rs_volume_accounting(shared, rank: int, manager: PinManager) -> None:
+def _check_rs_volume_accounting(shared, rank: int) -> None:
     from piper_offload._relay_shared import _partition_bytes
 
     total_bytes = 256 * 1024
@@ -3143,7 +3181,7 @@ def _check_rs_volume_accounting(shared, rank: int, manager: PinManager) -> None:
         patch.setattr(shared, "_reduce_chunk_reference", tracked_reduce_ref)
         patch.setattr(shared, "_allgather_partitions", tracked_allgather)
         patch.setattr(shared, "_slot", tracked_slot)
-        shared.allreduce([tensor], manager)
+        shared.allreduce([tensor])
 
     assert reduced_bytes == my_part
     assert phase1_peer_bytes == (shared.world_size - 1) * my_part
@@ -3152,7 +3190,7 @@ def _check_rs_volume_accounting(shared, rank: int, manager: PinManager) -> None:
     torch.testing.assert_close(tensor, torch.full_like(tensor, 10.0), rtol=0, atol=0)
 
 
-def _check_rs_coalesced_and_fused(shared, rank: int, manager: PinManager) -> None:
+def _check_rs_coalesced_and_fused(shared, rank: int) -> None:
     from piper_offload import _relay_shared
 
     def make_batch(r: int) -> list[torch.Tensor]:
@@ -3175,7 +3213,7 @@ def _check_rs_coalesced_and_fused(shared, rank: int, manager: PinManager) -> Non
         for i in range(len(per_rank[0]))
     ]
     ref_inputs = [t.clone() for t in per_rank[rank]]
-    shared.allreduce(ref_inputs, manager)
+    shared.allreduce(ref_inputs)
     for actual, exp in zip(ref_inputs, expected, strict=True):
         torch.testing.assert_close(actual, exp, rtol=0, atol=0)
 
@@ -3193,14 +3231,14 @@ def _check_rs_coalesced_and_fused(shared, rank: int, manager: PinManager) -> Non
 
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(_relay_shared, "_select_fused_sum", lambda _device, _world_size: cpu_sum_ranks)
-        shared.allreduce(fused_inputs, manager)
+        shared.allreduce(fused_inputs)
 
     assert fused_calls > 0
     for actual, exp in zip(fused_inputs, expected, strict=True):
         torch.testing.assert_close(actual, exp, rtol=0, atol=0)
 
 
-def _check_rs_empty_partitions_and_gloo_subgroup(shared, rank: int, manager: PinManager) -> None:
+def _check_rs_empty_partitions_and_gloo_subgroup(shared, rank: int) -> None:
     from piper_offload import _relay_shared
 
     rs_calls = 0
@@ -3215,7 +3253,7 @@ def _check_rs_empty_partitions_and_gloo_subgroup(shared, rank: int, manager: Pin
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(_relay_shared, "_REDUCE_SCATTER_MIN_BYTES", 1)
         patch.setattr(shared, "_allreduce_reduce_scatter", tracked_rs)
-        shared.allreduce([small_vec], manager)
+        shared.allreduce([small_vec])
     assert rs_calls == 1
     torch.testing.assert_close(small_vec, 4.0 * torch.arange(8, dtype=torch.float32) + 10.0, rtol=0, atol=0)
 
@@ -3236,7 +3274,7 @@ def _check_rs_empty_partitions_and_gloo_subgroup(shared, rank: int, manager: Pin
             expected[::997] = functools.reduce(
                 torch.add, ((varied + r * 0.5).to(torch.bfloat16).float() for r in range(3)),
             ).to(torch.bfloat16)
-            sub_shared.allreduce([bf16], manager)
+            sub_shared.allreduce([bf16])
             torch.testing.assert_close(bf16, expected, rtol=0, atol=0)
         finally:
             dist.destroy_process_group(subgroup)
@@ -3250,14 +3288,13 @@ def _run_shared_allreduce_reduce_scatter(rank: int, path: str) -> None:
         timeout=timedelta(seconds=20),
         pg_options=RelayOptions(transport="shared", staging_bytes=192 * 1024),
     )
-    manager = PinManager(0)
     try:
         shared = dist.group.WORLD._shared
-        _check_rs_small_fallback(shared, manager)
-        _check_rs_precision_and_sentinels(shared, rank, manager)
-        _check_rs_volume_accounting(shared, rank, manager)
-        _check_rs_coalesced_and_fused(shared, rank, manager)
-        _check_rs_empty_partitions_and_gloo_subgroup(shared, rank, manager)
+        _check_rs_small_fallback(shared)
+        _check_rs_precision_and_sentinels(shared, rank)
+        _check_rs_volume_accounting(shared, rank)
+        _check_rs_coalesced_and_fused(shared, rank)
+        _check_rs_empty_partitions_and_gloo_subgroup(shared, rank)
     finally:
         dist.destroy_process_group()
 
@@ -3266,7 +3303,7 @@ def test_shared_allreduce_reduce_scatter(tmp_path):
     mp.spawn(_run_shared_allreduce_reduce_scatter, args=(str(tmp_path / "rs"),), nprocs=4)
 
 
-def _check_shared_rs_precision_and_alias(shared, rank: int, manager: PinManager) -> None:
+def _check_shared_rs_precision_and_alias(shared, rank: int) -> None:
     rows = {
         torch.float16: (65504.0, 65504.0, -65504.0, 1.0),
         torch.bfloat16: (256.0, 1.0, -256.0, 2.0),
@@ -3284,7 +3321,7 @@ def _check_shared_rs_precision_and_alias(shared, rank: int, manager: PinManager)
         out_backing = torch.full((count + 2,), contributions[rank], dtype=dtype)
         output = out_backing[1:-1]
         assert output.storage_offset() == 1
-        shared.reduce_scatter([output], [sources], manager)
+        shared.reduce_scatter([output], [sources])
 
         const_total = functools.reduce(
             torch.add, (torch.tensor(v, dtype=dtype).float() for v in contributions),
@@ -3300,14 +3337,14 @@ def _check_shared_rs_precision_and_alias(shared, rank: int, manager: PinManager)
 
     # Exact own-rank input slice alias preserves all non-own slices.
     alias_sources = [t.clone() for t in sources]
-    shared.reduce_scatter([alias_sources[rank]], [alias_sources], manager)
+    shared.reduce_scatter([alias_sources[rank]], [alias_sources])
     torch.testing.assert_close(alias_sources[rank], expected_full, rtol=0, atol=0)
     for owner, backup in enumerate(src_backups):
         if owner != rank:
             torch.testing.assert_close(alias_sources[owner], backup, rtol=0, atol=0)
 
 
-def _check_shared_rs_volume(shared, rank: int, manager: PinManager) -> None:
+def _check_shared_rs_volume(shared, rank: int) -> None:
     from piper_offload import _relay_shared
 
     count = 32 * 1024  # 64 KiB per owner
@@ -3333,7 +3370,7 @@ def _check_shared_rs_volume(shared, rank: int, manager: PinManager) -> None:
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(shared, "_reduce_chunk_reference", tracked_reduce_ref)
         patch.setattr(_relay_shared, "_copy_packed_to_slot", tracked_copy)
-        shared.reduce_scatter([output], [sources], manager)
+        shared.reduce_scatter([output], [sources])
 
     assert reduced_bytes == output.nbytes
     assert peer_read_bytes == (shared.world_size - 1) * output.nbytes
@@ -3342,7 +3379,7 @@ def _check_shared_rs_volume(shared, rank: int, manager: PinManager) -> None:
     torch.testing.assert_close(output, torch.full_like(output, expected_val), rtol=0, atol=0)
 
 
-def _check_shared_rs_coalesced_and_fused(shared, rank: int, manager: PinManager) -> None:
+def _check_shared_rs_coalesced_and_fused(shared, rank: int) -> None:
     from piper_offload import _relay_shared
 
     def make_batch(src_rank: int, owner: int) -> list[torch.Tensor]:
@@ -3367,7 +3404,7 @@ def _check_shared_rs_coalesced_and_fused(shared, rank: int, manager: PinManager)
         for ti in range(4)
     ]
     ref_outputs = [torch.empty_like(expected[ti]) for ti in range(4)]
-    shared.reduce_scatter(ref_outputs, sources_list, manager)
+    shared.reduce_scatter(ref_outputs, sources_list)
     for actual, exp in zip(ref_outputs, expected, strict=True):
         torch.testing.assert_close(actual, exp, rtol=0, atol=0)
 
@@ -3391,14 +3428,14 @@ def _check_shared_rs_coalesced_and_fused(shared, rank: int, manager: PinManager)
 
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(_relay_shared, "_select_fused_sum", lambda _device, _world_size: cpu_sum_ranks)
-        shared.reduce_scatter(fused_outputs, sources_list, manager)
+        shared.reduce_scatter(fused_outputs, sources_list)
 
     assert fused_calls > 0
     for actual, exp in zip(fused_outputs, expected, strict=True):
         torch.testing.assert_close(actual, exp, rtol=0, atol=0)
 
 
-def _check_serial_subgroup(sub_shared, rank: int, force_gloo: bool, manager: PinManager) -> None:
+def _check_serial_subgroup(sub_shared, rank: int, force_gloo: bool) -> None:
     from piper_offload import _relay_shared
 
     assert isinstance(sub_shared._control, _relay_shared._GlooControl) == (
@@ -3427,7 +3464,7 @@ def _check_serial_subgroup(sub_shared, rank: int, force_gloo: bool, manager: Pin
         out = torch.empty_like(sources[0])
         with pytest.MonkeyPatch.context() as patch:
             patch.setattr(sub_shared, "_reduce_scatter_serial", tracked_serial)
-            sub_shared.reduce_scatter([out], [sources], manager)
+            sub_shared.reduce_scatter([out], [sources])
         const_val = functools.reduce(torch.add, (torch.tensor(v, dtype=dtype).float() for v in vals)).to(dtype)
         exp = torch.full((count,), const_val.item(), dtype=dtype)
         exp[::19] = functools.reduce(
@@ -3437,17 +3474,17 @@ def _check_serial_subgroup(sub_shared, rank: int, force_gloo: bool, manager: Pin
     assert serial_calls == 2
 
 
-def _check_shared_rs_mismatch_and_serial(rank: int, shared, manager: PinManager) -> None:
+def _check_shared_rs_mismatch_and_serial(rank: int, shared) -> None:
     from piper_offload import _relay_shared
 
     bad_out = torch.empty(4, dtype=torch.float32 if rank == 0 else torch.float16)
     bad_srcs = [torch.ones(4, dtype=bad_out.dtype) for _ in range(shared.world_size)]
     with pytest.raises(ValueError, match="must match across ranks"):
-        shared.reduce_scatter([bad_out], [bad_srcs], manager)
+        shared.reduce_scatter([bad_out], [bad_srcs])
     assert not shared.broken
     ok_out = torch.empty(4, dtype=torch.float16)
     ok_srcs = [torch.full((4,), float(rank + owner + 1), dtype=torch.float16) for owner in range(shared.world_size)]
-    shared.reduce_scatter([ok_out], [ok_srcs], manager)
+    shared.reduce_scatter([ok_out], [ok_srcs])
     ok_val = float(sum(r + rank + 1 for r in range(shared.world_size)))
     torch.testing.assert_close(ok_out, torch.full_like(ok_out, ok_val), rtol=0, atol=0)
 
@@ -3459,12 +3496,12 @@ def _check_shared_rs_mismatch_and_serial(rank: int, shared, manager: PinManager)
                 ranks=[0, 1, 2, 3], pg_options=RelayOptions(transport="shared", staging_bytes=384),
             )
         try:
-            _check_serial_subgroup(subgroup._shared, rank, force_gloo, manager)
+            _check_serial_subgroup(subgroup._shared, rank, force_gloo)
         finally:
             dist.destroy_process_group(subgroup)
 
 
-def _check_shared_rs_two_rank_subgroup(rank: int, manager: PinManager) -> None:
+def _check_shared_rs_two_rank_subgroup(rank: int) -> None:
     from piper_offload import _relay_shared
 
     subgroup = dist.new_group(ranks=[0, 1], pg_options=RelayOptions(transport="shared", staging_bytes=4096))
@@ -3498,7 +3535,7 @@ def _check_shared_rs_two_rank_subgroup(rank: int, manager: PinManager) -> None:
             with pytest.MonkeyPatch.context() as patch:
                 patch.setattr(sub_shared, "_reduce_scatter_partitions", tracked_packed)
                 patch.setattr(_relay_shared, "_copy_packed_to_slot", tracked_copy)
-                sub_shared.reduce_scatter([out], [sources], manager)
+                sub_shared.reduce_scatter([out], [sources])
             assert packed_calls == 1
             assert copied_bytes == out.nbytes
             exp = torch.zeros(count, dtype=torch.bfloat16)
@@ -3518,14 +3555,13 @@ def _run_shared_reduce_scatter_suite(rank: int, path: str) -> None:
         timeout=timedelta(seconds=20),
         pg_options=RelayOptions(transport="shared", staging_bytes=192 * 1024),
     )
-    manager = PinManager(0)
     try:
         shared = dist.group.WORLD._shared
-        _check_shared_rs_precision_and_alias(shared, rank, manager)
-        _check_shared_rs_volume(shared, rank, manager)
-        _check_shared_rs_coalesced_and_fused(shared, rank, manager)
-        _check_shared_rs_mismatch_and_serial(rank, shared, manager)
-        _check_shared_rs_two_rank_subgroup(rank, manager)
+        _check_shared_rs_precision_and_alias(shared, rank)
+        _check_shared_rs_volume(shared, rank)
+        _check_shared_rs_coalesced_and_fused(shared, rank)
+        _check_shared_rs_mismatch_and_serial(rank, shared)
+        _check_shared_rs_two_rank_subgroup(rank)
     finally:
         dist.destroy_process_group()
 
@@ -4008,9 +4044,8 @@ def test_alltoall_gloo_cuda_mock_inference_and_sync(single_rank_group):
     group = single_rank_group
     fake_gloo, current, fake_cuda_tensor, gen_chunks, chunk_calls, gloo_calls, state = _make_fake_gloo_copy_env(group)
     opts = communication.AllToAllOptions()
-    manager = PinManager(0)
     with pytest.MonkeyPatch.context() as patch, torch.no_grad():
-        patch.setattr(communication, "host_pin_manager", manager)
+        patch.setattr(_host_region, "_DEFAULT_HOST_REGISTRATION", _CountingRegistration(allow_register=False))
         patch.setattr(group, "_cpu_group", fake_gloo)
         patch.setattr(group, "_copy_chunks", gen_chunks)
         patch.setattr(group, "_staging_bytes", 512)
@@ -4044,6 +4079,7 @@ def test_alltoall_gloo_cuda_mock_inference_and_sync(single_rank_group):
         assert new_calls == ["allgather", "recv", "send", "send"]
         assert current.syncs == 3 and group._staging_buffer is not None
         group._staging_buffer = None
+        group._staging_pin = None
 
         state["fail_on_close"] = True
         with pytest.raises(RuntimeError, match="injected chunk teardown failure"):
@@ -4053,7 +4089,7 @@ def test_alltoall_gloo_cuda_mock_inference_and_sync(single_rank_group):
 
 def test_alltoall_shared_cuda_mock_stream_syncs(tmp_path):
     (
-        shared, control, manager, download_stream, upload_stream,
+        shared, control, pin, download_stream, upload_stream,
         current_s, stream_entries, track_stream, dummy_event, shared_fake_cuda,
     ) = _make_fake_collective_relay(tmp_path)
     stream_iter = iter((download_stream, upload_stream))
@@ -4065,15 +4101,15 @@ def test_alltoall_shared_cuda_mock_stream_syncs(tmp_path):
 
         a2a_src = torch.arange(8, dtype=torch.float32) + 2.0
         a2a_out = torch.zeros(8, dtype=torch.float32)
-        shared.alltoall([shared_fake_cuda(a2a_out)], [shared_fake_cuda(a2a_src)], manager)
+        shared.alltoall([shared_fake_cuda(a2a_out)], [shared_fake_cuda(a2a_src)])
         assert (download_stream.sync_count, upload_stream.sync_count, current_s.sync_count) == (0, 1, 0)
         assert stream_entries == ["upload"]
         assert torch.equal(a2a_out, a2a_src)
 
         # W=1 exact alias and 0-element non-alias skip _local_copy and sync nothing.
         download_stream.sync_count = upload_stream.sync_count = current_s.sync_count = 0
-        shared.alltoall([shared_fake_cuda(a2a_src)], [shared_fake_cuda(a2a_src)], manager)
-        shared.alltoall([shared_fake_cuda(torch.empty(0))], [shared_fake_cuda(torch.empty(0))], manager)
+        shared.alltoall([shared_fake_cuda(a2a_src)], [shared_fake_cuda(a2a_src)])
+        shared.alltoall([shared_fake_cuda(torch.empty(0))], [shared_fake_cuda(torch.empty(0))])
         assert (download_stream.sync_count, upload_stream.sync_count, current_s.sync_count) == (0, 0, 0)
 
         # W=2 max_pair_bytes == 0 with non-alias local copy synchronizes only upload.
@@ -4084,7 +4120,6 @@ def test_alltoall_shared_cuda_mock_stream_syncs(tmp_path):
         shared.alltoall(
             [shared_fake_cuda(w2_local_out), shared_fake_cuda(torch.empty(0))],
             [shared_fake_cuda(a2a_src), shared_fake_cuda(torch.empty(0))],
-            manager,
         )
         assert (download_stream.sync_count, upload_stream.sync_count, current_s.sync_count) == (0, 1, 0)
         assert torch.equal(w2_local_out, a2a_src)
@@ -4092,9 +4127,9 @@ def test_alltoall_shared_cuda_mock_stream_syncs(tmp_path):
         shared._peers = ()
 
         download_stream.sync_count = upload_stream.sync_count = current_s.sync_count = 0
-        manager.pageable_bytes = 64
+        pin.allow_pin = False
         pg_out = torch.zeros(8, dtype=torch.float32)
-        shared.alltoall([shared_fake_cuda(pg_out)], [shared_fake_cuda(a2a_src)], manager)
+        shared.alltoall([shared_fake_cuda(pg_out)], [shared_fake_cuda(a2a_src)])
         assert (download_stream.sync_count, upload_stream.sync_count, current_s.sync_count) == (0, 0, 1)
         assert torch.equal(pg_out, a2a_src)
 
@@ -4106,7 +4141,6 @@ def test_alltoall_shared_cuda_mock_stream_syncs(tmp_path):
             shared.alltoall(
                 [shared_fake_cuda(torch.zeros(4)), shared_fake_cuda(torch.zeros(4))],
                 [shared_fake_cuda(torch.ones(4)), shared_fake_cuda(torch.ones(4))],
-                manager,
             )
         assert (download_stream.sync_count, upload_stream.sync_count, current_s.sync_count) == (0, 0, 0)
         assert shared.broken
@@ -4317,7 +4351,7 @@ def test_p2p_gloo_and_shared(tmp_path):
 
 
 def _make_mock_cuda_p2p_env(group, patch):
-    from contextlib import nullcontext
+    from contextlib import contextmanager, nullcontext
 
     recorded_events: list[object] = []
     stream_syncs: list[int] = []
@@ -4326,6 +4360,19 @@ def _make_mock_cuda_p2p_env(group, patch):
     state: dict[str, object] = {"fail_send": False, "fail_sync": False, "block_gate": None, "entered": 0, "target": 1}
     gate_lock = threading.Lock()
     entered_event = threading.Event()
+    local_device = threading.local()
+
+    @contextmanager
+    def track_cuda_device(dev: object):
+        stack = getattr(local_device, "stack", None)
+        if stack is None:
+            stack = []
+            local_device.stack = stack
+        stack.append(dev)
+        try:
+            yield
+        finally:
+            stack.pop()
 
     class DummyEvent:
         def __init__(self) -> None:
@@ -4396,17 +4443,25 @@ def _make_mock_cuda_p2p_env(group, patch):
         def __init__(self) -> None:
             self.register_calls = 0
             self.unregister_calls = 0
+            self.register_devices: list[object] = []
+            self.unregister_devices: list[object] = []
+            self.register_error: Exception | None = None
 
         def register(self, _pointer: int, _size: int) -> bool:
+            stack = getattr(local_device, "stack", [])
+            self.register_devices.append(stack[-1] if stack else None)
+            if self.register_error is not None:
+                raise self.register_error
             self.register_calls += 1
             return True
 
         def unregister(self, _pointer: int) -> None:
+            stack = getattr(local_device, "stack", [])
+            self.unregister_devices.append(stack[-1] if stack else None)
             self.unregister_calls += 1
 
     reg = FakePinBackend()
-    manager = PinManager(16 * 1024, backend=reg)
-    patch.setattr(communication, "host_pin_manager", manager)
+    patch.setattr(_host_region, "_DEFAULT_HOST_REGISTRATION", reg)
     patch.setattr(communication, "_validate_tensor", lambda _t: None)
     patch.setattr(group, "size", lambda: 2)
     patch.setattr(group, "rank", lambda: 0)
@@ -4414,13 +4469,16 @@ def _make_mock_cuda_p2p_env(group, patch):
     patch.setattr(group, "_cpu_group", FakeP2PGloo())
     patch.setattr(torch.cuda, "Event", DummyEvent)
     patch.setattr(torch.cuda, "Stream", make_stream)
-    patch.setattr(torch.cuda, "device", lambda _d: nullcontext())
+    patch.setattr(torch.cuda, "is_available", lambda: True)
+    patch.setattr(torch.cuda, "device", track_cuda_device)
     patch.setattr(torch.cuda, "stream", lambda _s: nullcontext())
     patch.setattr(torch.cuda, "current_stream", DummyStream)
-    return reg, manager, recorded_events, stream_syncs, streams, p2p_log, state, entered_event
+    return reg, recorded_events, stream_syncs, streams, p2p_log, state, entered_event
 
 
-def _check_p2p_pool_cap_and_shutdown(group, send_t, state, entered_event, streams, manager, reg) -> None:
+def _check_p2p_pool_cap_and_shutdown(group, send_t, state, entered_event, streams, reg) -> None:
+    before_streams = len(streams)
+    before_worker_unregs = len(reg.unregister_devices)
     cap_gate = threading.Event()
     state.update({"block_gate": cap_gate, "entered": 0, "target": 3})
     cap_works = [group.send([send_t], 1, tag) for tag in (3, 4, 5)]
@@ -4428,7 +4486,9 @@ def _check_p2p_pool_cap_and_shutdown(group, send_t, state, entered_event, stream
     cap_gate.set()
     for work in cap_works:
         assert work.wait()
-    assert len(streams) == 4 and len(group._p2p_pool) == 2
+    assert len(streams) - before_streams == 3 and len(group._p2p_pool) == 2
+    assert len(reg.unregister_devices) == before_worker_unregs + 1
+    assert reg.unregister_devices[-1] == torch.device("cuda", 0)
 
     entered_event.clear()
     shut_gate = threading.Event()
@@ -4441,7 +4501,7 @@ def _check_p2p_pool_cap_and_shutdown(group, send_t, state, entered_event, stream
     shut.join(timeout=5)
     assert not shut.is_alive() and pending.wait()
     assert group._p2p_pool == []
-    assert manager.stats.pinned_bytes == 0 and reg.unregister_calls == reg.register_calls
+    assert reg.unregister_calls == reg.register_calls
 
 
 def test_p2p_cuda_mock_batch_pinning_and_shutdown(single_rank_group):
@@ -4452,7 +4512,7 @@ def test_p2p_cuda_mock_batch_pinning_and_shutdown(single_rank_group):
     assert not getattr(group._get_backend(torch.device("cuda", 0)), "supports_coalescing", False)
 
     with pytest.MonkeyPatch.context() as patch:
-        reg, manager, recorded_events, stream_syncs, streams, p2p_log, state, entered_event = _make_mock_cuda_p2p_env(
+        reg, recorded_events, stream_syncs, streams, p2p_log, state, entered_event = _make_mock_cuda_p2p_env(
             group, patch,
         )
         patch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
@@ -4471,7 +4531,8 @@ def test_p2p_cuda_mock_batch_pinning_and_shutdown(single_rank_group):
         assert w_any.source_rank() == 1
         assert len(streams) == 1 and len(group._p2p_pool) == 1
         assert len({entry[3] for entry in p2p_log}) == 1
-        assert manager.stats.active_leases == 0 and reg.register_calls == 1
+        assert reg.register_calls == 1 and reg.unregister_calls == 0
+        assert reg.register_devices == [torch.device("cuda", 0)]
         assert len(stream_syncs) == 3 and all(ev.synced for ev in recorded_events)
         assert torch.all(recv_t.data.view(torch.uint8) == 42)
         any_bytes = any_t.data.view(torch.uint8)
@@ -4481,16 +4542,29 @@ def test_p2p_cuda_mock_batch_pinning_and_shutdown(single_rank_group):
         state["fail_send"] = True
         with pytest.raises(RuntimeError, match="injected p2p send failure"):
             group.send([send_t], 1, 0).wait()
-        assert len(stream_syncs) == 4 and manager.stats.active_leases == 0 and len(group._p2p_pool) == 1
+        assert len(stream_syncs) == 4 and len(group._p2p_pool) == 1 and reg.unregister_calls == 0
         state["fail_send"] = False
         state["fail_sync"] = True
         with pytest.raises(RuntimeError, match="injected stream synchronize failure"):
             group.send([send_t], 1, 0).wait()
-        assert len(group._p2p_pool) == 0 and manager.stats.active_leases == 0
-        assert manager.stats.pinned_bytes == 0 and reg.unregister_calls == 1
+        assert len(group._p2p_pool) == 0 and reg.unregister_calls == 1
+        assert reg.unregister_devices == [torch.device("cuda", 0)]
         state["fail_sync"] = False
 
-        _check_p2p_pool_cap_and_shutdown(group, send_t, state, entered_event, streams, manager, reg)
+        # Registration refusal falls back pageable; unexpected registration error raises and discards slot.
+        reg.register_error = HostRegistrationRefusedError("registration", 1)
+        group.send([send_t], 1, 0).wait()
+        assert len(group._p2p_pool) == 1
+        reg.register_error = HostRegistrationError("registration", 2)
+        with pytest.raises(HostRegistrationError, match="failed with CUDA/HIP error 2"):
+            group.send([send_t], 1, 0).wait()
+        assert len(group._p2p_pool) == 0
+        reg.register_error = None
+        assert all(dev == torch.device("cuda", 0) for dev in reg.register_devices)
+
+        _check_p2p_pool_cap_and_shutdown(group, send_t, state, entered_event, streams, reg)
+        assert all(dev == torch.device("cuda", 0) for dev in reg.register_devices)
+        assert reg.unregister_devices and all(dev == torch.device("cuda", 0) for dev in reg.unregister_devices)
 
 
 class _FakeIpcRuntime:
@@ -4904,8 +4978,7 @@ def _check_ipc_collectives_on_rank(
     relay,
     rank_local: threading.local,
     rt: _FakeIpcRuntime,
-    manager: object,
-    acquire_calls_ref: list[int],
+    pin_calls_ref: list[int],
 ) -> None:
     rt.bind_rank(rank)
     rank_local.rank = rank
@@ -4916,12 +4989,12 @@ def _check_ipc_collectives_on_rank(
 
     # 1. broadcast & scatter
     bcast = wrap(torch.arange(64, dtype=torch.int64) if rank == 0 else torch.zeros(64, dtype=torch.int64))
-    relay.broadcast(bcast, root=0, manager=manager)
+    relay.broadcast(bcast, root=0)
     assert torch.equal(bcast.data, torch.arange(64, dtype=torch.int64))
 
     sc_srcs = [wrap(torch.full((16,), float(r + 10))) for r in range(world_size)]
     sc_out = wrap(torch.zeros(16))
-    relay.scatter(sc_srcs, sc_out, root=0, manager=manager)
+    relay.scatter(sc_srcs, sc_out, root=0)
     torch.testing.assert_close(sc_out.data, torch.full((16,), float(rank + 10)))
 
     # 2. allgather & coalesced allgather
@@ -4930,8 +5003,8 @@ def _check_ipc_collectives_on_rank(
         [wrap(torch.zeros(16)) for _ in range(world_size)],
         [wrap(torch.zeros(8)) for _ in range(world_size)],
     ]
-    relay.allgather(ag_in[:1], ag_outs[:1], manager)
-    relay.allgather(ag_in, ag_outs, manager)
+    relay.allgather(ag_in[:1], ag_outs[:1])
+    relay.allgather(ag_in, ag_outs)
     for r in range(world_size):
         torch.testing.assert_close(ag_outs[0][r].data, torch.full((16,), float(r + 1)))
         torch.testing.assert_close(ag_outs[1][r].data, torch.full((8,), float(r + 2)))
@@ -4948,13 +5021,13 @@ def _check_ipc_collectives_on_rank(
     relay._allreduce_reduce_scatter = spy_rs
     for numel in (32, 132 * 1024):
         ar = wrap(torch.full((numel,), float(rank + 1), dtype=torch.bfloat16))
-        relay.allreduce([ar], manager)
+        relay.allreduce([ar])
         expected_sum = float(sum(r + 1 for r in range(world_size)))
         torch.testing.assert_close(ar.data, torch.full((numel,), expected_sum, dtype=torch.bfloat16))
     assert rs_calls == (1 if world_size == 4 else 0)
 
     ar_c = [wrap(torch.full((12,), float(rank + 1))), wrap(torch.full((6,), float(rank + 2)))]
-    relay.allreduce(ar_c, manager)
+    relay.allreduce(ar_c)
     torch.testing.assert_close(ar_c[0].data, torch.full((12,), float(sum(r + 1 for r in range(world_size)))))
     torch.testing.assert_close(ar_c[1].data, torch.full((6,), float(sum(r + 2 for r in range(world_size)))))
 
@@ -4964,27 +5037,27 @@ def _check_ipc_collectives_on_rank(
     ]
     rs_srcs2 = [wrap(torch.full((16,), float(rank + o + 1))) for o in range(world_size)]
     rs_outs = [wrap(torch.zeros(32, dtype=torch.float16)), wrap(torch.zeros(16))]
-    relay.reduce_scatter(rs_outs[:1], [rs_srcs], manager)
+    relay.reduce_scatter(rs_outs[:1], [rs_srcs])
     rs_expected = float(sum((r + 1) * (rank + 1) for r in range(world_size)))
     torch.testing.assert_close(rs_outs[0].data, torch.full((32,), rs_expected, dtype=torch.float16))
-    relay.reduce_scatter(rs_outs, [rs_srcs, rs_srcs2], manager)
+    relay.reduce_scatter(rs_outs, [rs_srcs, rs_srcs2])
     torch.testing.assert_close(
         rs_outs[1].data, torch.full((16,), float(sum(r + rank + 1 for r in range(world_size)))),
     )
     assert torch.all(relay.buffer == 0)
 
     # 5. alltoall (equal + unequal splits): size exchange touches host buffer while payload uses IPC.
-    _check_ipc_alltoall_on_rank(rank, world_size, relay, manager, wrap)
-    assert relay.ipc_active and acquire_calls_ref[0] == 0
+    _check_ipc_alltoall_on_rank(rank, world_size, relay, wrap)
+    assert relay.ipc_active and pin_calls_ref[0] == 0
     relay.close()
 
 
 def _check_ipc_alltoall_on_rank(
-    rank: int, world_size: int, relay, manager: object, wrap: Callable[[torch.Tensor], _FakeIpcTensor],
+    rank: int, world_size: int, relay, wrap: Callable[[torch.Tensor], _FakeIpcTensor],
 ) -> None:
     eq_ins = [wrap(torch.full((8,), float(rank * 10 + dst))) for dst in range(world_size)]
     eq_outs = [wrap(torch.zeros(8)) for _ in range(world_size)]
-    relay.alltoall(eq_outs, eq_ins, manager)
+    relay.alltoall(eq_outs, eq_ins)
     for src in range(world_size):
         torch.testing.assert_close(eq_outs[src].data, torch.full((8,), float(src * 10 + rank)))
 
@@ -4992,34 +5065,35 @@ def _check_ipc_alltoall_on_rank(
         wrap(torch.full((rank + dst + 1,), rank * 10 + dst, dtype=torch.int64)) for dst in range(world_size)
     ]
     un_outs = [wrap(torch.zeros(src + rank + 1, dtype=torch.int64)) for src in range(world_size)]
-    relay.alltoall(un_outs, un_ins, manager)
+    relay.alltoall(un_outs, un_ins)
     for src in range(world_size):
         assert torch.equal(un_outs[src].data, torch.full((src + rank + 1,), src * 10 + rank, dtype=torch.int64))
 
 
 @pytest.mark.parametrize("world_size", [2, 4])
 def test_ipc_collectives_mocked_multi_rank(tmp_path, world_size):
-    from contextlib import contextmanager
-
     rt = _FakeIpcRuntime(world_size=world_size)
-    acquire_calls = [0]
+    pin_calls = [0]
 
-    class CountingManager:
-        @contextmanager
-        def acquire(self, _tensors: object):
-            acquire_calls[0] += 1
-            yield
+    class CountingPinBackend:
+        def register(self, pointer: int, size: int) -> bool:
+            del pointer, size
+            pin_calls[0] += 1
+            return True
 
-    manager = CountingManager()
+        def unregister(self, pointer: int) -> None:
+            del pointer
+
     with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(_host_region, "_DEFAULT_HOST_REGISTRATION", CountingPinBackend())
         relays, rank_local = _make_ipc_collective_env(world_size, world_size * 3 * 128 * 1024, rt, tmp_path, patch)
         _run_threaded(
             world_size,
             lambda rank: _check_ipc_collectives_on_rank(
-                rank, world_size, relays[rank], rank_local, rt, manager, acquire_calls,
+                rank, world_size, relays[rank], rank_local, rt, pin_calls,
             ),
         )
-        assert acquire_calls[0] == 0
+        assert pin_calls[0] == 0
         for r in range(world_size):
             r_events = [op for rr, op, _ in rt.events if rr == r]
             close_positions = [i for i, op in enumerate(r_events) if op == "close"]
@@ -5305,40 +5379,35 @@ def test_ipc_slot_view_validation():
 
 
 def test_ipc_device_mismatch_and_switch(tmp_path):
-    from contextlib import nullcontext
-
-    class NoPinManager:
-        def acquire(self, _tensors: object):
-            return nullcontext()
-
     rt = _FakeIpcRuntime()
     rt.bus_ids = {0: "0000:01:00.0", 1: "0000:01:00.0"}
     with pytest.MonkeyPatch.context() as patch:
         relays, rank_local = _make_ipc_collective_env(2, 4096, rt, tmp_path, patch)
+        patch.setattr(_host_region, "_DEFAULT_HOST_REGISTRATION", _CountingRegistration(allow_register=False))
 
         def dev_worker(rank: int) -> None:
             rank_local.rank = rank
             rt.bind_rank(rank)
             # 1. CPU collective does not initialize IPC.
-            relays[rank].broadcast(torch.full((4,), float(rank + 1)), root=0, manager=NoPinManager())  # type: ignore[arg-type]
+            relays[rank].broadcast(torch.full((4,), float(rank + 1)), root=0)
             assert not relays[rank]._ipc_checked
             # 2. Rank 0 passes cuda:0 while rank 1 passes CPU -> ValueError mismatch without breaking.
             t = _FakeIpcTensor(torch.ones(4), torch.device("cuda", 0)) if rank == 0 else torch.ones(4)
             with pytest.raises(ValueError, match="must match across ranks"):
-                relays[rank].broadcast(t, root=0, manager=NoPinManager())  # type: ignore[arg-type]
+                relays[rank].broadcast(t, root=0)  # type: ignore[arg-type]
             assert not relays[rank].broken and not relays[rank]._ipc_checked
             # 3. Both open IPC on cuda:0.
             c0 = _FakeIpcTensor(torch.full((4,), float(rank + 1)), torch.device("cuda", 0))
-            relays[rank].broadcast(c0, root=0, manager=NoPinManager())  # type: ignore[arg-type]
+            relays[rank].broadcast(c0, root=0)  # type: ignore[arg-type]
             assert relays[rank].ipc_active
             # 4. Single-rank switch (rank 0 cuda:1 vs rank 1 cuda:0) raises ValueError cleanly.
             sw = _FakeIpcTensor(torch.full((4,), float(rank + 5)), torch.device("cuda", 1 if rank == 0 else 0))
             with pytest.raises(ValueError, match="must match across ranks"):
-                relays[rank].broadcast(sw, root=0, manager=NoPinManager())  # type: ignore[arg-type]
+                relays[rank].broadcast(sw, root=0)  # type: ignore[arg-type]
             assert not relays[rank].broken
             # 5. Both ranks switching together to cuda:1 agree cleanly and fall back to host.
             c1 = _FakeIpcTensor(torch.full((4,), float(rank + 5)), torch.device("cuda", 1))
-            relays[rank].broadcast(c1, root=0, manager=NoPinManager())  # type: ignore[arg-type]
+            relays[rank].broadcast(c1, root=0)  # type: ignore[arg-type]
             assert torch.equal(c1.data, torch.full((4,), 5.0))
             relays[rank].close()
 
@@ -5397,7 +5466,6 @@ def _run_ipc_collectives_cuda(rank: int, path: str, tcp_port: int | None) -> Non
     torch.cuda.set_device(device)
     register_relay_backend()
     registration = _CountingRegistration()
-    manager = PinManager(16 * 1024 * 1024, backend=registration)
     pg_kwargs: dict[str, object] = (
         {"init_method": f"tcp://127.0.0.1:{tcp_port}"}
         if tcp_port is not None
@@ -5421,7 +5489,7 @@ def _run_ipc_collectives_cuda(rank: int, path: str, tcp_port: int | None) -> Non
     handler = CaptureHandler(level=logging.WARNING)
     _relay_ipc.logger.addHandler(handler)
     with pytest.MonkeyPatch.context() as patch:
-        patch.setattr(communication, "host_pin_manager", manager)
+        patch.setattr(_host_region, "_DEFAULT_HOST_REGISTRATION", registration)
         try:
             _exercise_ipc_cuda_collectives(rank, device, shared, registration)
             if tcp_port is not None and rank == 1:
@@ -5431,8 +5499,137 @@ def _run_ipc_collectives_cuda(rank: int, path: str, tcp_port: int | None) -> Non
                 dist.destroy_process_group()
             finally:
                 _relay_ipc.logger.removeHandler(handler)
-            manager.clear()
+    assert not registration.active_pins
+    assert host_pin_manager.stats.pinned_bytes == 0
     assert not any("Skipping CUDA/HIP IPC buffer free" in msg for msg in warnings)
+
+
+def test_relay_shutdown_retains_on_unregister_error_and_closes_all_buffers(tmp_path, monkeypatch):
+    def _stub_pool_stream() -> torch.cuda.Stream:
+        # PinnedHostBuffer owns CUDA registration scoping directly; shutdown only needs a typed slot entry.
+        return cast(torch.cuda.Stream, SimpleNamespace(device=torch.device("cpu")))
+
+    class _UnregisterBackend(RuntimeHostRegistration):
+        def __init__(self, *, fail_error: BaseException | None = None) -> None:
+            self.fail_error = fail_error
+            self.unregisters = 0
+
+        def register(self, _pointer: int, _size: int) -> bool:
+            return True
+
+        def unregister(self, _pointer: int) -> None:
+            self.unregisters += 1
+            if self.fail_error is not None:
+                raise self.fail_error
+
+    register_relay_backend()
+    with _host_region._RETAINED_STORAGES_LOCK:
+        before_keys = set(_host_region._RETAINED_STORAGES)
+
+    fail_backend = _UnregisterBackend(fail_error=HostRegistrationError("unregistration", 700))
+    ok_backend = _UnregisterBackend()
+    monkeypatch.setattr(_host_region, "_DEFAULT_HOST_REGISTRATION", fail_backend)
+    try:
+        # 1. Gloo + P2P unregister failure retains storage and still completes super().shutdown() & producer cleanup.
+        g_err = communication._RelayProcessGroup(
+            dist.FileStore(str(tmp_path / "shutdown-err"), 1),
+            0,
+            1,
+            timedelta(seconds=5),
+            RelayOptions(transport="gloo", staging_bytes=256),
+        )
+        g_err._staging_buffer = torch.empty(256, dtype=torch.uint8)
+        g_err._staging_pin = _host_region.PinnedHostBuffer(g_err._staging_buffer)
+        p2p_err = _host_region.PinnedHostBuffer(torch.empty(256, dtype=torch.uint8))
+        assert g_err._staging_pin.ensure_pinned() and p2p_err.ensure_pinned()
+        g_err._p2p_pool.append((p2p_err, _stub_pool_stream()))
+        g_err.shutdown()
+        assert g_err._closed and g_err._staging_pin is None and g_err._foreground_producer is None
+        with _host_region._RETAINED_STORAGES_LOCK:
+            assert len(set(_host_region._RETAINED_STORAGES) - before_keys) == 2
+
+        # 2. Interrupt on one pooled buffer still closes remaining buffers and cleans up shutdown state.
+        kb_backend = _UnregisterBackend(fail_error=KeyboardInterrupt("injected shutdown interrupt"))
+        g_kb = communication._RelayProcessGroup(
+            dist.FileStore(str(tmp_path / "shutdown-kb"), 1),
+            0,
+            1,
+            timedelta(seconds=5),
+            RelayOptions(transport="gloo", staging_bytes=256),
+        )
+        b_kb = _host_region.PinnedHostBuffer(torch.empty(256, dtype=torch.uint8), backend=kb_backend)
+        b_ok = _host_region.PinnedHostBuffer(torch.empty(256, dtype=torch.uint8), backend=ok_backend)
+        stg_ok = _host_region.PinnedHostBuffer(torch.empty(256, dtype=torch.uint8), backend=ok_backend)
+        assert b_kb.ensure_pinned() and b_ok.ensure_pinned() and stg_ok.ensure_pinned()
+        g_kb._staging_pin = stg_ok
+        g_kb._p2p_pool.extend([(b_kb, _stub_pool_stream()), (b_ok, _stub_pool_stream())])
+        with pytest.raises(KeyboardInterrupt, match="injected shutdown interrupt"):
+            g_kb.shutdown()
+        assert not b_ok.pinned and not stg_ok.pinned and ok_backend.unregisters == 2
+        assert g_kb._staging_pin is None and g_kb._foreground_producer is None
+
+        # 3. SharedRelay.close() unregister failure retains shared storage and completes shutdown.
+        g_shared = communication._RelayProcessGroup(
+            dist.FileStore(str(tmp_path / "shutdown-shared"), 1),
+            0,
+            1,
+            timedelta(seconds=5),
+            RelayOptions(transport="shared", staging_bytes=4096),
+        )
+        assert g_shared._shared is not None and g_shared._shared._buffer_pin.ensure_pinned()
+        g_shared.shutdown()
+        assert g_shared._shared is None and g_shared._foreground_producer is None
+        with _host_region._RETAINED_STORAGES_LOCK:
+            assert len(set(_host_region._RETAINED_STORAGES) - before_keys) == 3
+    finally:
+        with _host_region._RETAINED_STORAGES_LOCK:
+            for key in set(_host_region._RETAINED_STORAGES) - before_keys:
+                _host_region._RETAINED_STORAGES.pop(key, None)
+
+
+def test_relay_shutdown_cuda1_unregisters_under_registered_device(tmp_path, monkeypatch):
+    from contextlib import contextmanager
+
+    active_devices: list[object] = []
+
+    @contextmanager
+    def track_device(device: object):
+        active_devices.append(device)
+        try:
+            yield
+        finally:
+            active_devices.pop()
+
+    class _DeviceUnregisterBackend(RuntimeHostRegistration):
+        def __init__(self) -> None:
+            self.unregister_devices: list[object] = []
+
+        def register(self, _pointer: int, _size: int) -> bool:
+            return True
+
+        def unregister(self, _pointer: int) -> None:
+            self.unregister_devices.append(active_devices[-1] if active_devices else None)
+
+    register_relay_backend()
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "device", track_device)
+    cuda_backend = _DeviceUnregisterBackend()
+    g_cuda1 = communication._RelayProcessGroup(
+        dist.FileStore(str(tmp_path / "shutdown-cuda1"), 1),
+        0,
+        1,
+        timedelta(seconds=5),
+        RelayOptions(transport="gloo", staging_bytes=256),
+    )
+    cuda_dev = torch.device("cuda", 1)
+    g_cuda1._staging_buffer = torch.empty(256, dtype=torch.uint8)
+    g_cuda1._staging_pin = _host_region.PinnedHostBuffer(g_cuda1._staging_buffer, backend=cuda_backend)
+    p2p_cuda1 = _host_region.PinnedHostBuffer(torch.empty(256, dtype=torch.uint8), backend=cuda_backend)
+    assert g_cuda1._staging_pin.ensure_pinned(cuda_dev) and p2p_cuda1.ensure_pinned(cuda_dev)
+    # PinnedHostBuffer owns registration scoping; pass a lightweight stream stub carrying .device.
+    g_cuda1._p2p_pool.append((p2p_cuda1, cast(torch.cuda.Stream, SimpleNamespace(device=cuda_dev))))
+    g_cuda1.shutdown()
+    assert cuda_backend.unregister_devices == [cuda_dev, cuda_dev]
 
 
 @CUDA

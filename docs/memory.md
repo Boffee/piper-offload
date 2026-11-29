@@ -38,8 +38,10 @@ Cgroup discovery assumes `/sys/fs/cgroup`; set explicit budgets on hosts with a
 custom mount. If memory discovery fails, defaults fall back to zero with a
 warning. Configuration does not initialize CUDA.
 
-Set `max_pinned_bytes` to `0` to disable registrations and the bounce ring, or
-`None` to register up to available CUDA/HIP runtime capacity. Reducing
+Set `max_pinned_bytes` to `0` to disable `host_pin_manager` registrations and the
+bounce ring (`piper_relay` and `piper_parallel` staging buffers register directly
+outside this budget), or `None` to register up to available CUDA/HIP runtime
+capacity. Reducing
 `max_pinned_bytes` evicts idle registrations immediately (demoting eligible
 Tier 2a checkpoint copies into Tier 2b when `max_private_bytes` allows); active
 leases remain pinned until those leases close.
@@ -55,7 +57,7 @@ to request registration. Piper's built-in runtimes choose as follows:
 
 | Transfer | Requests new registration |
 |---|---|
-| Streamed or partially cached offloaded units, experimental host relay | Yes: the transfer repeats |
+| Streamed or partially cached offloaded units | Yes: the transfer repeats |
 | `ExpertSlabPool` misses and `prefetch()` with `bypass=False` ([streaming](streaming.md#stream-keyed-slabs-expertslabpool)) | Yes: slots may evict and reload under shared pressure |
 | `ExpertSlabPool` misses and `prefetch()` with `bypass=True` | No: pageable lease |
 | Resident remainder and all-resident preloaded units (without a shared `VramBudget`) | No: pageable lease |
@@ -189,8 +191,12 @@ bounded streaming handle cache (up to 32 idle handles):
    uncached `FileSlice -> CUDA` transfer reads straight from disk through the
    bounce ring to the GPU without leaving extra bytes in host RAM.
 
-Storage without file provenance registers in place so mutable shared relay
-buffers and non-file tensors preserve in-place semantics.
+Storage without file provenance registers in place so non-file CPU tensors
+preserve in-place semantics. (`piper_relay` and `piper_parallel` staging and
+shared host buffers register directly with CUDA/HIP on first accelerator use
+outside `host_pin_manager` budgets and unregister on teardown or slot discard,
+falling back to synchronous pageable copies if registration is unavailable or
+refused.)
 
 ## Custom transfers
 
@@ -256,8 +262,8 @@ affects only that range; later requests still run. Allocation or Direct I/O read
 failures also leave affected storage pageable. Unexpected runtime errors,
 including foreign registrations, propagate as `HostRegistrationError`; errors
 from prior GPU work are not hidden. Failed unregistration of an in-place range,
-Tier 2a slab, or `PinnedBounceRing` detaches the entry or mapping from budget
-accounting and retains the storage or backing mapping safely in process memory
-without further retries.
+Tier 2a slab, `PinnedBounceRing`, or relay/parallel staging buffer detaches the
+entry or mapping from active ownership and retains the storage or backing mapping
+safely in process memory without further retries.
 
 [Back to the README](../README.md)
