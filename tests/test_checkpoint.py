@@ -519,7 +519,8 @@ def test_manifest_read_bytes_and_read_tensor_enforce_max_bytes_upfront(
         raise AssertionError("buffered I/O must not be invoked when max_bytes is exceeded")
 
     with monkeypatch.context() as patch:
-        patch.setattr(file_tensor_module, "read_file_slice_buffered", fail_io)
+        patch.setattr(file_tensor_module, "open_verified_file_ref", fail_io)
+        patch.setattr(file_tensor_module, "_read_opened_exact", fail_io)
         with pytest.raises(ValueError, match="exceeding max_bytes=95"):
             manifest.read_bytes("block.0.weight", max_bytes=95)
         with pytest.raises(ValueError, match="exceeding max_bytes=0"):
@@ -832,3 +833,30 @@ def test_manifest_sharded_supports_hf_hub_snapshot_symlink_layout(tmp_path: Path
         blob_s1.resolve(): {"format": "pt", "shard": "1"},
         blob_s2.resolve(): {"format": "pt", "shard": "2"},
     }
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX mkfifo required")
+def test_manifest_rejects_posix_fifo_without_blocking(tmp_path: Path) -> None:
+    fifo_ckpt = tmp_path / "model.safetensors"
+    fifo_idx = tmp_path / "model.safetensors.index.json"
+    fifo_gguf = tmp_path / "model.gguf"
+    os.mkfifo(fifo_ckpt)
+    os.mkfifo(fifo_idx)
+    os.mkfifo(fifo_gguf)
+
+    for p in (fifo_ckpt, fifo_idx, fifo_gguf):
+        with pytest.raises(CheckpointError, match="not a regular file"):
+            CheckpointManifest.open(p)
+
+    # Sharded index with a shard (and symlinked shard) pointing to a FIFO rejects immediately.
+    shard_fifo = tmp_path / "shard_fifo.safetensors"
+    os.mkfifo(shard_fifo)
+    shard_link = tmp_path / "linked_fifo.safetensors"
+    shard_link.symlink_to(shard_fifo)
+    idx = tmp_path / "sharded.index.json"
+    _write_index(idx, {"w": "shard_fifo.safetensors"})
+    with pytest.raises(CheckpointError, match="not a regular file"):
+        CheckpointManifest.open(idx)
+    _write_index(idx, {"w": "linked_fifo.safetensors"})
+    with pytest.raises(CheckpointError, match="not a regular file"):
+        CheckpointManifest.open(idx)

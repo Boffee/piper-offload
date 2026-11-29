@@ -24,6 +24,7 @@ import piper_offload._host_memory_linux as linux_memory
 import piper_offload._host_memory_windows as windows_memory
 import piper_offload._host_region as host_region_mod
 import piper_offload._host_registration as registration_module
+import piper_offload.file_tensor as file_tensor_module
 import piper_offload.pin_manager as pin_module
 from piper_offload import MappedCheckpoint, PinManager, file_slice, host_pin_manager
 from piper_offload._bounce_ring import _RingState
@@ -3536,13 +3537,14 @@ def _file_tensor_transfer_cpu(manager: PinManager, ft: FileTensor) -> torch.Tens
 
 def _install_buffered_spy(monkeypatch: pytest.MonkeyPatch) -> list[tuple[int, int]]:
     calls: list[tuple[int, int]] = []
-    orig_buffered = pin_module.read_file_slice_buffered
+    orig_read = file_tensor_module._read_opened_exact
 
-    def spy_buffered(source: FileSlice, destination: memoryview, **kwargs):
-        calls.append((source.offset, source.length))
-        return orig_buffered(source, destination, **kwargs)
+    def spy_read(handle, file_offset: int, target: memoryview) -> None:
+        calls.append((file_offset, len(target)))
+        orig_read(handle, file_offset, target)
 
-    monkeypatch.setattr(pin_module, "read_file_slice_buffered", spy_buffered)
+    monkeypatch.setattr(file_tensor_module, "_read_opened_exact", spy_read)
+    monkeypatch.setattr(pin_module, "_read_opened_exact", spy_read)
     return calls
 
 
@@ -3794,7 +3796,10 @@ def test_file_tensor_empty_is_noop_without_io_or_slab(
     def unexpected_io(*_args, **_kwargs):
         raise AssertionError("Empty FileTensor must not perform file I/O")
 
-    monkeypatch.setattr(pin_module, "read_file_slice_buffered", unexpected_io)
+    monkeypatch.setattr(file_tensor_module, "open_verified_file_ref", unexpected_io)
+    monkeypatch.setattr(file_tensor_module, "_read_opened_exact", unexpected_io)
+    monkeypatch.setattr(pin_module, "open_verified_file_ref", unexpected_io)
+    monkeypatch.setattr(pin_module, "_read_opened_exact", unexpected_io)
     monkeypatch.setattr(DirectFileReader, "read_into", unexpected_io)
     monkeypatch.setattr(DirectFileReader, "read_aligned", unexpected_io)
 
@@ -3991,13 +3996,21 @@ def test_file_tensor_cuda_short_read_after_queued_bounce_chunks_recovers(
                 raise OSError(f"injected short payload read at offset {aligned_offset}")
         return orig_read_aligned(self, file, aligned_offset, aligned_length, min_required_bytes, dst)
 
+    stream = torch.cuda.Stream()
+    delay_a = torch.randn((512, 512), device="cuda", dtype=torch.float32)
+    delay_b = torch.randn((512, 512), device="cuda", dtype=torch.float32)
     try:
         dst = torch.zeros_like(expected, device="cuda")
-        with monkeypatch.context() as patch:
-            patch.setattr(DirectFileReader, "read_aligned", fail_on_later_chunk)
-            with pytest.raises(OSError, match="injected short payload read"):
-                manager.transfer(dst, ft, non_blocking=True)
-        # Chunk 0 queued DMA and was synchronized on failure; bounce ring has 0 active users and stays healthy.
+        torch.cuda.synchronize()
+        with torch.cuda.stream(stream):
+            for _ in range(4):
+                delay_a = delay_a @ delay_b
+            with monkeypatch.context() as patch:
+                patch.setattr(DirectFileReader, "read_aligned", fail_on_later_chunk)
+                with pytest.raises(OSError, match="injected short payload read"):
+                    manager.transfer(dst, ft, non_blocking=True)
+        # Chunk 0 queued DMA on delayed stream and finished syncing before raising -> chunk 0 bytes landed.
+        torch.testing.assert_close(dst[: 64 * 1024].cpu(), expected[: 64 * 1024], rtol=0, atol=0)
         assert chunk_calls >= 2
         assert manager._bounce_users == 0
         ring = manager._resources.bounce_ring
@@ -4037,12 +4050,12 @@ def test_file_tensor_cuda_tier2a_and_tier2b_leased_transfers(
     try:
         dst = torch.empty_like(expected, device="cuda")
         dst_flat = torch.empty(expected.numel(), dtype=torch.float32, device="cuda")
-        # Tier 2a leased async transfer (both exact leased ft and reshaped sibling over same slice).
+        # Tier 2a leased async transfer synchronizes BEFORE exiting its PinLease.
         with torch.cuda.stream(stream), mgr.acquire([ft]) as lease:
             assert lease.registered_bytes == ft.nbytes
             mgr.transfer(dst, ft, non_blocking=True)
             mgr.transfer(dst_flat, ft_reshaped, non_blocking=True)
-        stream.synchronize()
+            stream.synchronize()
         torch.testing.assert_close(dst.cpu(), expected, rtol=0, atol=0)
         torch.testing.assert_close(dst_flat.cpu(), expected.reshape(-1), rtol=0, atol=0)
 
@@ -4058,7 +4071,7 @@ def test_file_tensor_cuda_tier2a_and_tier2b_leased_transfers(
         with torch.cuda.stream(stream), mgr.acquire([ft], pin=False) as lease_2b:
             assert (lease_2b.registered_bytes, lease_2b.pageable_bytes) == (0, ft.nbytes)
             mgr.transfer(dst, ft, non_blocking=True)
-        stream.synchronize()
+            stream.synchronize()
         torch.testing.assert_close(dst.cpu(), expected, rtol=0, atol=0)
         assert buffered_calls == []
     finally:
@@ -4067,4 +4080,161 @@ def test_file_tensor_cuda_tier2a_and_tier2b_leased_transfers(
     assert mgr.stats.private_copy_bytes == 0
 
 
+@CUDA
+def test_file_tensor_paused_sync_transfer_does_not_authorize_unleased_async_cuda(
+    tmp_path: Path,
+) -> None:
+    expected = torch.arange(2 * PAGE // 4, dtype=torch.float32)
+    ft1, _ = _make_file_tensor(tmp_path, expected, "sync_auth_guard")
+    ft2 = FileTensor(ft1.slice, ft1.dtype, ft1.shape)
 
+    manager = PinManager(4 * PAGE, max_private_bytes=0, slab_bytes=2 * PAGE)
+    sync_dst = torch.zeros_like(expected)
+    cuda_dst = torch.empty_like(expected, device="cuda")
+    try:
+        with manager.acquire([ft1], pin=True):
+            pass
+
+        thread, release_copy, errors = _start_paused_sync_transfer(manager, ft1, sync_dst)
+        try:
+            # Active transient sync hold increments reg.leases but NOT reg.pin_leases.
+            with pytest.raises(RuntimeError, match="outside a lease"):
+                manager.transfer(cuda_dst, ft2, non_blocking=True)
+        finally:
+            release_copy.set()
+            thread.join(timeout=5.0)
+            assert not thread.is_alive()
+        assert not errors
+        torch.testing.assert_close(sync_dst, expected, rtol=0, atol=0)
+    finally:
+        manager.clear()
+
+
+def _demote_file_tensor_to_tier2b(manager: PinManager, ft: FileTensor, tmp_path: Path) -> None:
+    evictor, _ = _make_file_tensor(tmp_path, torch.arange(2 * PAGE // 4, dtype=torch.float32) + 10.0, "tier2b_evictor")
+    with manager.acquire([ft], pin=True):
+        pass
+    with manager.acquire([evictor], pin=True):
+        pass
+
+
+def test_file_tensor_tier2b_new_owner_revives_retired_private_copy_during_sync_transfer(
+    backend: FakeBackend,
+    direct_reads: list[tuple[int, int]],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    expected = torch.arange(2 * PAGE // 4, dtype=torch.float32)
+    ft1: FileTensor | None
+    ft1, _ = _make_file_tensor(tmp_path, expected, "tier2b_revive")
+    ft2 = FileTensor(ft1.slice, ft1.dtype, ft1.shape)
+    ft3: FileTensor | None = FileTensor(ft1.slice, ft1.dtype, ft1.shape)
+    file_key = (ft1.file_ref, ft1.slice.offset, ft1.slice.length)
+
+    manager = PinManager(2 * PAGE, max_private_bytes=4 * PAGE, slab_bytes=2 * PAGE, backend=backend)
+    buffered_calls = _install_buffered_spy(monkeypatch)
+    real_dst = torch.zeros_like(expected)
+    lease3: PinLease | None = None
+    try:
+        _demote_file_tensor_to_tier2b(manager, ft1, tmp_path)
+        assert file_key not in manager._registrations and manager.stats.private_copy_bytes == 2 * PAGE
+
+        direct_reads.clear()
+        buffered_calls.clear()
+        thread, release_copy, transfer_errors = _start_paused_sync_transfer(manager, ft2, real_dst)
+        try:
+            ft1_ref = weakref.ref(ft1)
+            ft1 = None
+            gc.collect()
+            assert ft1_ref() is None and manager._private_copies[file_key].retired
+
+            assert ft3 is not None
+            lease3 = manager.acquire([ft3], pin=False)
+            assert lease3.pageable_bytes == 2 * PAGE and not manager._private_copies[file_key].retired
+        finally:
+            release_copy.set()
+            thread.join(timeout=5.0)
+            assert not thread.is_alive()
+
+        assert not transfer_errors
+        torch.testing.assert_close(real_dst, expected, rtol=0, atol=0)
+        assert lease3 is not None
+        lease3.close()
+        lease3 = None
+
+        # Tier 2b copy stays warm and serves ft3 without hitting disk.
+        assert file_key in manager._private_copies and manager.stats.private_copy_bytes == 2 * PAGE
+        torch.testing.assert_close(_file_tensor_transfer_cpu(manager, ft3), expected, rtol=0, atol=0)
+        assert direct_reads == [] and buffered_calls == []
+
+        ft3_ref = weakref.ref(ft3)
+        ft3 = None
+        gc.collect()
+        assert ft3_ref() is None and file_key not in manager._private_copies and manager.stats.private_copy_bytes == 0
+    finally:
+        if lease3 is not None:
+            lease3.close()
+        manager.clear()
+    assert backend.registered == {}
+
+
+@CUDA
+def test_file_tensor_cuda_buffered_fallback_verify_chunked_and_staging_lifetime(
+    tmp_path: Path,
+) -> None:
+    # 1. Tampered huge FileTensor fails verify_fd BEFORE allocating staging buffer.
+    tiny = tmp_path / "tampered_huge.bin"
+    tiny.write_bytes(b"ABCD")
+    st = tiny.stat()
+    huge_ref = FileRef(
+        path=tiny,
+        dev=st.st_dev,
+        ino=st.st_ino,
+        size=1 << 40,
+        mtime_ns=st.st_mtime_ns,
+        ctime_ns=st.st_ctime_ns,
+    )
+    huge_ft = FileTensor(FileSlice(huge_ref, 0, 1 << 40), torch.uint8, (1 << 40,))
+    pm = PinManager(0, max_private_bytes=0, bounce_slots=0)
+    try:
+        with pytest.raises(OSError, match="size 4 !="):
+            pm.transfer(torch.empty((1,), dtype=torch.uint8, device="cuda"), huge_ft, non_blocking=False)
+
+        # 2. Asynchronous buffered fallback preserves staging until stream event completes & reap/clear runs.
+        nbytes = 5 * 1024 * 1024 + 7  # 2 chunks (<= 8 MiB) runs sync-free under set_sync_debug_mode("error")
+        payload_5m = torch.frombuffer(bytearray(random.Random(101).randbytes(nbytes)), dtype=torch.uint8).clone()
+        ft_5m, _ = _make_file_tensor(tmp_path, payload_5m, "fb_5m", offset_pad=13)
+        dst_5m = torch.empty_like(payload_5m, device="cuda")
+
+        stream = torch.cuda.Stream()
+        delay_a = torch.randn((1024, 1024), device="cuda", dtype=torch.float32)
+        delay_b = torch.randn((1024, 1024), device="cuda", dtype=torch.float32)
+        prev_mode = torch.cuda.get_sync_debug_mode()
+        torch.cuda.synchronize()
+        try:
+            torch.cuda.set_sync_debug_mode("error")
+            with torch.cuda.stream(stream):
+                for _ in range(8):
+                    delay_a = delay_a @ delay_b
+                pm.transfer(dst_5m, ft_5m, non_blocking=True)
+                assert 1 <= len(pm._resources.pending_staging) <= 2
+        finally:
+            torch.cuda.set_sync_debug_mode(prev_mode)
+        stream.synchronize()
+        torch.testing.assert_close(dst_5m.cpu(), payload_5m, rtol=0, atol=0)
+        with pm._lock:
+            pm._reap_completed_staging_locked()
+        assert not pm._resources.pending_staging
+
+        # 3. > 8 MiB (3 chunks) exercises sliding-window chunk reuse + clear() drain.
+        nbytes_9m = 9 * 1024 * 1024 + 5
+        payload_9m = torch.frombuffer(bytearray(random.Random(202).randbytes(nbytes_9m)), dtype=torch.uint8).clone()
+        ft_9m, _ = _make_file_tensor(tmp_path, payload_9m, "fb_9m", offset_pad=3)
+        dst_9m = torch.empty_like(payload_9m, device="cuda")
+        with torch.cuda.stream(stream):
+            pm.transfer(dst_9m, ft_9m, non_blocking=True)
+        assert len(pm._resources.pending_staging) <= 2
+    finally:
+        pm.clear()
+    assert not pm._resources.pending_staging
+    torch.testing.assert_close(dst_9m.cpu(), payload_9m, rtol=0, atol=0)

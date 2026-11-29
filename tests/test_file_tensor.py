@@ -89,13 +89,24 @@ class TestFileRef:
         with pytest.raises(OSError, match="st_ino == 0"):
             FileRef(path=path.resolve(), dev=7, ino=0, size=4, mtime_ns=123456789)
 
-    def test_validates_constructor_and_fd_arguments(self, tmp_path: Path) -> None:
+    def test_validates_constructor_and_fd_arguments(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         path = tmp_path / "ok.bin"
         path.write_bytes(b"1234")
         ref = _capture_ref(path)
 
+        monkeypatch.chdir(tmp_path)
+        rel_ref = FileRef(path=Path("ok.bin"), dev=ref.dev, ino=ref.ino, size=ref.size, mtime_ns=ref.mtime_ns)
+        assert rel_ref.path == path.resolve()
+        assert rel_ref.path.is_absolute()
+
         with pytest.raises(TypeError, match="Path"):
             FileRef(path=str(path), dev=1, ino=1, size=4, mtime_ns=1)  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="FileRef.dev"):
+            FileRef(path=path, dev=-1, ino=1, size=4, mtime_ns=1)
+        with pytest.raises(ValueError, match="FileRef.ino"):
+            FileRef(path=path, dev=1, ino=-1, size=4, mtime_ns=1)
         with pytest.raises(ValueError, match="FileRef.size"):
             FileRef(path=path, dev=1, ino=1, size=-1, mtime_ns=1)
         with pytest.raises(TypeError, match="FileRef.dev"):
@@ -205,7 +216,11 @@ class TestFileTensor:
         assert ft_scalar.numel == 1
         assert ft_scalar.nbytes == 4
         assert torch.equal(ft_scalar.read_cpu(), scalar_val)
-        assert ft_scalar.read_bytes() == bytes(memoryview(bytearray(scalar_val.untyped_storage()))[:4])
+        assert ft_scalar.read_bytes(max_bytes=4) == bytes(memoryview(bytearray(scalar_val.untyped_storage()))[:4])
+        with pytest.raises(TypeError):
+            ft_scalar.read_bytes()  # type: ignore[call-arg]
+        with pytest.raises(ValueError, match="max_bytes"):
+            ft_scalar.read_bytes(max_bytes=None)  # type: ignore[arg-type]
         assert ft_scalar.reshape((1, 1)).shape == (1, 1)
         assert ft_scalar.reshape((-1,)).shape == (1,)
         assert ft_scalar.reshape(()) == ft_scalar
@@ -297,7 +312,7 @@ class TestFileTensor:
         # Verify actual reads match torch slicing/reshaping bit-for-bit.
         assert torch.equal(r1.read_cpu(), src.reshape(2, 12, 3))
         assert torch.equal(mid.read_cpu(), src[2:5])
-        assert end_empty.read_bytes() == b""
+        assert end_empty.read_bytes(max_bytes=0) == b""
         assert end_empty.read_cpu().shape == (0, 4, 3)
 
     @pytest.mark.parametrize(
@@ -333,24 +348,62 @@ class TestFileTensor:
         assert out.dtype is dtype
         assert out.shape == shape
         assert bytes(memoryview(bytearray(out.untyped_storage()))[:nbytes]) == raw
-        assert ft.read_bytes() == raw
+        assert ft.read_bytes(max_bytes=nbytes) == raw
         if dtype not in (torch.float8_e4m3fn,):
             assert torch.equal(out.view(torch.uint8), expected.view(torch.uint8))
 
-    def test_max_bytes_enforced_before_allocation_or_open(
+    def test_max_bytes_and_verify_enforced_before_allocation(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         # Huge synthetic FileRef (1 TiB) proves max_bytes rejects before any allocation or open.
         fake_ref = FileRef(path=tmp_path / "does_not_exist.bin", dev=1, ino=42, size=1 << 40, mtime_ns=1)
         huge_ft = FileTensor(FileSlice(fake_ref, 0, 1 << 40), torch.uint8, (1 << 40,))
 
-        monkeypatch.setattr(os, "open", lambda *_, **__: (_ for _ in ()).throw(AssertionError("should not open")))
-        with pytest.raises(ValueError, match="exceeding max_bytes"):
-            huge_ft.read_bytes(max_bytes=1024)
-        with pytest.raises(ValueError, match="exceeding max_bytes"):
-            huge_ft.read_cpu(max_bytes=1024)
-        with pytest.raises(ValueError, match="max_bytes"):
-            huge_ft.read_bytes(max_bytes=-1)
+        with monkeypatch.context() as ctx:
+            ctx.setattr(os, "open", lambda *_, **__: (_ for _ in ()).throw(AssertionError("should not open")))
+            with pytest.raises(ValueError, match="exceeding max_bytes"):
+                huge_ft.read_bytes(max_bytes=1024)
+            with pytest.raises(ValueError, match="exceeding max_bytes"):
+                huge_ft.read_cpu(max_bytes=1024)
+            with pytest.raises(ValueError, match="max_bytes"):
+                huge_ft.read_bytes(max_bytes=-1)
+            with pytest.raises(ValueError, match="max_bytes"):
+                huge_ft.read_bytes(max_bytes=None)  # type: ignore[arg-type]
+
+        # Even with a huge max_bytes or unbounded read_cpu(), verify_fd runs BEFORE allocating bytearray(nbytes).
+        tiny_real = tmp_path / "tiny_real.bin"
+        tiny_real.write_bytes(b"tiny")
+        st = tiny_real.stat()
+        mismatched_ref = FileRef(
+            path=tiny_real,
+            dev=st.st_dev,
+            ino=st.st_ino,
+            size=1 << 40,
+            mtime_ns=st.st_mtime_ns,
+            ctime_ns=None if sys.platform == "win32" else st.st_ctime_ns,
+        )
+        mismatched_ft = FileTensor(FileSlice(mismatched_ref, 0, 1 << 40), torch.uint8, (1 << 40,))
+        with pytest.raises(OSError, match="size 4 !="):
+            mismatched_ft.read_bytes(max_bytes=1 << 40)
+        with pytest.raises(OSError, match="size 4 !="):
+            mismatched_ft.read_cpu()
+
+        # Non-regular POSIX FIFO is rejected non-blockingly by open_verified_file_ref.
+        if sys.platform != "win32":
+            fifo_path = tmp_path / "pipe.bin"
+            os.mkfifo(fifo_path)
+            fifo_st = fifo_path.stat()
+            fifo_ref = FileRef(
+                path=fifo_path,
+                dev=fifo_st.st_dev,
+                ino=fifo_st.st_ino,
+                size=16,
+                mtime_ns=fifo_st.st_mtime_ns,
+                ctime_ns=fifo_st.st_ctime_ns,
+            )
+            fifo_ft = FileTensor(FileSlice(fifo_ref, 0, 16), torch.uint8, (16,))
+            with pytest.raises(OSError, match="not a regular file"):
+                fifo_ft.read_bytes(max_bytes=16)
 
     def test_immediate_handle_close_and_os_replace_after_inspection_read(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -394,7 +447,7 @@ class TestFileTensor:
 
         # Subsequent read with the old FileRef must fail loudly on verify_fd mismatch.
         with pytest.raises(OSError, match="changed since FileRef"):
-            ft.read_bytes()
+            ft.read_bytes(max_bytes=length)
         with pytest.raises(OSError, match="changed since FileRef"):
             ft.read_cpu()
 
@@ -439,7 +492,7 @@ class TestFileTensor:
                 ctx.setattr(os, "close", spy_close)
                 ctx.setattr(os, "preadv", short_preadv)
                 with pytest.raises(OSError, match="checkpoint ended at byte 32"):
-                    ft.read_bytes()
+                    ft.read_bytes(max_bytes=128)
             assert len(opened) == 1
             assert opened == closed
 
@@ -447,19 +500,19 @@ class TestFileTensor:
         with monkeypatch.context() as ctx:
             ctx.setattr(os, "preadv", None, raising=False)
             ctx.setattr(os, "pread", None, raising=False)
-            assert ft.read_bytes() == data
+            assert ft.read_bytes(max_bytes=128) == data
 
             # Truncation between verify and read fails cleanly with EOF.
             orig_verify = FileRef.verify_fd
             ctx.setattr(FileRef, "verify_fd", lambda _self, _fd: None)
             path.write_bytes(b"S" * 40)
             with pytest.raises(OSError, match="checkpoint ended at byte 40"):
-                ft.read_bytes()
+                ft.read_bytes(max_bytes=128)
             ctx.setattr(FileRef, "verify_fd", orig_verify)
 
         # 3. With real verify_fd restored, truncated file fails verify_fd immediately.
         with pytest.raises(OSError, match="size 40 != 128"):
-            ft.read_bytes()
+            ft.read_bytes(max_bytes=128)
 
     def test_weakref_support_on_file_tensor_and_derived_views(self, tmp_path: Path) -> None:
         path = tmp_path / "weak.bin"

@@ -34,6 +34,7 @@ from piper_offload._direct_io import (
     DirectReadRequest,
     _Overlapped,
     _Win32IO,
+    _WinDirectHandle,
     align_span,
     read_file_slice,
 )
@@ -624,11 +625,25 @@ class TestDirectFileReaderWindowsEmulation:
             with lock:
                 closed_handles.append(handle)
 
+        def open_direct_ref(ref: FileRef) -> _WinDirectHandle | None:
+            try:
+                raw_handle = open_direct(str(ref.path))
+            except OSError:
+                return None
+            try:
+                with open(ref.path, "rb", buffering=0) as probe:
+                    ref.verify_fd(probe.fileno())
+            except BaseException:
+                close_handle(raw_handle)
+                raise
+            return _WinDirectHandle(handle=raw_handle, fd=None)
+
         win32 = _Win32IO(
             open_direct=open_direct,
             read_at=read_at,
             close_handle=close_handle,
             sector_size=lambda _p: 8192,
+            open_direct_ref=open_direct_ref,
         )
         return win32, opened_threads, closed_handles, recorded_reads, fail_read_error, fail_open
 
@@ -1146,7 +1161,7 @@ class TestDirectFileReaderFileRef:
         ref = _ref_for_path(path)
 
         fadvise_calls: list[tuple[int, int, int, int]] = []
-        orig_open, orig_preadv = os.open, os.preadv
+        orig_open, orig_close, orig_preadv = os.open, os.close, os.preadv
         direct_fds: set[int] = set()
 
         def spy_open(p, flags, *args):
@@ -1156,6 +1171,10 @@ class TestDirectFileReaderFileRef:
                 return fd
             return orig_open(p, flags, *args)
 
+        def spy_close(fd: int) -> None:
+            direct_fds.discard(fd)
+            orig_close(fd)
+
         def failing_preadv(fd: int, buffers: list[memoryview], offset: int) -> int:
             if fd in direct_fds:
                 raise OSError(errno.EINVAL, "simulated O_DIRECT EINVAL")
@@ -1163,6 +1182,7 @@ class TestDirectFileReaderFileRef:
 
         with monkeypatch.context() as ctx:
             ctx.setattr(os, "open", spy_open)
+            ctx.setattr(os, "close", spy_close)
             ctx.setattr(os, "preadv", failing_preadv)
             ctx.setattr(os, "O_DIRECT", 0x4000, raising=False)
             ctx.setattr(direct_io_mod, "_O_DIRECT", 0x4000)
@@ -1488,5 +1508,110 @@ class TestDirectFileReaderFileRef:
             assert ring0._checked_out == 0
             assert reader0.idle_handle_count == 0
 
+    def test_posix_fileref_downgrade_respects_single_fd_bound_with_zero_idle(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        if not hasattr(os, "preadv"):
+            pytest.skip("POSIX preadv required")
+        path = tmp_path / "posix_downgrade.bin"
+        data = random.Random(77).randbytes(16384)
+        path.write_bytes(data)
+        ref = _ref_for_path(path)
 
+        orig_open, orig_close, orig_preadv = os.open, os.close, os.preadv
+        o_direct_flag = getattr(os, "O_DIRECT", 0) or 0x4000
+        open_fds: set[int] = set()
+        direct_fds: set[int] = set()
+        max_open = 0
 
+        def spy_open(p, flags, *args):
+            nonlocal max_open
+            is_target = Path(os.fsdecode(p)).resolve() == ref.path
+            real_flags = flags & ~o_direct_flag if is_target else flags
+            fd = orig_open(p, real_flags, *args)
+            if is_target:
+                open_fds.add(fd)
+                max_open = max(max_open, len(open_fds))
+                if flags & o_direct_flag:
+                    direct_fds.add(fd)
+            return fd
+
+        def spy_close(fd: int) -> None:
+            open_fds.discard(fd)
+            direct_fds.discard(fd)
+            orig_close(fd)
+
+        def spy_preadv(fd: int, buffers, offset: int) -> int:
+            if fd in direct_fds:
+                raise OSError(errno.EINVAL, "simulated direct read downgrade")
+            return orig_preadv(fd, buffers, offset)
+
+        out = bytearray(2048)
+        with monkeypatch.context() as ctx:
+            ctx.setattr(direct_io_mod, "_O_DIRECT", o_direct_flag)
+            ctx.setattr(os, "open", spy_open)
+            ctx.setattr(os, "close", spy_close)
+            ctx.setattr(os, "preadv", spy_preadv)
+            with DirectFileReader(direct_io=True, max_idle_handles=0, max_workers=1) as reader:
+                with memoryview(out) as mv:
+                    reader.read_into([DirectReadRequest(FileSlice(ref, 128, 2048), mv, aligned_target=False)])
+                assert reader.idle_handle_count == 0
+        assert bytes(out) == data[128 : 128 + 2048]
+        assert max_open == 1
+        assert not open_fds
+
+    def test_win32_emulation_downgrade_closes_direct_handle_before_buffered_open(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        path = tmp_path / "win_downgrade_bound.bin"
+        data = random.Random(88).randbytes(24576)
+        path.write_bytes(data)
+        ref = _ref_for_path(path)
+
+        win32, opened_threads, closed_handles, _, fail_read_error, _ = (
+            TestDirectFileReaderWindowsEmulation._make_fake_win32(data)
+        )
+        fail_read_error[0] = 87
+        active_direct_at_buffered_open: list[int] = []
+        orig_open_buf = direct_io_mod._WindowsFileRefBackend._open_verified_buffered
+
+        def spy_open_buf(self):
+            active_direct_at_buffered_open.append(len(opened_threads) - len(closed_handles))
+            return orig_open_buf(self)
+
+        out = bytearray(1024)
+        with monkeypatch.context() as ctx:
+            ctx.setattr(direct_io_mod._WindowsFileRefBackend, "_open_verified_buffered", spy_open_buf)
+            with DirectFileReader(win32_io=win32, max_idle_handles=0, max_workers=1) as reader:
+                with memoryview(out) as mv:
+                    reader.read_into([DirectReadRequest(FileSlice(ref, 256, 1024), mv, aligned_target=False)])
+                assert reader.idle_handle_count == 0
+        assert bytes(out) == data[256 : 256 + 1024]
+        assert active_direct_at_buffered_open == [0]
+        assert len(closed_handles) == len(opened_threads) == 1
+
+    def test_fileref_handle_cache_release_closes_handle_when_reap_retired_raises(
+        self, tmp_path: Path
+    ) -> None:
+        path = tmp_path / "cache_interrupt.bin"
+        path.write_bytes(b"Z" * 16)
+        ref = _ref_for_path(path)
+        events: list[str] = []
+
+        class _InterruptingHandle:
+            def reap_retired(self) -> None:
+                events.append("reap")
+                raise KeyboardInterrupt
+
+            def close(self) -> None:
+                events.append("close")
+
+        cache = direct_io_mod._FileRefHandleCache(
+            lambda _r: _InterruptingHandle(),  # type: ignore[return-value,arg-type]
+            max_idle=4,
+        )
+        handle = _InterruptingHandle()
+        with pytest.raises(KeyboardInterrupt):
+            cache.release(ref, handle)  # type: ignore[arg-type]
+        assert events == ["reap", "close"]
+        assert cache.idle_count == 0

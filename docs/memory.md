@@ -136,10 +136,30 @@ Pass `load_model` as the `ModelSpec` factory. The same reading interface accepts
 GGUF; its packed parameters also have the [execution requirements](formats.md#load-a-gguf-checkpoint)
 described in the format guide.
 
+### Handle-free CheckpointManifest inspection and transfers
+
+`CheckpointManifest.open(path)` parses single `.safetensors`, sharded
+`*.safetensors.index.json`, and `.gguf` headers without creating memory
+mappings and closes all OS file handles before returning. Backing checkpoint
+files must remain unchanged while live `FileTensor` or `GgufEntry` descriptors
+exist; reads verify file identity and metadata before allocating host buffers
+or starting transfers.
+
+- **Bounded synchronous reads:** `CheckpointManifest.read_bytes(name, *, max_bytes=...)`,
+  `CheckpointManifest.read_tensor(name, *, max_bytes=...)`, and
+  `FileTensor.read_bytes(*, max_bytes=...)` require an explicit `max_bytes`
+  bound. `GgufEntry.slice_rows(start, end).data` returns a row-sliced
+  `FileTensor` without eagerly copying or mapping the checkpoint.
+- **Leased streaming transfers:** Acquire Tier 2a/2b host pins for
+  `FileTensor` slices with `TransferLease.start(manager, tensors, device)`,
+  issue asynchronous copies through `transfer_(target, source, non_blocking=True)`,
+  and release the pin lease with `lease.finish()` once transfers are queued.
+
 ## Direct I/O, Tier 2a/2b arenas, and bounce streaming
 
-Storage with `FileSlice` provenance is never pinned in place; its file mapping
-stays untouched:
+Storage with `FileSlice` or `FileTensor` provenance is never pinned in place;
+any existing file mapping stays untouched, and handle-free reads reuse a
+bounded streaming handle cache (up to 32 idle handles):
 
 1. **Tier 2a pre-pinned slab arena:** Pinning a checkpoint storage allocates a
    span inside a chunked, page-aligned pinned slab (`HostSlabArena`, 128 MiB

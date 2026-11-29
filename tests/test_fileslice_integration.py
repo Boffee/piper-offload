@@ -1,6 +1,8 @@
 """End-to-end integration tests for CheckpointManifest, FileTensor, PinManager, and ExpertSlabPool."""
 
+import errno
 import gc
+import os
 import sys
 from collections.abc import Generator
 from contextlib import contextmanager
@@ -9,6 +11,7 @@ from pathlib import Path
 import pytest
 import torch
 
+import piper_offload.file_tensor as file_tensor_module
 import piper_offload.pin_manager as pin_module
 from piper_offload import (
     CheckpointManifest,
@@ -50,13 +53,13 @@ def _make_pin_manager(device_name: str, *, max_pinned_bytes: int = 64 * 1024 * 1
 
 def _install_read_spy(monkeypatch: pytest.MonkeyPatch) -> list[tuple[int, int]]:
     reads: list[tuple[int, int]] = []
-    orig_buffered = pin_module.read_file_slice_buffered
+    orig_read_exact = file_tensor_module._read_opened_exact
     orig_read_into = DirectFileReader.read_into
     orig_read_aligned = DirectFileReader.read_aligned
 
-    def spy_buffered(piece, destination, *args, **kwargs):
-        reads.append((piece.offset, piece.length))
-        return orig_buffered(piece, destination, *args, **kwargs)
+    def spy_read_exact(handle, file_offset: int, target: memoryview) -> None:
+        reads.append((file_offset, len(target)))
+        orig_read_exact(handle, file_offset, target)
 
     def spy_read_into(self, requests):
         for req in requests:
@@ -74,13 +77,50 @@ def _install_read_spy(monkeypatch: pytest.MonkeyPatch) -> list[tuple[int, int]]:
         reads.append((aligned_offset, aligned_length))
         return orig_read_aligned(self, file, aligned_offset, aligned_length, min_required_bytes, destination)
 
-    monkeypatch.setattr(pin_module, "read_file_slice_buffered", spy_buffered)
+    monkeypatch.setattr(file_tensor_module, "_read_opened_exact", spy_read_exact)
+    monkeypatch.setattr(pin_module, "_read_opened_exact", spy_read_exact)
     monkeypatch.setattr(DirectFileReader, "read_into", spy_read_into)
     monkeypatch.setattr(DirectFileReader, "read_aligned", spy_read_aligned)
     return reads
 
 
 def _open_manifest_assert_no_handles(path: Path, monkeypatch: pytest.MonkeyPatch) -> CheckpointManifest:
+    if hasattr(os, "O_NONBLOCK"):
+        opened_fds: list[int] = []
+        closed_fds: set[int] = set()
+        wrapped_streams: list[object] = []
+        orig_open, orig_close, orig_fdopen = os.open, os.close, os.fdopen
+
+        def tracking_os_open(p, flags, *args, **kwargs):
+            fd = orig_open(p, flags, *args, **kwargs)
+            opened_fds.append(fd)
+            return fd
+
+        def tracking_os_close(fd: int) -> None:
+            closed_fds.add(fd)
+            orig_close(fd)
+
+        def tracking_os_fdopen(fd: int, *args, **kwargs):
+            stream = orig_fdopen(fd, *args, **kwargs)
+            wrapped_streams.append(stream)
+            return stream
+
+        with monkeypatch.context() as patch:
+            patch.setattr(os, "open", tracking_os_open)
+            patch.setattr(os, "close", tracking_os_close)
+            patch.setattr(os, "fdopen", tracking_os_fdopen)
+            manifest = CheckpointManifest.open(path)
+
+        assert len(opened_fds) >= 1
+        assert len(wrapped_streams) == len(opened_fds)
+        assert all(getattr(stream, "closed", False) for stream in wrapped_streams)
+        for fd in set(opened_fds):
+            if fd not in closed_fds:
+                with pytest.raises(OSError, match="Bad file descriptor") as exc_info:
+                    os.fstat(fd)
+                assert exc_info.value.errno == errno.EBADF
+        return manifest
+
     opened_files: list[object] = []
     orig_path_open = Path.open
 
@@ -480,16 +520,17 @@ def _setup_forced_buffered_fallback(
     large: torch.Tensor,
 ) -> tuple[PinManager, list[tuple[int, int]], torch.Tensor, torch.Tensor]:
     buffered_reads: list[tuple[int, int]] = []
-    orig_buffered = pin_module.read_file_slice_buffered
+    orig_read_exact = file_tensor_module._read_opened_exact
 
-    def spy_buffered(piece, destination, *args, **kwargs):
-        buffered_reads.append((piece.offset, piece.length))
-        return orig_buffered(piece, destination, *args, **kwargs)
+    def spy_read_exact(handle, file_offset: int, target: memoryview) -> None:
+        buffered_reads.append((file_offset, len(target)))
+        orig_read_exact(handle, file_offset, target)
 
     def forbid_direct(*_args: object, **_kwargs: object) -> None:
         raise AssertionError("DirectFileReader must not run on forced buffered fallback")
 
-    monkeypatch.setattr(pin_module, "read_file_slice_buffered", spy_buffered)
+    monkeypatch.setattr(file_tensor_module, "_read_opened_exact", spy_read_exact)
+    monkeypatch.setattr(pin_module, "_read_opened_exact", spy_read_exact)
     monkeypatch.setattr(DirectFileReader, "read_into", forbid_direct)
     monkeypatch.setattr(DirectFileReader, "read_aligned", forbid_direct)
 

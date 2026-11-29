@@ -511,6 +511,9 @@ class _PosixFileRefBackend:
         self._ref = ref
         self._sector_size = DEFAULT_SECTOR_SIZE
         self._lock = threading.Lock()
+        self._direct_drained = threading.Condition(self._lock)
+        self._active_direct = 0
+        self._closing_retired = 0
         self._direct_fd: int | None = None
         self._buffered_fd: int | None = None
         self._retired_fds: list[int] = []
@@ -547,10 +550,29 @@ class _PosixFileRefBackend:
         return self._sector_size
 
     def disable_direct(self) -> None:
+        to_close: list[int] = []
         with self._lock:
             if self._direct_fd is not None:
                 self._retired_fds.append(self._direct_fd)
                 self._direct_fd = None
+            while self._active_direct > 0:
+                self._direct_drained.wait()
+            if self._retired_fds:
+                to_close, self._retired_fds = self._retired_fds, []
+                self._closing_retired += 1
+            else:
+                while self._closing_retired > 0:
+                    self._direct_drained.wait()
+        if to_close:
+            try:
+                for fd in to_close:
+                    with contextlib.suppress(OSError):
+                        os.close(fd)
+            finally:
+                with self._lock:
+                    self._closing_retired -= 1
+                    if self._closing_retired == 0:
+                        self._direct_drained.notify_all()
 
     def reap_retired(self) -> None:
         with self._lock:
@@ -576,8 +598,9 @@ class _PosixFileRefBackend:
             if self._closed:
                 raise RuntimeError("DirectFileReader handle is closed.")
             fd = self._direct_fd
-        if fd is None:
-            raise _DowngradeDirectError
+            if fd is None:
+                raise _DowngradeDirectError
+            self._active_direct += 1
         preadv = cast(Callable[[int, Sequence[memoryview], int], int], getattr(os, "preadv"))  # noqa: B009
         try:
             return preadv(fd, [target], offset)
@@ -585,9 +608,18 @@ class _PosixFileRefBackend:
             if exc.errno == errno.EINVAL:
                 raise _DowngradeDirectError from exc
             raise
+        finally:
+            with self._lock:
+                self._active_direct -= 1
+                if self._active_direct == 0:
+                    self._direct_drained.notify_all()
 
     def _ensure_buffered_fd(self) -> int:
         with self._lock:
+            while not self._closed and (
+                self._active_direct > 0 or self._closing_retired > 0 or self._retired_fds
+            ):
+                self._direct_drained.wait()
             if self._closed:
                 raise RuntimeError("DirectFileReader handle is closed.")
             if self._buffered_fd is not None:
@@ -639,9 +671,12 @@ class _PosixFileRefBackend:
     def close(self) -> None:
         with self._lock:
             self._closed = True
+            self._direct_drained.notify_all()
             if self._direct_fd is not None:
                 self._retired_fds.append(self._direct_fd)
                 self._direct_fd = None
+            while self._active_direct > 0 or self._closing_retired > 0:
+                self._direct_drained.wait()
             if self._buffered_fd is not None:
                 self._retired_fds.append(self._buffered_fd)
                 self._buffered_fd = None
@@ -726,11 +761,6 @@ def _open_win32_direct_ref_with_osfhandle(
     return _WinDirectHandle(handle=raw_handle, fd=fd)
 
 
-def _verify_path_for_ref(ref: FileRef) -> None:
-    with open(ref.path, "rb", buffering=0) as probe:
-        ref.verify_fd(probe.fileno())
-
-
 @dataclass(frozen=True, slots=True)
 class _Win32IO:
     open_direct: Callable[[str], int]
@@ -739,7 +769,6 @@ class _Win32IO:
     sector_size: Callable[[str], int]
     same_handle_file: Callable[[int, io.BufferedReader], bool] | None = None
     open_direct_ref: Callable[[FileRef], _WinDirectHandle | None] | None = None
-    verify_direct_ref: Callable[[int, FileRef], None] | None = None
 
 
 @cache
@@ -1138,22 +1167,9 @@ class _WindowsFileRefBackend:
             self._win32.close_handle(direct_handle.handle)
 
     def _try_open_direct(self) -> _WinDirectHandle | None:
-        if self._win32.open_direct_ref is not None:
-            return self._win32.open_direct_ref(self._ref)
-        try:
-            raw_handle = self._win32.open_direct(str(self._ref.path))
-        except OSError:
+        if self._win32.open_direct_ref is None:
             return None
-        try:
-            if self._win32.verify_direct_ref is not None:
-                self._win32.verify_direct_ref(raw_handle, self._ref)
-            else:
-                _verify_path_for_ref(self._ref)
-        except BaseException:
-            with contextlib.suppress(OSError):
-                self._win32.close_handle(raw_handle)
-            raise
-        return _WinDirectHandle(handle=raw_handle, fd=None)
+        return self._win32.open_direct_ref(self._ref)
 
     def _open_verified_buffered(self) -> io.FileIO:
         opened = open(self._ref.path, "rb", buffering=0)  # noqa: SIM115 - owned by backend
@@ -1175,10 +1191,15 @@ class _WindowsFileRefBackend:
         return self._sector_size
 
     def disable_direct(self) -> None:
-        with self._lock:
-            if self._direct_handle is not None:
-                self._retired_direct.append(self._direct_handle)
-                self._direct_handle = None
+        with self._io_lock:
+            with self._lock:
+                if self._direct_handle is not None:
+                    self._retired_direct.append(self._direct_handle)
+                    self._direct_handle = None
+                to_close, self._retired_direct = self._retired_direct, []
+            for dh in to_close:
+                with contextlib.suppress(OSError):
+                    self._close_direct_handle(dh)
 
     def reap_retired(self) -> None:
         with self._lock:
@@ -1317,7 +1338,11 @@ class _FileRefHandleCache:
 
     def release(self, ref: FileRef, handle: _ManagedFileHandle, *, retire: bool = False) -> None:
         if not retire:
-            handle.reap_retired()
+            try:
+                handle.reap_retired()
+            except BaseException:
+                self._safe_close(handle)
+                raise
         to_close: list[_ManagedFileHandle] = []
         with self._lock:
             if retire or self._closed or self._max_idle == 0:

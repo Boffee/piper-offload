@@ -20,15 +20,15 @@ one-shot resident upload leases it pageable.
 
 Storage without checkpoint file provenance registers in place using whole
 storage byte ranges (preserving alias shared pages and in-place mutation
-for relay buffers). Storage that records a checkpoint file slice
-(:func:`file_slice`) is never pinned in place: the mapping stays read-only
-page cache, and pinning allocates an owned span inside a pre-pinned Tier 2a
+for relay buffers). Storage that wraps a checkpoint :class:`FileTensor`
+or records a mapped :func:`file_slice` is never pinned in place: file backing
+stays unmodified while Tier 2a allocates an owned span inside a pre-pinned
 ``HostSlabArena`` filled via ``DirectFileReader`` (``O_DIRECT`` /
 ``FILE_FLAG_NO_BUFFERING`` with buffered fallback). Evicting an idle Tier 2a
 copy under pin pressure demotes it to a Tier 2b private pageable
 ``HostSlabArena`` when ``max_private_bytes`` allows, and a later pinning
 acquisition promotes it back in RAM without re-reading disk. Dropping the last
-tensor owner retires the entry and releases empty slabs once active leases
+live owner retires the entry and releases empty slabs once active leases
 close.
 
 Transfers go through :func:`transfer_`, which reuses pre-resolved views on
@@ -43,6 +43,7 @@ synchronous transfer completes cleanly.
 from __future__ import annotations
 
 import contextlib
+import io
 import logging
 import mmap
 import threading
@@ -64,14 +65,14 @@ from ._direct_io import (
     DirectReadRequest,
     align_span,
 )
-from ._host_region import _align_up
+from ._host_region import _align_up, _as_flat_uint8
 from ._host_registration import (
     HostRegistrationBackend,
     HostRegistrationRefusedError,
     RuntimeHostRegistration,
 )
 from .checkpoint import file_slice
-from .file_tensor import FileRef, FileSlice, FileTensor, read_file_slice_buffered
+from .file_tensor import FileRef, FileSlice, FileTensor, _read_opened_exact, open_verified_file_ref
 from .host_arena import (
     DEFAULT_BOUNCE_SLOT_BYTES,
     DEFAULT_BOUNCE_SLOTS,
@@ -81,6 +82,7 @@ from .host_arena import (
     ArenaAllocation,
     HostSlabArena,
     PinnedBounceRing,
+    _is_contiguous_destination_eligible,
     is_bounce_transfer_eligible,
 )
 
@@ -92,6 +94,8 @@ logger = logging.getLogger(__name__)
 
 _DEFAULT_PIN_BUDGET = host_memory.default_pin_budget()
 _DEFAULT_PRIVATE_BUDGET = host_memory.default_private_budget()
+_BUFFERED_FALLBACK_CHUNK_BYTES = 4 * 1024 * 1024
+_BUFFERED_FALLBACK_MAX_INFLIGHT = 2
 
 
 def _file_range_key(tensor: FileTensor) -> _FileRangeKey:
@@ -106,12 +110,10 @@ def _alloc_view_for_source(alloc: ArenaAllocation, source: HostSource) -> torch.
     return alloc.tensor_view(source)
 
 
-def _read_file_tensor_cpu(source: FileTensor) -> torch.Tensor:
-    raw = bytearray(source.nbytes)
-    with memoryview(raw) as mv:
-        read_file_slice_buffered(source.slice, mv)
-    with torch.inference_mode(False):
-        return torch.frombuffer(raw, dtype=source.dtype).reshape(source.shape)
+def _drain_pending_staging(pending: deque[tuple[torch.cuda.Event, torch.Tensor]]) -> None:
+    while pending:
+        event, _staged = pending.popleft()
+        event.synchronize()
 
 
 def _validate_non_negative_int(value: int, name: str) -> None:
@@ -168,6 +170,7 @@ class _Registration:
     copy: ArenaAllocation | None = None
     tracker: _OwnerTracker = field(default_factory=_OwnerTracker)
     leases: int = 0
+    pin_leases: int = 0
 
     @property
     def pointer(self) -> int:
@@ -263,9 +266,12 @@ class _ManagerResources:
     tier2a: HostSlabArena
     tier2b: HostSlabArena
     bounce_ring: PinnedBounceRing | None = None
+    pending_staging: deque[tuple[torch.cuda.Event, torch.Tensor]] = field(default_factory=deque)
 
 
 def _finalize_manager_resources(res: _ManagerResources) -> None:
+    with contextlib.suppress(Exception):
+        _drain_pending_staging(res.pending_staging)
     with contextlib.suppress(Exception):
         res.reader.close()
     if res.bounce_ring is not None:
@@ -879,7 +885,7 @@ class PinManager:
                 if candidate.source is None:
                     continue
                 priv = self._private_copies.get(candidate.key)
-                if priv is not None and priv.size == candidate.size and not priv.retired:
+                if priv is not None and priv.size == candidate.size and (not priv.retired or priv.leases > 0):
                     priv.leases += 1
                     self._private_copies.move_to_end(candidate.key)
                     candidate.private_source = priv
@@ -1002,6 +1008,7 @@ class PinManager:
         self._registrations[pointer] = reg
         created.append(reg)
         reg.leases += 1
+        reg.pin_leases += 1
         held[pointer] = reg
         self._idle.pop(pointer, None)
         protected.add(pointer)
@@ -1417,7 +1424,7 @@ class PinManager:
 
         registration = self._registrations.get(key)
         if registration is not None:
-            if asynchronous and registration.leases == 0:
+            if asynchronous and registration.pin_leases == 0:
                 raise RuntimeError(
                     "Asynchronous transfer of pinned host storage outside a lease; acquire one "
                     "over the tensors first (pin=False for a one-time transfer) and keep it "
@@ -1431,7 +1438,7 @@ class PinManager:
             return None, registration.copy, True, False, registration, None
 
         priv = self._private_copies.get(key)
-        if priv is not None and priv.size == source_size and not priv.retired:
+        if priv is not None and priv.size == source_size and (not priv.retired or priv.leases > 0):
             priv.leases += 1
             self._private_copies.move_to_end(key)
             return None, priv.alloc, False, True, None, priv
@@ -1450,7 +1457,7 @@ class PinManager:
         try:
             with self._lock:
                 if held_reg is not None:
-                    retired_regs = self._release_registrations_locked(deque([held_reg]))
+                    retired_regs = self._release_registrations_locked(deque([held_reg]), from_pin_lease=False)
                     self._pop_retired_registrations_locked(retired_regs, retired_2a)
                 if held_priv is not None:
                     self._release_private_copies_locked(deque([held_priv]), retired_2b)
@@ -1525,6 +1532,32 @@ class PinManager:
             if held_reg is not None or held_priv is not None:
                 self._release_transient_transfer_hold(held_reg, held_priv)
 
+    def _collect_clear_state_locked(
+        self,
+        to_release_2a: list[ArenaAllocation],
+        to_release_2b: list[ArenaAllocation],
+        to_drain: deque[tuple[torch.cuda.Event, torch.Tensor]],
+    ) -> int:
+        failed = 0
+        to_drain.extend(self._resources.pending_staging)
+        self._resources.pending_staging.clear()
+        for key in tuple(self._idle):
+            registration = self._registrations.get(key)
+            if registration is None:
+                self._idle.pop(key, None)
+            elif registration.copy is None:
+                if not self._unregister_in_place_locked(registration):
+                    failed += 1
+            else:
+                to_release_2a.append(self._detach_tier2a_registration_locked(registration))
+
+        for key in tuple(self._private_copies):
+            priv = self._private_copies[key]
+            if priv.leases == 0:
+                del self._private_copies[key]
+                to_release_2b.append(priv.alloc)
+        return failed
+
     def clear(self) -> None:
         """Release all idle registrations, Tier 2a/2b slabs, and the bounce ring.
 
@@ -1532,28 +1565,15 @@ class PinManager:
         storage and budget charges for retry; failed slab or bounce-ring
         unregistrations retain their backing mappings without further retries.
         """
-        failed = 0
         to_release_2a: list[ArenaAllocation] = []
         to_release_2b: list[ArenaAllocation] = []
+        to_drain: deque[tuple[torch.cuda.Event, torch.Tensor]] = deque()
         try:
             with self._lock:
-                for key in tuple(self._idle):
-                    registration = self._registrations.get(key)
-                    if registration is None:
-                        self._idle.pop(key, None)
-                        continue
-                    if registration.copy is None:
-                        if not self._unregister_in_place_locked(registration):
-                            failed += 1
-                    else:
-                        to_release_2a.append(self._detach_tier2a_registration_locked(registration))
-
-                for key in tuple(self._private_copies):
-                    priv = self._private_copies[key]
-                    if priv.leases == 0:
-                        del self._private_copies[key]
-                        to_release_2b.append(priv.alloc)
+                failed = self._collect_clear_state_locked(to_release_2a, to_release_2b, to_drain)
         except BaseException:
+            with contextlib.suppress(Exception):
+                _drain_pending_staging(to_drain)
             if to_release_2a or to_release_2b:
                 self._drop_detached_allocations(
                     to_release_2a,
@@ -1566,9 +1586,12 @@ class PinManager:
             raise
 
         try:
-            self._release_allocations(to_release_2a)
+            _drain_pending_staging(to_drain)
         finally:
-            self._release_allocations(to_release_2b)
+            try:
+                self._release_allocations(to_release_2a)
+            finally:
+                self._release_allocations(to_release_2b)
         try:
             failed += self._tier2a.trim_empty(0)
         finally:
@@ -1770,6 +1793,7 @@ class PinManager:
         self, registration: _Registration, request: _Request, held: dict[_EntryKey, _Registration]
     ) -> None:
         registration.leases += 1
+        registration.pin_leases += 1
         held[registration.key] = registration
         self._idle.pop(registration.key, None)
         self._register_owners_locked(registration.key, request, registration.tracker)
@@ -1783,7 +1807,7 @@ class PinManager:
         for key in pageable_keys:
             priv = self._private_copies.get(key)
             request = requests[key]
-            if priv is not None and priv.size == request.size and not priv.retired:
+            if priv is not None and priv.size == request.size and (not priv.retired or priv.leases > 0):
                 priv.leases += 1
                 self._private_copies.move_to_end(key)
                 held_private[key] = priv
@@ -1894,11 +1918,17 @@ class PinManager:
             self._pending_changed.notify_all()
         return lease
 
-    def _release_registrations_locked(self, registrations: deque[_Registration]) -> list[_Registration]:
+    def _release_registrations_locked(
+        self, registrations: deque[_Registration], *, from_pin_lease: bool = True
+    ) -> list[_Registration]:
         retired: list[_Registration] = []
         while registrations:
             registration = registrations.popleft()
             registration.leases -= 1
+            if from_pin_lease:
+                assert registration.pin_leases > 0
+                registration.pin_leases -= 1
+            assert registration.leases >= registration.pin_leases
             if registration.leases == 0:
                 self._idle[registration.key] = None
                 if registration.retired:
@@ -2526,20 +2556,78 @@ class PinManager:
     def _is_file_tensor_bounce_eligible(
         self, destination: torch.Tensor, source: FileTensor
     ) -> bool:
-        return (
-            type(destination) in (torch.Tensor, torch.nn.Parameter)
-            and destination.layout is torch.strided
-            and not destination.requires_grad
-            and destination.device.type == "cuda"
-            and destination.is_contiguous()
-            and not destination.is_conj()
-            and not destination.is_neg()
-            and destination.dtype is source.dtype
-            and destination.shape == source.shape
-            and destination.nbytes == source.nbytes
-            and source.nbytes > 0
-            and source.nbytes >= self._min_bounce_bytes
+        return _is_contiguous_destination_eligible(
+            destination,
+            device_type="cuda",
+            shape=source.shape,
+            dtype=source.dtype,
+            nbytes=source.nbytes,
+            min_bytes=self._min_bounce_bytes,
         )
+
+    def _reap_completed_staging_locked(self) -> None:
+        pending = self._resources.pending_staging
+        for _ in range(len(pending)):
+            event, staged = pending.popleft()
+            if not event.query():
+                pending.append((event, staged))
+
+    def _record_pending_staging(self, items: Iterable[tuple[torch.cuda.Event, torch.Tensor]]) -> None:
+        entries = list(items)
+        if not entries:
+            return
+        with self._lock:
+            self._reap_completed_staging_locked()
+            self._resources.pending_staging.extend(entries)
+
+    @staticmethod
+    def _buffered_sync_copy(
+        handle: int | io.FileIO,
+        offset: int,
+        length: int,
+        dst_u8: torch.Tensor,
+    ) -> None:
+        buf = bytearray(min(length, _BUFFERED_FALLBACK_CHUNK_BYTES))
+        with torch.inference_mode(False):
+            chunk_t = torch.frombuffer(buf, dtype=torch.uint8)
+        with memoryview(buf) as mv:
+            for rel in range(0, length, len(buf)):
+                chunk_len = min(len(buf), length - rel)
+                _read_opened_exact(handle, offset + rel, mv[:chunk_len])
+                dst_u8[rel : rel + chunk_len].copy_(chunk_t[:chunk_len], non_blocking=False)
+
+    def _buffered_async_cuda_copy(
+        self,
+        handle: int | io.FileIO,
+        offset: int,
+        length: int,
+        dst_u8: torch.Tensor,
+        device: torch.device,
+    ) -> None:
+        inflight: deque[tuple[torch.cuda.Event, torch.Tensor, bytearray]] = deque()
+        stream = torch.cuda.current_stream(device)
+        try:
+            for rel in range(0, length, _BUFFERED_FALLBACK_CHUNK_BYTES):
+                chunk_len = min(_BUFFERED_FALLBACK_CHUNK_BYTES, length - rel)
+                if len(inflight) >= _BUFFERED_FALLBACK_MAX_INFLIGHT:
+                    old_ev, reuse_t, reuse_buf = inflight.popleft()
+                    old_ev.synchronize()
+                else:
+                    reuse_buf = bytearray(chunk_len)
+                    with torch.inference_mode(False):
+                        reuse_t = torch.frombuffer(reuse_buf, dtype=torch.uint8)
+                with memoryview(reuse_buf) as base_mv, base_mv[:chunk_len] as mv:
+                    _read_opened_exact(handle, offset + rel, mv)
+                transfer_priority.copy_host_to_device(dst_u8[rel : rel + chunk_len], reuse_t[:chunk_len])
+                ev = torch.cuda.Event()
+                ev.record(stream)
+                inflight.append((ev, reuse_t, reuse_buf))
+        except BaseException:
+            with contextlib.suppress(Exception):
+                stream.synchronize()
+            inflight.clear()
+            raise
+        self._record_pending_staging((ev, t) for ev, t, _buf in inflight)
 
     def _stream_file_slice_with_ring(
         self,
@@ -2593,13 +2681,44 @@ class PinManager:
             destination, source, non_blocking=non_blocking
         ):
             return
-        staged = _read_file_tensor_cpu(source)
-        if to_cuda and non_blocking:
-            # Unpinned CPU staging is copied out by CUDA/HIP before copy_(non_blocking=True)
-            # returns, keeping staged safe to free without tripping sync debug mode.
-            transfer_priority.copy_host_to_device(destination, staged)
+        if to_cuda:
+            with self._lock:
+                self._reap_completed_staging_locked()
+
+        device_type = "cuda" if to_cuda else "cpu"
+        if _is_contiguous_destination_eligible(
+            destination,
+            device_type=device_type,
+            shape=source.shape,
+            dtype=source.dtype,
+            nbytes=source.nbytes,
+            min_bytes=1,
+        ):
+            with open_verified_file_ref(source.file_ref) as handle:
+                with torch.inference_mode(destination.is_inference()):
+                    dst_u8 = _as_flat_uint8(destination)
+                if to_cuda and non_blocking:
+                    self._buffered_async_cuda_copy(
+                        handle, source.slice.offset, source.nbytes, dst_u8, destination.device
+                    )
+                else:
+                    self._buffered_sync_copy(handle, source.slice.offset, source.nbytes, dst_u8)
             return
-        destination.copy_(staged, non_blocking=non_blocking)
+
+        staged = source.read_cpu()
+        if to_cuda and non_blocking:
+            stream = torch.cuda.current_stream(destination.device)
+            try:
+                transfer_priority.copy_host_to_device(destination, staged)
+                ev = torch.cuda.Event()
+                ev.record(stream)
+            except BaseException:
+                with contextlib.suppress(Exception):
+                    stream.synchronize()
+                raise
+            self._record_pending_staging(((ev, staged),))
+            return
+        destination.copy_(staged, non_blocking=False)
 
     def _transfer_unpinned_cuda(
         self,

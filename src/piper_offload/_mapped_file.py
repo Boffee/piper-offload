@@ -55,7 +55,7 @@ class MappedFile:
 # block. A plain Lock deadlocks that thread against itself.
 _lock = threading.RLock()
 # Storage pointer -> (its mapping, weakly, and its slice).
-_provenance: dict[int, tuple[weakref.ReferenceType[MappedFile], FileSlice]] = {}
+_provenance: dict[int, tuple[weakref.ReferenceType[MappedFile], FileSlice[io.BufferedReader]]] = {}
 # id(MappedFile) -> (mapping weakref, base_ptr, end_ptr).
 _mapping_ranges: dict[int, tuple[weakref.ReferenceType[MappedFile], int, int]] = {}
 
@@ -70,7 +70,7 @@ def _mapping_base_ptr(mapping: mmap.mmap) -> int:
             mv.release()
 
 
-def file_slice(source: torch.Tensor | torch.UntypedStorage) -> FileSlice | None:
+def file_slice(source: torch.Tensor | torch.UntypedStorage) -> FileSlice[io.BufferedReader] | None:
     """The checkpoint bytes behind a tensor's storage, or ``None`` for storage that is not a mapped checkpoint.
 
     Views share their base tensor's storage and so its slice. Storage that

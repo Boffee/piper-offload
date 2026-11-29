@@ -7,17 +7,18 @@ All notable changes to Piper Offload are documented here. Versions follow the po
 
 ### Added
 
-- Added handle-free checkpoint ingestion primitives `FileRef`, `FileTensor`,
-  `GgufEntry`, and `CheckpointManifest` (exported from top-level
+- Added handle-free checkpoint ingestion primitives `FileRef`, `FileSlice`,
+  `FileTensor`, `GgufEntry`, and `CheckpointManifest` (exported from top-level
   `piper_offload` alongside legacy `MappedCheckpoint`): `CheckpointManifest`
   parses single `.safetensors`, sharded `*.safetensors.index.json`
   (authoritative `weight_map`, per-shard `shard_metadata()`, and HuggingFace
   Hub snapshot symlink layouts), and non-mmap `.gguf` headers while closing
-  file handles immediately and enforcing explicit `max_bytes` caps on
-  `read_bytes()` / `read_tensor()`. Added `FileTensor` support in `PinManager`,
-  `transfer_()`, `TransferLease`, and `ExpertSlabPool` with a 32-idle-handle
-  streaming `DirectFileReader` LRU, refcounted byte-range owners, and
-  unconditional bounded buffered-read fallback.
+  file handles immediately and requiring explicit `max_bytes` bounds on
+  `FileTensor.read_bytes()`, `CheckpointManifest.read_bytes()`, and
+  `CheckpointManifest.read_tensor()`. Added `FileTensor` support in
+  `PinManager`, `transfer_()`, `TransferLease`, and `ExpertSlabPool` with a
+  32-idle-handle streaming direct-I/O handle LRU, refcounted byte-range owners,
+  and unconditional bounded buffered-read fallback.
 - Added VRAM-only `KvChunkPool`, `KvBatch`, and `KvPoolStats` (exported from
   top-level `piper_offload`), occupying the descending high end of a shared
   `Uint8DualArena` alongside aligned `TypedSidePool` side pools: batched

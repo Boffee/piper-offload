@@ -38,6 +38,30 @@ def _is_standard_strided(tensor: torch.Tensor) -> bool:
     return type(tensor) in (torch.Tensor, torch.nn.Parameter) and tensor.layout is torch.strided
 
 
+def _is_contiguous_destination_eligible(
+    destination: torch.Tensor,
+    *,
+    device_type: str,
+    shape: tuple[int, ...],
+    dtype: torch.dtype,
+    nbytes: int,
+    min_bytes: int = 1,
+) -> bool:
+    """Return whether ``destination`` matches contiguous buffered/bounce copy preconditions."""
+    if (
+        not _is_standard_strided(destination)
+        or destination.requires_grad
+        or destination.device.type != device_type
+        or destination.shape != shape
+        or destination.dtype is not dtype
+        or not destination.is_contiguous()
+        or destination.is_conj()
+        or destination.is_neg()
+    ):
+        return False
+    return nbytes > 0 and destination.nbytes == nbytes and nbytes >= min_bytes
+
+
 def is_bounce_transfer_eligible(
     destination: torch.Tensor,
     source: torch.Tensor,
@@ -47,23 +71,21 @@ def is_bounce_transfer_eligible(
     """Return whether ``source -> destination`` satisfies bounce-ring CUDA copy preconditions."""
     if (
         not _is_standard_strided(source)
-        or not _is_standard_strided(destination)
         or source.requires_grad
-        or destination.requires_grad
         or source.device.type != "cpu"
-        or destination.device.type != "cuda"
-        or destination.shape != source.shape
-        or destination.dtype is not source.dtype
-        or not destination.is_contiguous()
         or not source.is_contiguous()
         or source.is_conj()
         or source.is_neg()
-        or destination.is_conj()
-        or destination.is_neg()
     ):
         return False
-    nbytes = source.nbytes
-    return nbytes > 0 and nbytes >= min_bounce_bytes
+    return _is_contiguous_destination_eligible(
+        destination,
+        device_type="cuda",
+        shape=source.shape,
+        dtype=source.dtype,
+        nbytes=source.nbytes,
+        min_bytes=min_bounce_bytes,
+    )
 
 
 class _RingState(Enum):

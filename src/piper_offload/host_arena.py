@@ -19,6 +19,7 @@ from ._bounce_ring import (
     DEFAULT_BOUNCE_SLOTS,
     DEFAULT_MIN_BOUNCE_BYTES,
     PinnedBounceRing,
+    _is_contiguous_destination_eligible,
     is_bounce_transfer_eligible,
 )
 from ._direct_io import DEFAULT_SECTOR_SIZE
@@ -795,5 +796,6 @@ __all__ = [
     "HostArenaStats",
     "HostSlabArena",
     "PinnedBounceRing",
+    "_is_contiguous_destination_eligible",
     "is_bounce_transfer_eligible",
 ]

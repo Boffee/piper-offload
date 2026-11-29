@@ -24,7 +24,7 @@ from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from types import EllipsisType
-from typing import Any, NoReturn, Self, TypeGuard
+from typing import Any, NoReturn, Self, TypeGuard, cast
 
 import torch
 from piper_kernels.gguf import GGUF_QUANT_SIZES, GGUFQuantizationType
@@ -303,10 +303,10 @@ class CheckpointManifest(Mapping[str, FileTensor | GgufEntry]):
     @classmethod
     def _open_sharded_index(cls, raw_path: Path) -> Self:
         index_dir = raw_path.parent.resolve()
-        with raw_path.open("rb") as file:
-            fd = file.fileno()
-            if not stat.S_ISREG(os.fstat(fd).st_mode):
-                raise CheckpointError(f"sharded index {raw_path} is not a regular file")
+        with _open_regular_file(
+            raw_path,
+            not_regular_error=f"sharded index {raw_path} is not a regular file",
+        ) as file:
             size = file.seek(0, io.SEEK_END)
             if size > _HEADER_LIMIT:
                 raise CheckpointError(
@@ -352,10 +352,8 @@ class CheckpointManifest(Mapping[str, FileTensor | GgufEntry]):
 
     @classmethod
     def _open_gguf(cls, raw_path: Path) -> Self:
-        with raw_path.open("rb") as file:
+        with _open_regular_file(raw_path) as file:
             fd = file.fileno()
-            if not stat.S_ISREG(os.fstat(fd).st_mode):
-                raise CheckpointError(f"checkpoint {raw_path} is not a regular file")
             ref = FileRef.from_fd(raw_path, fd)
             raw_entries = _read_gguf_header(file, ref.size)
             ref.verify_fd(fd)
@@ -365,7 +363,7 @@ class CheckpointManifest(Mapping[str, FileTensor | GgufEntry]):
             if isinstance(raw, _UnsupportedTensor):
                 entries[name] = raw
             elif raw.quant_type is not None:
-                if len(raw.shape) != 2:
+                if len(raw.shape) != 2 or raw.shape[1] == 0:
                     entries[name] = _UnsupportedGgufShape(raw.shape)
                 else:
                     assert raw.packed_shape is not None
@@ -409,6 +407,10 @@ class CheckpointManifest(Mapping[str, FileTensor | GgufEntry]):
         if isinstance(entry, _UnsupportedTensor):
             raise CheckpointError(f"unsupported GGUF quantization type {entry.quant_type!r} for {name!r}")
         if isinstance(entry, _UnsupportedGgufShape):
+            if len(entry.shape) == 2 and entry.shape[1] == 0:
+                raise CheckpointError(
+                    f"quantized GGUF tensor {name!r} must have non-zero columns, got {entry.shape}"
+                )
             raise CheckpointError(f"quantized GGUF tensor {name!r} must be a matrix, got {entry.shape}")
         return entry
 
@@ -448,7 +450,6 @@ class CheckpointManifest(Mapping[str, FileTensor | GgufEntry]):
 
     def read_bytes(self, name: str, *, max_bytes: int) -> bytes:
         """Read exact raw payload bytes for ``name``, enforcing ``nbytes <= max_bytes`` before allocation."""
-        _validate_int(max_bytes, "max_bytes", minimum=0)
         entry = self[name]
         source = entry.data if isinstance(entry, GgufEntry) else entry
         return source.read_bytes(max_bytes=max_bytes)
@@ -570,6 +571,9 @@ _GGUF_PLAIN_TAGS: dict[int, str] = {
 }
 _GGUF_READ_CHUNK_BYTES = 64 * 1024
 _GGUF_MAX_NESTING_DEPTH = 64
+_GGUF_MAX_DIMS = 4
+_GGUF_MAX_KEY_BYTES = 65_535
+_GGUF_MAX_TENSOR_NAME_BYTES = 64
 
 
 class _GgufReader:
@@ -685,13 +689,13 @@ class _GgufReader:
         self._buf_len = 0
         self._file.seek(self._file_pos)
 
-    def read_string(self) -> bytes:
+    def read_string(self, *, max_length: int = _HEADER_LIMIT) -> bytes:
         length = self.read_u64()
         if length > self.remaining:
             raise CheckpointError("malformed GGUF header: a string extends past the end of the file")
-        if length > _HEADER_LIMIT:
+        if length > max_length:
             raise CheckpointError(
-                f"malformed GGUF header: string length {length} exceeds the {_HEADER_LIMIT}-byte limit"
+                f"malformed GGUF header: string length {length} exceeds the {max_length}-byte limit"
             )
         return self.read_exact(length)
 
@@ -726,7 +730,7 @@ def _read_gguf_metadata_alignment(reader: _GgufReader, metadata_count: int) -> i
         raise CheckpointError("malformed GGUF header: metadata count exceeds file size")
     alignment = 32
     for _ in range(metadata_count):
-        key = reader.read_string()
+        key = reader.read_string(max_length=_GGUF_MAX_KEY_BYTES)
         value_type = reader.read_u32()
         if key == b"general.alignment":
             if value_type != _GGUF_UINT32:
@@ -744,8 +748,13 @@ def _read_gguf_tensor_infos(reader: _GgufReader, tensor_count: int) -> list[tupl
         raise CheckpointError("malformed GGUF header: tensor count exceeds file size")
     infos: list[tuple[str, tuple[int, ...], int, int]] = []
     for _ in range(tensor_count):
-        name = reader.read_string()
+        name = reader.read_string(max_length=_GGUF_MAX_TENSOR_NAME_BYTES)
         dimension_count = reader.read_u32()
+        if dimension_count > _GGUF_MAX_DIMS:
+            raise CheckpointError(
+                f"malformed GGUF header: tensor has {dimension_count} dimensions, "
+                f"exceeding the {_GGUF_MAX_DIMS}-dimension limit"
+            )
         dims_bytes = 8 * dimension_count
         if dims_bytes + _GGUF_TYPE_AND_COUNT.size > reader.remaining:
             raise CheckpointError("malformed GGUF header: tensor dimensions extend past the end of the file")
@@ -821,7 +830,7 @@ def _gguf_entry(
         entry = _TensorEntry(dtype, tag, shape, offset, meta.numel() * meta.element_size())
     elif quant_type in GGUF_QUANT_SIZES:
         block_size, type_size = GGUF_QUANT_SIZES[GGUFQuantizationType(quant_type)]
-        if not shape or shape[-1] == 0 or shape[-1] % block_size:
+        if not shape or shape[-1] % block_size:
             raise CheckpointError(f"GGUF tensor {name!r} has rows that are not whole {block_size}-value blocks")
         packed_shape = (*shape[:-1], shape[-1] // block_size * type_size)
         try:
@@ -840,23 +849,57 @@ def _gguf_entry(
     return entry
 
 
-def _read_safetensors_file(
+def _open_regular_file(
     path: Path,
     *,
     missing_error: str | None = None,
-) -> tuple[FileRef, dict[str, _TensorEntry], dict[str, str] | None]:
+    not_regular_error: str | None = None,
+) -> io.BufferedReader:
     if missing_error is not None and path.is_dir():
         raise CheckpointError(missing_error)
+    nonblock = cast(int | None, getattr(os, "O_NONBLOCK", None))
+    if nonblock is not None:
+        cloexec = cast(int, getattr(os, "O_CLOEXEC", 0))
+        try:
+            fd = os.open(path, os.O_RDONLY | nonblock | cloexec)
+        except (FileNotFoundError, IsADirectoryError) as error:
+            if missing_error is not None:
+                raise CheckpointError(missing_error) from error
+            raise
+        try:
+            st = os.fstat(fd)
+            if missing_error is not None and stat.S_ISDIR(st.st_mode):
+                raise CheckpointError(missing_error)
+            if not stat.S_ISREG(st.st_mode):
+                raise CheckpointError(not_regular_error or f"checkpoint {path} is not a regular file")
+            return cast(io.BufferedReader, os.fdopen(fd, "rb"))
+        except BaseException:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+            raise
     try:
         file = path.open("rb")
     except (FileNotFoundError, IsADirectoryError) as error:
         if missing_error is not None:
             raise CheckpointError(missing_error) from error
         raise
-    with file:
+    try:
+        if not stat.S_ISREG(os.fstat(file.fileno()).st_mode):
+            raise CheckpointError(not_regular_error or f"checkpoint {path} is not a regular file")
+        return file
+    except BaseException:
+        with contextlib.suppress(OSError):
+            file.close()
+        raise
+
+
+def _read_safetensors_file(
+    path: Path,
+    *,
+    missing_error: str | None = None,
+) -> tuple[FileRef, dict[str, _TensorEntry], dict[str, str] | None]:
+    with _open_regular_file(path, missing_error=missing_error) as file:
         fd = file.fileno()
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
-            raise CheckpointError(f"checkpoint {path} is not a regular file")
         ref = FileRef.from_fd(path, fd)
         raw_entries, metadata = _read_header(file, ref.size)
         ref.verify_fd(fd)

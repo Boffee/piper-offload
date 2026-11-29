@@ -516,7 +516,8 @@ def test_gguf_entry_slice_rows_and_read_cpu(checkpoint, monkeypatch: pytest.Monk
 
     # Empty end slice reads cleanly with zero I/O and max_bytes=0.
     with monkeypatch.context() as patch:
-        patch.setattr(file_tensor_module, "read_file_slice_buffered", forbid_open)
+        patch.setattr(file_tensor_module, "open_verified_file_ref", forbid_open)
+        patch.setattr(file_tensor_module, "_read_opened_exact", forbid_open)
         empty_param = empty_end.read_cpu(max_bytes=0)
     assert isinstance(empty_param, GgufParameter)
     assert empty_param.shape == (0, 64)
@@ -524,7 +525,8 @@ def test_gguf_entry_slice_rows_and_read_cpu(checkpoint, monkeypatch: pytest.Monk
 
     # read_cpu enforces max_bytes upfront before I/O and clears inference_mode.
     with monkeypatch.context() as patch:
-        patch.setattr(file_tensor_module, "read_file_slice_buffered", forbid_open)
+        patch.setattr(file_tensor_module, "open_verified_file_ref", forbid_open)
+        patch.setattr(file_tensor_module, "_read_opened_exact", forbid_open)
         with pytest.raises(ValueError, match="exceeding max_bytes"):
             mid.read_cpu(max_bytes=mid.nbytes - 1)
     with torch.inference_mode():
@@ -662,7 +664,7 @@ def test_manifest_gguf_large_tokenizer_skip_rank_validation_and_edge_shapes(
     assert empty_t.shape == (0, 4) and empty_t.dtype is torch.float16
 
 
-def test_manifest_gguf_rejects_bad_headers_dos_counts_and_zero_cols(tmp_path: Path) -> None:
+def test_manifest_gguf_rejects_bad_headers_dos_counts_and_tight_limits(tmp_path: Path) -> None:
     with pytest.raises(CheckpointError, match="byte-swapped"):
         CheckpointManifest.open(_FIXTURES / "two-tensors-be.gguf")
 
@@ -682,7 +684,25 @@ def test_manifest_gguf_rejects_bad_headers_dos_counts_and_zero_cols(tmp_path: Pa
         with pytest.raises(CheckpointError, match=message):
             CheckpointManifest.open(bad_path)
 
-    # Huge metadata_count, huge tensor_count, excessive array nesting, and 0-column quantized tensor.
+    # Huge metadata_count, huge tensor_count, excessive nesting, and tight dimension/key/name caps
+    # inside padded multi-MB headers (fail before allocating huge tuples/strings).
+    huge_dims_payload = (
+        struct.pack("<4sIQQ", b"GGUF", 3, 1, 0)
+        + _gguf_str(b"x")
+        + struct.pack("<I", 500_000)
+        + b"\0" * (4 * 1024 * 1024)
+    )
+    long_name_payload = (
+        struct.pack("<4sIQQ", b"GGUF", 3, 1, 0)
+        + _gguf_str(b"n" * 65)
+        + struct.pack("<I", 1)
+        + b"\0" * 1024
+    )
+    long_key_payload = (
+        struct.pack("<4sIQQ", b"GGUF", 3, 0, 1)
+        + struct.pack("<Q", 65_536)
+        + b"\0" * 100_000
+    )
     for payload, message in (
         (struct.pack("<4sIQQ", b"GGUF", 3, 0, 1 << 50) + b"\0" * 32, "metadata count exceeds file size"),
         (struct.pack("<4sIQQ", b"GGUF", 3, 1 << 50, 0) + b"\0" * 32, "tensor count exceeds file size"),
@@ -694,18 +714,43 @@ def test_manifest_gguf_rejects_bad_headers_dos_counts_and_zero_cols(tmp_path: Pa
             + struct.pack("<IQ", 4, 0),
             "nesting too deep",
         ),
-        (
-            _build_synthetic_gguf(
-                metadata_blobs=[],
-                tensors=[("zero_col", (4, 0), int(GGUFQuantizationType.Q4_0), b"")],
-            ),
-            "not whole 32-value blocks",
-        ),
+        (huge_dims_payload, "exceeding the 4-dimension limit"),
+        (long_name_payload, "exceeds the 64-byte limit"),
+        (long_key_payload, "exceeds the 65535-byte limit"),
     ):
         bad_path = tmp_path / "crafted.gguf"
         bad_path.write_bytes(payload)
         with pytest.raises(CheckpointError, match=message):
             CheckpointManifest.open(bad_path)
+
+
+def test_gguf_zero_column_quantized_preserves_legacy_mapped_and_defers_manifest(tmp_path: Path) -> None:
+    bias = torch.arange(4, dtype=torch.float32)
+    bias_bytes = bytes(memoryview(bytearray(bias.untyped_storage()))[: bias.nbytes])
+    gguf_bytes = _build_synthetic_gguf(
+        metadata_blobs=[],
+        tensors=[
+            ("zero_col", (2, 0), int(GGUFQuantizationType.Q4_0), b""),
+            ("bias", (4,), int(GGUFQuantizationType.F32), bias_bytes),
+        ],
+    )
+    path = tmp_path / "zero_col.gguf"
+    path.write_bytes(gguf_bytes)
+
+    # Legacy MappedCheckpoint continues opening and returning zero-column Q4_0 as on main.
+    with MappedCheckpoint(path) as legacy:
+        param = legacy.get_tensor("zero_col")
+        assert isinstance(param, GgufParameter)
+        assert param.shape == (2, 0)
+        assert param.as_tensor().shape == (2, 0)
+        torch.testing.assert_close(legacy.get_tensor("bias"), bias)
+
+    # CheckpointManifest opens without error so valid siblings load, while zero-col access fails loudly.
+    manifest = CheckpointManifest.open(path)
+    assert list(manifest) == ["bias", "zero_col"]
+    torch.testing.assert_close(manifest.read_tensor("bias", max_bytes=bias.nbytes), bias)
+    with pytest.raises(CheckpointError, match="non-zero columns"):
+        _ = manifest["zero_col"]
 
 
 def test_manifest_gguf_allows_immediate_os_replace_and_detects_replacement(tmp_path: Path) -> None:

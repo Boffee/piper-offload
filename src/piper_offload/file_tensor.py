@@ -5,13 +5,15 @@ from __future__ import annotations
 import io
 import math
 import os
+import stat
 import sys
 import threading
 import weakref
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Self, cast
+from typing import Generic, Self, TypeVar, cast
 
 import torch
 
@@ -22,9 +24,11 @@ _READER_LOCKS_GUARD = threading.Lock()
 _READER_LOCKS: weakref.WeakKeyDictionary[io.BufferedReader, threading.Lock] = weakref.WeakKeyDictionary()
 
 
-def _validate_exact_int(value: int, name: str) -> None:
+def _validate_exact_int(value: int, name: str, *, minimum: int | None = None) -> None:
     if isinstance(value, bool) or not isinstance(value, int):
         raise TypeError(f"{name} must be an integer, got {value!r}.")
+    if minimum is not None and value < minimum:
+        raise ValueError(f"{name} must be >= {minimum}, got {value!r}.")
 
 
 def _normalize_byte_view(view: memoryview) -> tuple[memoryview, memoryview | None]:
@@ -63,8 +67,9 @@ class FileRef:
     def __post_init__(self) -> None:
         if not isinstance(self.path, Path):
             raise TypeError(f"FileRef.path must be a Path, got {type(self.path).__name__}.")
-        _validate_exact_int(self.dev, "FileRef.dev")
-        _validate_exact_int(self.ino, "FileRef.ino")
+        object.__setattr__(self, "path", self.path.resolve())
+        _validate_exact_int(self.dev, "FileRef.dev", minimum=0)
+        _validate_exact_int(self.ino, "FileRef.ino", minimum=0)
         if self.ino == 0:
             raise OSError(
                 f"Cannot create FileRef for {self.path}: filesystem reported st_ino == 0 "
@@ -114,11 +119,14 @@ class FileRef:
             raise OSError(f"File {self.path} changed since FileRef was captured: {detail}.")
 
 
+_F_co = TypeVar("_F_co", bound=io.BufferedReader | FileRef, default=io.BufferedReader | FileRef, covariant=True)
+
+
 @dataclass(frozen=True, slots=True)
-class FileSlice:
+class FileSlice(Generic[_F_co]):
     """Byte range ``[offset, offset + length)`` in a :class:`FileRef` or open ``BufferedReader``."""
 
-    file: io.BufferedReader | FileRef
+    file: _F_co
     offset: int
     length: int
 
@@ -182,11 +190,15 @@ def _seek_readinto_exact(
         done += count
 
 
-def _read_source_buffered(
-    file_source: io.BufferedReader | FileRef,
-    file_offset: int,
-    target: memoryview,
-) -> None:
+def _check_regular_fd(ref: FileRef, fd: int) -> None:
+    if not stat.S_ISREG(os.fstat(fd).st_mode):
+        raise OSError(f"File {ref.path} is not a regular file.")
+    ref.verify_fd(fd)
+
+
+@contextmanager
+def open_verified_file_ref(ref: FileRef) -> Iterator[int | io.FileIO]:
+    """Open ``ref.path`` non-blockingly on POSIX, verify regular-file & ``FileRef`` identity, and close."""
     preadv = cast(
         Callable[[int, Sequence[memoryview], int], int] | None,
         getattr(os, "preadv", None),
@@ -195,25 +207,75 @@ def _read_source_buffered(
         Callable[[int, int, int], bytes] | None,
         getattr(os, "pread", None),
     )
-    if isinstance(file_source, FileRef):
-        if preadv is not None or pread is not None:
-            flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0)
-            fd = os.open(file_source.path, flags)
-            try:
-                file_source.verify_fd(fd)
-                if preadv is not None:
-                    _preadv_exact(preadv, fd, file_offset, target)
-                else:
-                    assert pread is not None
-                    _pread_exact(pread, fd, file_offset, target)
-            finally:
-                os.close(fd)
-            return
-        with open(file_source.path, "rb", buffering=0) as raw:
-            file_source.verify_fd(raw.fileno())
-            _seek_readinto_exact(raw, file_offset, target)
+    nonblock = getattr(os, "O_NONBLOCK", 0)
+    cloexec = getattr(os, "O_CLOEXEC", 0)
+    if preadv is not None or pread is not None:
+        fd = os.open(ref.path, os.O_RDONLY | nonblock | cloexec)
+        try:
+            _check_regular_fd(ref, fd)
+            yield fd
+        finally:
+            os.close(fd)
         return
 
+    if hasattr(os, "O_NONBLOCK"):
+        fd = os.open(ref.path, os.O_RDONLY | nonblock | cloexec)
+        try:
+            _check_regular_fd(ref, fd)
+            raw = cast(io.FileIO, os.fdopen(fd, "rb", buffering=0))
+        except BaseException:
+            os.close(fd)
+            raise
+        with raw:
+            yield raw
+        return
+
+    with open(ref.path, "rb", buffering=0) as raw:
+        _check_regular_fd(ref, raw.fileno())
+        yield raw
+
+
+def _read_opened_exact(
+    handle: int | io.FileIO,
+    file_offset: int,
+    target: memoryview,
+) -> None:
+    if isinstance(handle, int):
+        preadv = cast(
+            Callable[[int, Sequence[memoryview], int], int] | None,
+            getattr(os, "preadv", None),
+        )
+        if preadv is not None:
+            _preadv_exact(preadv, handle, file_offset, target)
+            return
+        pread = cast(
+            Callable[[int, int, int], bytes] | None,
+            getattr(os, "pread", None),
+        )
+        assert pread is not None
+        _pread_exact(pread, handle, file_offset, target)
+        return
+    _seek_readinto_exact(handle, file_offset, target)
+
+
+def _read_source_buffered(
+    file_source: io.BufferedReader | FileRef,
+    file_offset: int,
+    target: memoryview,
+) -> None:
+    if isinstance(file_source, FileRef):
+        with open_verified_file_ref(file_source) as handle:
+            _read_opened_exact(handle, file_offset, target)
+        return
+
+    preadv = cast(
+        Callable[[int, Sequence[memoryview], int], int] | None,
+        getattr(os, "preadv", None),
+    )
+    pread = cast(
+        Callable[[int, int, int], bytes] | None,
+        getattr(os, "pread", None),
+    )
     if getattr(file_source, "closed", False):
         raise ValueError("I/O operation on closed file.")
     if preadv is not None:
@@ -279,7 +341,7 @@ class FileTensor:
     ``nbytes == numel * dtype.itemsize == slice.length``.
     """
 
-    slice: FileSlice
+    slice: FileSlice[FileRef]
     dtype: torch.dtype
     shape: tuple[int, ...]
 
@@ -376,33 +438,37 @@ class FileTensor:
             shape=new_shape,
         )
 
-    def _enforce_max_bytes(self, max_bytes: int | None) -> None:
-        if max_bytes is not None:
-            _validate_int(max_bytes, "max_bytes", minimum=0)
-            if self.nbytes > max_bytes:
-                raise ValueError(
-                    f"FileTensor requires {self.nbytes} bytes, exceeding max_bytes={max_bytes}."
-                )
+    def _enforce_max_bytes(self, max_bytes: int | None, *, required: bool) -> None:
+        if not required and max_bytes is None:
+            return
+        _validate_int(cast(int, max_bytes), "max_bytes", minimum=0)
+        assert max_bytes is not None
+        if self.nbytes > max_bytes:
+            raise ValueError(
+                f"FileTensor requires {self.nbytes} bytes, exceeding max_bytes={max_bytes}."
+            )
 
-    def read_bytes(self, *, max_bytes: int | None = None) -> bytes:
+    def read_bytes(self, *, max_bytes: int) -> bytes:
         """Read exact payload bytes via open -> verify -> positional read -> close."""
-        self._enforce_max_bytes(max_bytes)
+        self._enforce_max_bytes(max_bytes, required=True)
         if self.nbytes == 0:
             return b""
-        buf = bytearray(self.nbytes)
-        with memoryview(buf) as mv:
-            read_file_slice_buffered(self.slice, mv)
+        with open_verified_file_ref(self.file_ref) as handle:
+            buf = bytearray(self.nbytes)
+            with memoryview(buf) as mv:
+                _read_opened_exact(handle, self.slice.offset, mv)
         return bytes(buf)
 
     def read_cpu(self, *, max_bytes: int | None = None) -> torch.Tensor:
         """Read exact payload into an owned CPU tensor via open -> verify -> positional read -> close."""
-        self._enforce_max_bytes(max_bytes)
+        self._enforce_max_bytes(max_bytes, required=False)
         if self.nbytes == 0:
             with torch.inference_mode(False):
                 return torch.empty(self.shape, dtype=self.dtype, device="cpu")
-        buf = bytearray(self.nbytes)
-        with memoryview(buf) as mv:
-            read_file_slice_buffered(self.slice, mv)
+        with open_verified_file_ref(self.file_ref) as handle:
+            buf = bytearray(self.nbytes)
+            with memoryview(buf) as mv:
+                _read_opened_exact(handle, self.slice.offset, mv)
         with torch.inference_mode(False):
             return torch.frombuffer(buf, dtype=self.dtype).reshape(self.shape)
 
