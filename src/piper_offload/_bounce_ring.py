@@ -6,8 +6,9 @@ import mmap
 import threading
 import weakref
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Callable, Generator
 from concurrent.futures import Future
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Self, cast
@@ -176,10 +177,12 @@ class PinnedBounceRing:
         self._cv = threading.Condition(self._lock)
         self._state = _RingState.UNINITIALIZED
         self._permanently_disabled = False
+        self._closing_requested = False
         self._closing_active = False
         self._geom: _RingGeometry | None = None
         self._res = _RingResources()
         self._finalizer: weakref.finalize[[_RingResources], Any] | None = None
+        self._active_ops = 0
         self._checked_out = 0
         self._registration_failures = 0
         self._unregistration_failures = 0
@@ -194,6 +197,40 @@ class PinnedBounceRing:
         """Return whether registration was refused for this ring."""
         with self._lock:
             return self._permanently_disabled
+
+    @property
+    def is_usable(self) -> bool:
+        """Return whether this ring is neither disabled, poisoned, nor closing/closed."""
+        with self._lock:
+            return (
+                not self._permanently_disabled
+                and not self._res.poisoned
+                and not self._closing_requested
+                and self._state not in (_RingState.CLOSING, _RingState.CLOSED)
+            )
+
+    @contextmanager
+    def use(self) -> Generator[bool]:
+        """Hold an active-transfer guard; yield ``False`` if closing, closed, poisoned, or disabled."""
+        with self._lock:
+            usable = not (
+                self._permanently_disabled
+                or self._res.poisoned
+                or self._closing_requested
+                or self._state in (_RingState.CLOSING, _RingState.CLOSED)
+            )
+            if usable:
+                self._active_ops += 1
+        if not usable:
+            yield False
+            return
+        try:
+            yield True
+        finally:
+            with self._lock:
+                self._active_ops -= 1
+                if self._active_ops == 0:
+                    self._cv.notify_all()
 
     @property
     def reserved_bytes(self) -> int:
@@ -278,7 +315,11 @@ class PinnedBounceRing:
     def _acquire_init_slot(self) -> tuple[bool, _RingGeometry | None]:
         while True:
             with self._lock:
-                if self._state in (_RingState.CLOSING, _RingState.CLOSED) or self._permanently_disabled:
+                if (
+                    self._state in (_RingState.CLOSING, _RingState.CLOSED)
+                    or self._closing_requested
+                    or self._permanently_disabled
+                ):
                     return False, None
                 if self._state is _RingState.READY:
                     return False, self._geom
@@ -848,16 +889,22 @@ class PinnedBounceRing:
                 self._cv.wait()
             if self._state is _RingState.CLOSED:
                 return
-            if self._state is _RingState.UNINITIALIZED:
-                self._state = _RingState.CLOSED
-                self._cv.notify_all()
-                return
-            self._state = _RingState.CLOSING
+            self._closing_requested = True
             self._closing_active = True
             self._cv.notify_all()
 
         try:
             with self._lock:
+                while self._active_ops > 0 or self._state is _RingState.INITIALIZING:
+                    self._cv.wait()
+                if self._state is _RingState.CLOSED:
+                    return
+                if self._state is _RingState.UNINITIALIZED:
+                    self._state = _RingState.CLOSED
+                    self._cv.notify_all()
+                    return
+                self._state = _RingState.CLOSING
+                self._cv.notify_all()
                 while self._checked_out > 0:
                     self._cv.wait()
                 slots = list(self._res.slots or ())

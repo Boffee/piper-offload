@@ -235,7 +235,7 @@ def test_pins_owned_copy_and_eviction_releases_it(checkpoint):
     with manager.acquire([raw]) as lease:
         assert lease.registered_bytes == raw.nbytes
         assert backend.register_calls[0][0] != raw.data_ptr()
-        alloc = manager._registrations[raw.data_ptr()].copy
+        alloc = manager._file_cache.entries[raw.data_ptr()].alloc
         assert isinstance(alloc, ArenaAllocation)
         assert not alloc.released
         assert manager.stats.copy_bytes > 0

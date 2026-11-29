@@ -8,11 +8,12 @@ decisions controlled by independent budgets.
 | What is retained | Control | What it accounts for |
 |---|---|---|
 | Models and adapters | [Cache budget and eviction](models.md#releasing-and-inspecting-resources) | Logical backing bytes in cached stores |
-| Tier 2a pinned memory & CUDA/HIP registrations | `host_pin_manager.max_pinned_bytes` | In-place registered OS pages, Tier 2a pinned checkpoint slabs, and `PinnedBounceRing` reservations |
+| Tier 2a pinned memory & CUDA/HIP registrations | `host_pin_manager.max_pinned_bytes` | In-place registered OS pages (page-rounded per storage) and Tier 2a pinned checkpoint slabs (with sticky `PinnedBounceRing` reported separately in `stats.bounce_bytes`) |
 | Tier 2b private overflow memory | `host_pin_manager.max_private_bytes` | Tier 2b private pageable overflow slabs holding evicted checkpoint copies |
 
-These are not limits on total process RSS. Total managed host memory is bounded by
-`max_pinned_bytes + max_private_bytes`. Unpinned file mappings and allocations
+These are not limits on total process RSS. Total managed Tier 2a + Tier 2b
+host memory is bounded by `max_pinned_bytes + max_private_bytes` (plus the sticky
+16 MiB `PinnedBounceRing` when active). Unpinned file mappings and allocations
 outside the managed arenas remain under OS page-cache management.
 
 ## Set host memory budgets
@@ -74,9 +75,9 @@ print(host_pin_manager.stats)
 
 | Measurement | Meaning |
 |---|---|
-| `pinned_bytes` | In-place registered OS pages + `copy_bytes` + `bounce_bytes` |
+| `pinned_bytes` | In-place registered OS pages (page-rounded) + `copy_bytes` |
 | `copy_bytes` | Reserved Tier 2a pinned slab arena bytes for checkpoint copies |
-| `bounce_bytes` | Reserved `PinnedBounceRing` bytes for pipelined CUDA transfers |
+| `bounce_bytes` | Reserved sticky `PinnedBounceRing` bytes for pipelined CUDA transfers (tracked separately from `max_pinned_bytes`) |
 | `private_copy_bytes` | Reserved Tier 2b private pageable slab arena bytes |
 | `max_pinned_bytes` / `max_private_bytes` | Configured Tier 2a pin ceiling / independent Tier 2b private ceiling |
 | `registrations` / `idle_registrations` | Current pinned registrations / those available for eviction |
@@ -93,8 +94,10 @@ retires its entry and trims empty slabs once active leases close.
 
 `host_pin_manager.clear()` unregisters idle in-place registrations, releases all
 idle Tier 2a and Tier 2b copies, trims empty slabs, and closes the bounce ring,
-while keeping active leases valid. Bytes remaining after `clear()` belong to
-active leases or retained failed unregistrations.
+while keeping active leases valid. Any bytes remaining in `stats` after
+`clear()` belong to active leases; failed unregistrations detach from budget
+accounting and retain their storage or mapping safely in process memory without
+retries.
 
 ## Preserve checkpoint backing
 
@@ -172,14 +175,15 @@ bounded streaming handle cache (up to 32 idle handles):
    pageable `HostSlabArena` bounded independently by `max_private_bytes`. A
    later pinning acquisition promotes the copy back into Tier 2a in RAM without
    re-reading disk.
-3. **Lazy fixed-geometry `PinnedBounceRing`:** Transfers to CUDA from Tier 2b
+3. **Lazy sticky `PinnedBounceRing`:** Transfers to CUDA from Tier 2b
    private copies, uncached checkpoint `FileSlice` tensors, or eligible pageable
-   CPU tensors stream through a pre-pinned circular staging ring
+   CPU tensors stream through a sticky pre-pinned circular staging ring
    (`PinnedBounceRing`, `4 x 4 MiB = 16 MiB` default, disabled when
-   `bounce_slots == 0`, `max_pinned_bytes == 0`, or when `max_pinned_bytes` is
-   smaller than the ring). An uncached `FileSlice -> CUDA` transfer reads
-   straight from disk through the bounce ring to the GPU without leaving extra
-   bytes in host RAM.
+   `bounce_slots == 0` or `max_pinned_bytes == 0`, and released on `clear()` or
+   when `max_pinned_bytes = 0`). Its reservation is reported separately via
+   `stats.bounce_bytes` rather than counting against `max_pinned_bytes`. An
+   uncached `FileSlice -> CUDA` transfer reads straight from disk through the
+   bounce ring to the GPU without leaving extra bytes in host RAM.
 
 Storage without file provenance registers in place so mutable shared relay
 buffers and non-file tensors preserve in-place semantics.
@@ -225,11 +229,12 @@ and `nbytes` describe only its view. Deduplicate storages when counting them.
 
 ### Registration and failure behavior
 
-In-place registrations cover whole storages. Views share their storage's
-registration; distinct in-place storages sharing a boundary page count that
-page once against the budget. Use views of one storage for aliases: distinct
-overlapping byte ranges are rejected. Do not resize storage or register or
-unregister it independently while the manager owns it.
+In-place registrations cover whole storages and charge whole OS pages rounded
+up per storage (`HostSlabArena` Tier 2a/2b spans are likewise page-aligned).
+Views share their storage's registration. Use views of one storage for aliases:
+distinct overlapping raw storages are unsupported, and exact same-pointer
+size mismatches are rejected. Do not resize storage or register or unregister
+it independently while the manager owns it.
 
 A storage left pageable stays pageable until all its active leases close, even
 if capacity becomes available. Dropping its tensor owners retires an entry,
@@ -243,9 +248,9 @@ acquisition stays pageable. An invalid-value refusal
 affects only that range; later requests still run. Allocation or Direct I/O read
 failures also leave affected storage pageable. Unexpected runtime errors,
 including foreign registrations, propagate as `HostRegistrationError`; errors
-from prior GPU work are not hidden. Failed unregistration of an in-place
-range retains it and its budget charge for a later retry through `clear()` or
-budget pressure; failed unregistration of a Tier 2a slab or `PinnedBounceRing`
-retains the underlying mapping safely in process memory without further retries.
+from prior GPU work are not hidden. Failed unregistration of an in-place range,
+Tier 2a slab, or `PinnedBounceRing` detaches the entry or mapping from budget
+accounting and retains the storage or backing mapping safely in process memory
+without further retries.
 
 [Back to the README](../README.md)

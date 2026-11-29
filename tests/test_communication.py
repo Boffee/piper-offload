@@ -1764,7 +1764,7 @@ def test_ipc_transport_cpu_collectives_leave_ipc_inactive(tmp_path):
 
 def test_shared_mapping_survives_failed_unregistration(monkeypatch, tmp_path):
     import weakref
-    from piper_offload import _relay_shared
+    from piper_offload import _pin_stores, _relay_shared
 
     create = _relay_shared._create_mapping
     mappings = []
@@ -1784,19 +1784,37 @@ def test_shared_mapping_survives_failed_unregistration(monkeypatch, tmp_path):
             if self.fail:
                 raise RuntimeError("injected unregister failure")
 
+    with _pin_stores._RETAINED_STORAGES_LOCK:
+        before_keys = set(_pin_stores._RETAINED_STORAGES)
+
     monkeypatch.setattr(_relay_shared, "_create_mapping", capture)
     store = dist.FileStore(str(tmp_path / "mapping-lifetime"), 1)
     tensor = _relay_shared.create_shared_buffer(store, 0, 1, 4096, timedelta(seconds=2))
     backend = Registration()
     manager = PinManager(backend=backend)
-    manager.acquire([tensor]).close()
-    del tensor
-    gc.collect()
-    assert mappings[0]() is not None
-    assert not mappings[0]().closed
-    assert manager.stats.pinned_bytes == 4096
-    backend.fail = False
-    manager.clear()
+    try:
+        manager.acquire([tensor]).close()
+        del tensor
+        gc.collect()
+        assert mappings[0]() is not None
+        assert not mappings[0]().closed
+        assert manager.stats.unregistration_failures == 1
+        assert manager.stats.pinned_bytes == 0
+        with _pin_stores._RETAINED_STORAGES_LOCK:
+            assert len(set(_pin_stores._RETAINED_STORAGES) - before_keys) == 1
+
+        backend.fail = False
+        manager.clear()
+        gc.collect()
+        assert manager.stats.unregistration_failures == 1
+        assert mappings[0]() is not None
+        assert not mappings[0]().closed
+    finally:
+        backend.fail = False
+        manager.clear()
+        with _pin_stores._RETAINED_STORAGES_LOCK:
+            for key in set(_pin_stores._RETAINED_STORAGES) - before_keys:
+                _pin_stores._RETAINED_STORAGES.pop(key, None)
     gc.collect()
     assert mappings[0]() is None
 
