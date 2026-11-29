@@ -5,18 +5,10 @@ import mmap
 import threading
 import warnings
 import weakref
-from dataclasses import dataclass
 
 import torch
 
-
-@dataclass(frozen=True, slots=True)
-class FileSlice:
-    """Where a storage's bytes live: ``length`` bytes at ``offset`` in the reader's open ``file``."""
-
-    file: io.BufferedReader
-    offset: int
-    length: int
+from .file_tensor import FileSlice
 
 
 class MappedFile:

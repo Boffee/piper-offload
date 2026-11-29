@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import io
 import mmap
 import threading
 import weakref
@@ -17,7 +16,7 @@ import torch
 
 from . import _host_memory as host_memory
 from . import _transfer_priority as transfer_priority
-from ._direct_io import AlignedSpan, DirectFileReader, align_span
+from ._direct_io import AlignedSpan, DirectFileReader, FileSource, align_span
 from ._host_memory import AlignedRegion
 from ._host_region import (
     _align_down,
@@ -28,7 +27,7 @@ from ._host_region import (
     _validate_int,
 )
 from ._host_registration import HostRegistrationBackend, HostRegistrationError, RuntimeHostRegistration
-from .checkpoint import FileSlice
+from .file_tensor import FileSlice
 
 DEFAULT_BOUNCE_SLOT_BYTES = 4 * 1024 * 1024
 DEFAULT_BOUNCE_SLOTS = 4
@@ -493,7 +492,7 @@ class PinnedBounceRing:
         self,
         slot: _BounceSlot,
         reader: DirectFileReader,
-        file_obj: io.BufferedReader,
+        file_obj: FileSource,
         span: AlignedSpan,
     ) -> int:
         region = self._res.backing.region if self._res.backing is not None else None
@@ -548,7 +547,7 @@ class PinnedBounceRing:
     def _submit_prefetch_slot(
         self,
         reader: DirectFileReader,
-        file_obj: io.BufferedReader,
+        file_obj: FileSource,
         chunk: tuple[int, int, AlignedSpan],
         *,
         blocking: bool,
@@ -590,7 +589,7 @@ class PinnedBounceRing:
         next_idx: int,
         limit: int,
         reader: DirectFileReader,
-        file_obj: io.BufferedReader,
+        file_obj: FileSource,
         *,
         allow_first_blocking: bool = False,
     ) -> int:
