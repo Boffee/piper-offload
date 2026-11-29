@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import gc
 import mmap
 import os
 import random
 import sys
+import weakref
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -458,6 +460,37 @@ class TestFileTensor:
         # 3. With real verify_fd restored, truncated file fails verify_fd immediately.
         with pytest.raises(OSError, match="size 40 != 128"):
             ft.read_bytes()
+
+    def test_weakref_support_on_file_tensor_and_derived_views(self, tmp_path: Path) -> None:
+        path = tmp_path / "weak.bin"
+        src = torch.arange(24, dtype=torch.float32).reshape(6, 4)
+        ref, offset, length = _write_tensor_bytes(path, src)
+
+        ft: FileTensor | None = FileTensor(FileSlice(ref, offset, length), torch.float32, (6, 4))
+        reshaped: FileTensor | None = ft.reshape((2, 12))
+        sliced: FileTensor | None = ft.slice_dim0(1, 4)
+
+        w_ft = weakref.ref(ft)
+        w_reshaped = weakref.ref(reshaped)
+        w_sliced = weakref.ref(sliced)
+        finalized: list[str] = []
+        weakref.finalize(ft, finalized.append, "ft")
+        weakref.finalize(reshaped, finalized.append, "reshaped")
+        weakref.finalize(sliced, finalized.append, "sliced")
+
+        assert w_ft() is ft
+        assert w_reshaped() is reshaped
+        assert w_sliced() is sliced
+
+        ft = None
+        reshaped = None
+        sliced = None
+        gc.collect()
+
+        assert w_ft() is None
+        assert w_reshaped() is None
+        assert w_sliced() is None
+        assert sorted(finalized) == ["ft", "reshaped", "sliced"]
 
 
 class TestReadFileSliceBuffered:

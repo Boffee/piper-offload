@@ -271,7 +271,7 @@ def read_file_slice_buffered(
             temp_cast.release()
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True, slots=True, weakref_slot=True)
 class FileTensor:
     """Strictly contiguous, handle-free tensor descriptor over a :class:`FileRef` byte slice.
 
