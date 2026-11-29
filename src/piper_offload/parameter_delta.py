@@ -7,9 +7,11 @@ from typing import Self
 import torch
 from torch import nn
 
+from .file_tensor import FileTensor
 from .host_param import HostParam
 from .lora import LoRAFactor
 from .tensor_adapter_registry import param_representation
+from .tensor_adapters import RegularAdapter, adapter_name
 
 __all__ = [
     "ParameterDelta",
@@ -26,8 +28,30 @@ def _validate_dense_tensor(source: torch.Tensor) -> None:
         )
     if source.is_meta:
         raise ValueError("Dense parameter deltas must own physical values, not meta storage.")
+    if source.layout is not torch.strided:
+        raise ValueError(f"Dense parameter deltas must have strided layout; got {source.layout}.")
     if not source.is_floating_point():
         raise ValueError(f"Dense parameter deltas must be floating-point; got {source.dtype}.")
+
+
+def _validate_dense_entry(source: object, *, dtype: torch.dtype | None) -> None:
+    """Validate one dense delta entry (plain tensor or :class:`FileTensor`) without disk I/O."""
+    if isinstance(source, FileTensor):
+        if not source.dtype.is_floating_point:
+            raise ValueError(f"Dense parameter deltas must be floating-point; got {source.dtype}.")
+        if dtype is not None and source.dtype is not dtype:
+            raise ValueError(
+                f"Cannot cast FileTensor dense delta from {source.dtype} to {dtype} "
+                "without reading file data."
+            )
+        return
+    if isinstance(source, torch.Tensor):
+        _validate_dense_tensor(source)
+        return
+    raise TypeError(
+        "Dense parameter deltas must be plain torch.Tensor or FileTensor; "
+        f"got {type(source).__name__}."
+    )
 
 
 def _capture_dense_tensor(
@@ -35,7 +59,6 @@ def _capture_dense_tensor(
     *,
     dtype: torch.dtype | None,
 ) -> HostParam:
-    _validate_dense_tensor(source)
     tensor = source if dtype is None or source.dtype is dtype else source.to(dtype=dtype)
     return HostParam(
         nn.Parameter(tensor, requires_grad=False),
@@ -72,7 +95,66 @@ class ParameterDelta:
         if self.dense is not None:
             if not isinstance(self.dense, HostParam):
                 raise ValueError(f"ParameterDelta dense must be a HostParam; got {type(self.dense).__name__}.")
-            _validate_dense_tensor(param_representation(self.dense.make_cpu_param()))
+            if self.dense.is_meta:
+                raise ValueError("Dense parameter deltas must own physical values, not meta storage.")
+            if self.dense.is_file_backed:
+                if not isinstance(self.dense.adapter, RegularAdapter):
+                    raise ValueError(
+                        "Dense parameter deltas must be plain torch.Tensor or RegularAdapter FileTensor values; "
+                        f"got {adapter_name(self.dense.adapter)}."
+                    )
+            elif not isinstance(self.dense.adapter, RegularAdapter):
+                rep = param_representation(self.dense.make_cpu_param())
+                _validate_dense_tensor(rep)
+                if rep.device.type != "cpu":
+                    raise ValueError(
+                        f"Dense parameter deltas must reside on CPU; got {rep.device}."
+                    )
+            if not self.dense.compute_dtype.is_floating_point:
+                raise ValueError(
+                    f"Dense parameter deltas must be floating-point; got {self.dense.compute_dtype}."
+                )
+
+    @classmethod
+    def from_entries(
+        cls,
+        *,
+        a: torch.Tensor | FileTensor | None = None,
+        b: torch.Tensor | FileTensor | None = None,
+        dense: torch.Tensor | FileTensor | None = None,
+        dtype: torch.dtype | None = None,
+        lora_alpha: float | None = None,
+    ) -> Self:
+        """Validate and capture an optional LoRA pair and/or dense delta without disk I/O.
+
+        ``lora_alpha`` belongs to the factors alone; a delta with no factors has
+        no use for it. ``dtype`` casts in-memory tensors, while ``FileTensor``
+        inputs must already match ``dtype`` because casting cannot happen
+        without reading file payloads.
+        """
+        if (a is None) != (b is None):
+            raise ValueError("ParameterDelta requires both LoRA A and LoRA B when either factor is provided.")
+        if dtype is not None and not dtype.is_floating_point:
+            raise ValueError(f"Parameter delta dtype must be floating-point; got {dtype}.")
+        if dense is not None:
+            _validate_dense_entry(dense, dtype=dtype)
+        lora = (
+            None
+            if a is None or b is None
+            else LoRAFactor.from_entries(
+                a,
+                b,
+                dtype=dtype,
+                alpha=lora_alpha,
+            )
+        )
+        if dense is None:
+            dense_backing = None
+        elif isinstance(dense, FileTensor):
+            dense_backing = HostParam.from_entry(dense)
+        else:
+            dense_backing = _capture_dense_tensor(dense, dtype=dtype)
+        return cls(lora=lora, dense=dense_backing)
 
     @classmethod
     def from_tensors(
@@ -91,25 +173,21 @@ class ParameterDelta:
         """
         if (a is None) != (b is None):
             raise ValueError("ParameterDelta requires both LoRA A and LoRA B when either factor is provided.")
-        lora = (
-            None
-            if a is None or b is None
-            else LoRAFactor.from_tensors(
-                a,
-                b,
-                dtype=dtype,
-                alpha=lora_alpha,
+        if a is not None and not isinstance(a, torch.Tensor):
+            raise ValueError(f"LoRA A must be a torch.Tensor; got {type(a).__name__}.")
+        if b is not None and not isinstance(b, torch.Tensor):
+            raise ValueError(f"LoRA B must be a torch.Tensor; got {type(b).__name__}.")
+        if dense is not None and not isinstance(dense, torch.Tensor):
+            raise ValueError(
+                f"Dense parameter deltas must be plain torch.Tensor values; got {type(dense).__name__}."
             )
+        return cls.from_entries(
+            a=a,
+            b=b,
+            dense=dense,
+            dtype=dtype,
+            lora_alpha=lora_alpha,
         )
-        dense_backing = (
-            None
-            if dense is None
-            else _capture_dense_tensor(
-                dense,
-                dtype=dtype,
-            )
-        )
-        return cls(lora=lora, dense=dense_backing)
 
     @property
     def cache_bytes(self) -> int:

@@ -12,6 +12,7 @@ from typing import Any, Self
 import torch
 from torch import nn
 
+from .file_tensor import FileSlice, FileTensor
 from .host_param import HostParam
 from .pin_manager import HostSource
 from .seeding import derive_seed
@@ -21,10 +22,13 @@ from .tensor_adapters import (
     LoRAMergeTensorAdapter,
     LoRAMergeValidationTensorAdapter,
     MergeLocalityTensorAdapter,
+    RegularAdapter,
     adapter_name,
     transfer_,
     validate_broadcast_merge,
 )
+
+type _FactorSource = torch.Tensor | FileTensor
 
 __all__ = [
     "LoRAFactor",
@@ -32,24 +36,73 @@ __all__ = [
 ]
 
 
-def _validate_factor_tensors(
-    a: torch.Tensor,
-    b: torch.Tensor,
-) -> None:
-    for name, tensor in (("LoRA A", a), ("LoRA B", b)):
-        if not isinstance(tensor, torch.Tensor):
-            raise ValueError(f"{name} must be a torch.Tensor; got {type(tensor).__name__}.")
-        if type(tensor) is not torch.Tensor:
+def _validate_factor_entry(
+    name: str,
+    source: object,
+    *,
+    dtype: torch.dtype | None,
+) -> tuple[int, ...]:
+    """Validate one LoRA A/B entry (plain tensor or :class:`FileTensor`) without disk I/O."""
+    if isinstance(source, FileTensor):
+        if not source.dtype.is_floating_point:
             raise ValueError(
-                f"{name} must be a plain torch.Tensor; got {type(tensor).__name__}."
+                f"LoRA factors must be floating-point; got {name}.dtype={source.dtype}."
             )
-        if tensor.requires_grad:
+        if dtype is not None and source.dtype is not dtype:
+            raise ValueError(
+                f"Cannot cast FileTensor {name} from {source.dtype} to {dtype} "
+                "without reading file data."
+            )
+        return source.shape
+    if isinstance(source, torch.Tensor):
+        if type(source) is not torch.Tensor:
+            raise ValueError(
+                f"{name} must be a plain torch.Tensor; got {type(source).__name__}."
+            )
+        if source.requires_grad:
             raise ValueError(f"{name} must be frozen (requires_grad=False).")
-        if tensor.is_meta:
+        if source.is_meta:
             raise ValueError(f"{name} must own physical values, not meta storage.")
-    if not a.is_floating_point() or not b.is_floating_point():
-        raise ValueError(f"LoRA factors must be floating-point; got A.dtype={a.dtype}, B.dtype={b.dtype}.")
-    if a.dim() != 2 or b.dim() != 2 or a.shape[0] != b.shape[1]:
+        if source.layout is not torch.strided:
+            raise ValueError(f"{name} must have strided layout; got {source.layout}.")
+        if not source.is_floating_point():
+            raise ValueError(
+                f"LoRA factors must be floating-point; got {name}.dtype={source.dtype}."
+            )
+        return tuple(source.shape)
+    raise TypeError(
+        f"{name} must be a plain torch.Tensor or FileTensor; got {type(source).__name__}."
+    )
+
+
+def _validate_factor_hosts(a: HostParam, b: HostParam) -> None:
+    """Validate captured :class:`HostParam` factor pair invariants without disk I/O."""
+    for name, host in (("LoRA A", a), ("LoRA B", b)):
+        if not isinstance(host, HostParam):
+            raise ValueError(f"{name} must be a HostParam; got {type(host).__name__}.")
+        if host.is_meta:
+            raise ValueError(f"{name} must own physical values, not meta storage.")
+        if host.is_file_backed:
+            if not isinstance(host.adapter, RegularAdapter):
+                raise ValueError(
+                    f"{name} must be a plain torch.Tensor or RegularAdapter FileTensor; "
+                    f"got {adapter_name(host.adapter)}."
+                )
+        elif not isinstance(host.adapter, RegularAdapter):
+            rep = param_representation(host.make_cpu_param())
+            if type(rep) is not torch.Tensor or rep.device.type != "cpu":
+                raise ValueError(
+                    f"{name} must be a plain torch.Tensor; "
+                    f"got {type(rep).__name__} on {rep.device}."
+                )
+            if rep.layout is not torch.strided:
+                raise ValueError(f"{name} must have strided layout; got {rep.layout}.")
+    if not a.compute_dtype.is_floating_point or not b.compute_dtype.is_floating_point:
+        raise ValueError(
+            f"LoRA factors must be floating-point; got A.dtype={a.compute_dtype}, "
+            f"B.dtype={b.compute_dtype}."
+        )
+    if len(a.shape) != 2 or len(b.shape) != 2 or a.shape[0] != b.shape[1]:
         raise ValueError(
             f"LoRA factor shape mismatch: A.shape={tuple(a.shape)}, "
             f"B.shape={tuple(b.shape)}. Expected A=(rank, in_dim), "
@@ -57,8 +110,25 @@ def _validate_factor_tensors(
         )
 
 
+def _plain_host_source(host: HostParam) -> _FactorSource:
+    """Return the underlying plain CPU tensor or :class:`FileTensor`."""
+    if isinstance(host.adapter, RegularAdapter):
+        return RegularAdapter.host_data(host.host_state)
+    if host.is_file_backed:
+        raise TypeError(
+            f"Expected RegularAdapter host backing; got {adapter_name(host.adapter)}."
+        )
+    source = param_representation(host.make_cpu_param())
+    if type(source) is not torch.Tensor or source.device.type != "cpu":
+        raise TypeError(
+            f"Expected plain CPU torch.Tensor host backing; "
+            f"got {type(source).__name__} on {source.device}."
+        )
+    return source
+
+
 def _validate_factor_scaling(scaling: float) -> None:
-    if not math.isfinite(scaling):
+    if isinstance(scaling, bool) or not math.isfinite(scaling):
         raise ValueError(f"LoRA scaling must be finite; got {scaling}.")
 
 
@@ -79,9 +149,10 @@ class LoRAFactor:
 
     ``a`` is the ``(rank, in_dim)`` down-projection and ``b`` the
     ``(out_dim, rank)`` up-projection, each held as a :class:`HostParam`.
-    :meth:`from_tensors` validates the stored pair before capture; direct
-    construction enforces the same invariant. The match against a concrete
-    target shape is checked separately, where the target is known.
+    :meth:`from_tensors` and :meth:`from_entries` validate the stored pair
+    before capture; direct construction enforces the same invariant. The match
+    against a concrete target shape is checked separately, where the target is
+    known.
 
     Merge targets accept a product that broadcasts to their logical shape
     when their tensor adapter supports it.
@@ -103,12 +174,46 @@ class LoRAFactor:
     scaling: float = 1.0
 
     def __post_init__(self) -> None:
-        """Keep direct construction subject to the same data invariants."""
+        """Keep direct construction subject to the same data invariants without disk I/O."""
         _validate_factor_scaling(self.scaling)
-        _validate_factor_tensors(
-            param_representation(self.a.make_cpu_param()),
-            param_representation(self.b.make_cpu_param()),
+        _validate_factor_hosts(self.a, self.b)
+
+    @classmethod
+    def from_entries(
+        cls,
+        a: torch.Tensor | FileTensor,
+        b: torch.Tensor | FileTensor,
+        *,
+        dtype: torch.dtype | None = None,
+        alpha: float | None = None,
+    ) -> Self:
+        """Validate and capture one factor pair from tensors or :class:`FileTensor`s."""
+        if dtype is not None and not dtype.is_floating_point:
+            raise ValueError(f"LoRA dtype must be floating-point; got {dtype}.")
+        if alpha is not None:
+            _validate_factor_scaling(alpha)
+        shape_a = _validate_factor_entry("LoRA A", a, dtype=dtype)
+        shape_b = _validate_factor_entry("LoRA B", b, dtype=dtype)
+        if len(shape_a) != 2 or len(shape_b) != 2 or shape_a[0] != shape_b[1]:
+            raise ValueError(
+                f"LoRA factor shape mismatch: A.shape={shape_a}, "
+                f"B.shape={shape_b}. Expected A=(rank, in_dim), "
+                "B=(out_dim, rank) with A.shape[0] == B.shape[1]."
+            )
+        rank = shape_a[0]
+        if alpha is not None and rank == 0:
+            raise ValueError("A rank-0 LoRA factor has no rank for its alpha to scale.")
+        a_host = (
+            HostParam.from_entry(a)
+            if isinstance(a, FileTensor)
+            else _capture_factor_tensor(a, dtype=dtype)
         )
+        b_host = (
+            HostParam.from_entry(b)
+            if isinstance(b, FileTensor)
+            else _capture_factor_tensor(b, dtype=dtype)
+        )
+        return cls(a_host, b_host, 1.0 if alpha is None else alpha / rank)
 
     @classmethod
     def from_tensors(
@@ -120,15 +225,10 @@ class LoRAFactor:
         alpha: float | None = None,
     ) -> Self:
         """Validate and capture one factor pair, dividing ``alpha`` by the rank it just validated."""
-        _validate_factor_tensors(a, b)
-        rank = a.shape[0]
-        if alpha is not None and rank == 0:
-            raise ValueError("A rank-0 LoRA factor has no rank for its alpha to scale.")
-        return cls(
-            _capture_factor_tensor(a, dtype=dtype),
-            _capture_factor_tensor(b, dtype=dtype),
-            1.0 if alpha is None else alpha / rank,
-        )
+        for name, tensor in (("LoRA A", a), ("LoRA B", b)):
+            if not isinstance(tensor, torch.Tensor):
+                raise ValueError(f"{name} must be a torch.Tensor; got {type(tensor).__name__}.")
+        return cls.from_entries(a, b, dtype=dtype, alpha=alpha)
 
     @property
     def cache_bytes(self) -> int:
@@ -207,32 +307,91 @@ class ScaledLoRAFactor:
 
 @dataclass(slots=True, frozen=True)
 class _MaterializedWeightFactor:
-    """One scaled weight factor exposed as plain host tensors."""
+    """One scaled weight factor exposed as plain host or contiguous :class:`FileTensor` sources."""
 
     coefficient: float
-    a: torch.Tensor
-    b: torch.Tensor
+    a: _FactorSource
+    b: _FactorSource
+    a_shape: tuple[int, int]
+    b_shape: tuple[int, int]
 
 
-def _stage(tensor: torch.Tensor, *, device: torch.device, dtype: torch.dtype) -> torch.Tensor:
-    """A contiguous ``dtype`` copy of a host tensor on ``device``, read from its pinned copy if any."""
-    staged = torch.empty(tensor.shape, dtype=dtype, device=device)
-    transfer_(staged, tensor, non_blocking=True)
+def _copy_host_to_gpu(dst: torch.Tensor, src: _FactorSource) -> None:
+    if isinstance(src, torch.Tensor) or tuple(dst.shape) == src.shape:
+        transfer_(dst, src, non_blocking=True)
+        return
+    staged = torch.empty(src.shape, dtype=dst.dtype, device=dst.device)
+    transfer_(staged, src, non_blocking=True)
+    dst.copy_(staged)
+
+
+def _stage(
+    tensor: _FactorSource,
+    *,
+    target_shape: tuple[int, int],
+    device: torch.device,
+    dtype: torch.dtype,
+) -> torch.Tensor:
+    """A contiguous ``dtype`` copy of a host source on ``device``, read from its pinned copy if any."""
+    staged = torch.empty(target_shape, dtype=dtype, device=device)
+    _copy_host_to_gpu(staged, tensor)
     return staged
 
 
 def _materialize_weight_factors(
     factors: Sequence[ScaledLoRAFactor],
 ) -> list[_MaterializedWeightFactor]:
-    """Expose scaled factors as plain host tensors."""
-    return [
-        _MaterializedWeightFactor(
-            coefficient=factor.coefficient,
-            a=param_representation(factor.a.make_cpu_param()),
-            b=param_representation(factor.b.make_cpu_param()),
+    """Expose scaled factors as plain host tensors or :class:`FileTensor`s."""
+    materialized: list[_MaterializedWeightFactor] = []
+    for factor in factors:
+        a = _plain_host_source(factor.a)
+        b = _plain_host_source(factor.b)
+        materialized.append(
+            _MaterializedWeightFactor(
+                coefficient=factor.coefficient,
+                a=a,
+                b=b,
+                a_shape=(int(a.shape[0]), int(a.shape[1])),
+                b_shape=(int(b.shape[0]), int(b.shape[1])),
+            )
         )
-        for factor in factors
-    ]
+    return materialized
+
+
+def _localize_factor_a(
+    src: _FactorSource,
+    in_offset: int,
+    in_size: int,
+) -> tuple[_FactorSource, tuple[int, int]]:
+    rank = int(src.shape[0])
+    if isinstance(src, torch.Tensor):
+        local = src.expand(-1, in_size) if src.shape[1] == 1 else src.narrow(1, in_offset, in_size)
+        return local, (rank, in_size)
+    if rank == 0 or src.shape[1] == 0:
+        return FileTensor(FileSlice(src.file_ref, src.slice.offset, 0), src.dtype, (rank, in_size)), (rank, in_size)
+    if src.shape[1] > 1 and (in_offset != 0 or in_size != src.shape[1]):
+        raise NotImplementedError("Sharded DTensor localization for FileTensor LoRA factors is not yet supported.")
+    if in_size == 0:
+        return FileTensor(FileSlice(src.file_ref, src.slice.offset, 0), src.dtype, (rank, 0)), (rank, 0)
+    return src, (rank, in_size)
+
+
+def _localize_factor_b(
+    src: _FactorSource,
+    out_offset: int,
+    out_size: int,
+) -> tuple[_FactorSource, tuple[int, int]]:
+    rank = int(src.shape[1])
+    if isinstance(src, torch.Tensor):
+        local = src.expand(out_size, -1) if src.shape[0] == 1 else src.narrow(0, out_offset, out_size)
+        return local, (out_size, rank)
+    if rank == 0 or src.shape[0] == 0:
+        return FileTensor(FileSlice(src.file_ref, src.slice.offset, 0), src.dtype, (out_size, rank)), (out_size, rank)
+    if src.shape[0] > 1 and (out_offset != 0 or out_size != src.shape[0]):
+        raise NotImplementedError("Sharded DTensor localization for FileTensor LoRA factors is not yet supported.")
+    if out_size == 0:
+        return FileTensor(FileSlice(src.file_ref, src.slice.offset, 0), src.dtype, (0, rank)), (0, rank)
+    return src, (out_size, rank)
 
 
 def _localize_materialized_weight_factors(
@@ -244,20 +403,20 @@ def _localize_materialized_weight_factors(
     """Slice factors to a local region, retaining broadcast singleton axes."""
     out_offset, out_size = out_range
     in_offset, in_size = in_range
-    return [
-        _MaterializedWeightFactor(
-            coefficient=factor.coefficient,
-            a=(
-                factor.a.expand(-1, in_size) if factor.a.shape[1] == 1
-                else factor.a.narrow(1, in_offset, in_size)
-            ),
-            b=(
-                factor.b.expand(out_size, -1) if factor.b.shape[0] == 1
-                else factor.b.narrow(0, out_offset, out_size)
-            ),
+    localized: list[_MaterializedWeightFactor] = []
+    for factor in factors:
+        local_a, a_shape = _localize_factor_a(factor.a, in_offset, in_size)
+        local_b, b_shape = _localize_factor_b(factor.b, out_offset, out_size)
+        localized.append(
+            _MaterializedWeightFactor(
+                coefficient=factor.coefficient,
+                a=local_a,
+                b=local_b,
+                a_shape=a_shape,
+                b_shape=b_shape,
+            )
         )
-        for factor in factors
-    ]
+    return localized
 
 
 def _pack_materialized_weight_factors(
@@ -268,16 +427,16 @@ def _pack_materialized_weight_factors(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Pack LoRAs at their common matrix shape, without repeating stacked heads.
 
-    Host tensors copy directly into their destination slices through transfer_;
-    singleton expansion happens during the copy. Factors pack across the rank
+    Host sources copy directly into their destination slices through transfer_;
+    singleton expansion happens during staging. Factors pack across the rank
     dimension in the target's compute dtype. Each coefficient scales only its
     staged A slice, so the combined merge uses ``alpha=1``. The packed buffers
     die after the merge.
     """
     rows, cols = torch.broadcast_shapes(*[
-        (factor.b.shape[0], factor.a.shape[1]) for factor in factors
+        (factor.b_shape[0], factor.a_shape[1]) for factor in factors
     ])
-    total_rank = sum(factor.a.shape[0] for factor in factors)
+    total_rank = sum(factor.a_shape[0] for factor in factors)
     a_packed = torch.empty(
         (total_rank, cols),
         device=data.device,
@@ -291,11 +450,11 @@ def _pack_materialized_weight_factors(
 
     rank_offset = 0
     for factor in factors:
-        next_offset = rank_offset + factor.a.shape[0]
+        next_offset = rank_offset + factor.a_shape[0]
         a_slice = a_packed[rank_offset:next_offset]
         b_slice = b_packed[:, rank_offset:next_offset]
-        transfer_(a_slice, factor.a, non_blocking=True)
-        transfer_(b_slice, factor.b, non_blocking=True)
+        _copy_host_to_gpu(a_slice, factor.a)
+        _copy_host_to_gpu(b_slice, factor.b)
         if factor.coefficient != 1.0:
             # Scaling the contiguous A slice keeps B's strided destination
             # copy as the only non-contiguous operation for each factor.
@@ -464,7 +623,13 @@ class LoRATransform:
         self._merge_index += 1
 
     def storage_tensors(self) -> tuple[HostSource, ...]:
-        """Return the physical host sources used to stage all factors."""
+        """Return the host sources used to stage all factors."""
+        if self._weight_plan is not None:
+            return tuple(
+                src
+                for factor in self._weight_plan.factors
+                for src in (factor.a, factor.b)
+            )
         return tuple(
             tensor
             for factor in self._factors
@@ -501,8 +666,18 @@ class LoRATransform:
         if len(factors) == 1:
             factor = factors[0]
             return (
-                _stage(factor.b, device=data.device, dtype=compute_dtype),
-                _stage(factor.a, device=data.device, dtype=compute_dtype),
+                _stage(
+                    factor.b,
+                    target_shape=factor.b_shape,
+                    device=data.device,
+                    dtype=compute_dtype,
+                ),
+                _stage(
+                    factor.a,
+                    target_shape=factor.a_shape,
+                    device=data.device,
+                    dtype=compute_dtype,
+                ),
                 factor.coefficient,
             )
 
