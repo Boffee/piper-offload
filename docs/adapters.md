@@ -1,8 +1,12 @@
 # Applying adapters
 
 An `Adapter` is reusable host state containing LoRA factors, full-rank additive
-deltas, complete parameter values, or a combination. Apply it for one model use
-through `ModelCache`, or permanently with `merge_adapter()`.
+deltas, complete parameter values, or a combination. Construct one in memory with
+`Adapter.from_state_dict()`, or pass handle-free `FileTensor` and structured
+entries (`QuantizedEntry`, `TrellisEntry`, `GgufEntry`, or frozen PyTorch
+tensors, plain or structured, normalized to CPU) to `Adapter.from_entries()`
+without reading weight payloads from disk. Apply it for one model use through
+`ModelCache`, or permanently with `merge_adapter()`.
 
 This guide covers targeting and application. See [models](models.md) for cache
 lifetime, [formats](formats.md) for quantized capabilities, and the
@@ -111,10 +115,16 @@ For activation-scoped adapters and permanent `merge_adapter()`, use one target n
 tied parameter across all active adapters. The update reaches every alias;
 targeting multiple names for that shared parameter raises.
 
-`Adapter.from_state_dict()` uses the same parsing and options outside the cache.
-For parameter names that themselves end in reserved suffixes, construct
+`Adapter.from_state_dict()` and `Adapter.from_entries()` use the same parsing
+and options outside the cache (`from_entries()` validates pairings, shapes, and
+`.alpha` bounds upfront and reads only small `.alpha` scalars up to 16 bytes
+while keeping factors, deltas, and values disk-backed; `dtype=` requires an
+exact match on `FileTensor` inputs and structured values rather than reading or
+decoding to cast). For parameter names that themselves end in reserved suffixes, construct
 `Adapter(targets=...)` with explicit `ParameterDelta` or `ParameterValue`
-objects. Their contracts live in [adapter.py](../src/piper_offload/adapter.py),
+objects (`LoRAFactor.from_entries()`, `ParameterDelta.from_entries()`,
+`ParameterValue.from_entry()`). Their contracts live in
+[adapter.py](../src/piper_offload/adapter.py),
 [parameter_delta.py](../src/piper_offload/parameter_delta.py), and
 [parameter_value.py](../src/piper_offload/parameter_value.py).
 
@@ -147,9 +157,11 @@ repeat or pre-scale checkpoint tensors. Broadcasting does not require a separate
 update copy for every target head.
 
 Complete parameter values require **exact full-shape matching**. Built-in
-quantized and DTensor merge paths currently require exact full-shape updates;
-custom tensor adapters can explicitly opt into broadcast merges. See
-[formats](formats.md).
+quantized and DTensor merge paths currently require exact full-shape updates,
+and `FileTensor` factors or dense deltas support `Replicate()` DTensors while
+sharded `DTensor` (`Shard(dim)`) localization currently raises
+`NotImplementedError`; custom tensor adapters can explicitly opt into broadcast
+merges. See [formats](formats.md).
 
 ## Accumulation and rounding
 
@@ -247,9 +259,10 @@ deltas require dense merge support. Scaling and additive contributions combine
 before one terminal encoding. Arithmetic follows the representation's compute
 dtype and backend accumulation; see [accumulation and rounding](#accumulation-and-rounding).
 
-`dtype=` casts dense adapter inputs; prequantized values must already have that
-compute dtype. Requantize them before capture if a different compute dtype is
-needed.
+`dtype=` casts in-memory dense adapter inputs; `FileTensor` inputs and
+prequantized values must already have that compute dtype because capture does
+not read file payloads or re-encode quantized storage. Requantize them before
+capture if a different compute dtype is needed.
 
 Callers own numerical validity: Piper checks representation structure, shape,
 dtype, and capabilities, but does not scan tensor payloads for NaN or infinity.

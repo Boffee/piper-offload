@@ -7,6 +7,11 @@ from typing import Any, cast
 import torch
 from torch import nn
 
+from .checkpoint import GgufEntry
+from .entries import QuantizedEntry, TrellisEntry
+from .file_tensor import FileTensor
+from .gguf_adapter import _convrot_group_size
+from .gguf_parameter import GGUF_COMPUTE_DTYPE
 from .host_param import HostParam
 from .tensor_adapter_registry import param_representation, select_adapter
 from .tensor_adapters import (
@@ -33,6 +38,10 @@ def _select_value_adapter(
             f"Parameter value tensor type {type(source).__name__} has no "
             "registered tensor adapter."
         ) from exc
+    if isinstance(adapter, RegularAdapter) and source.layout is not torch.strided:
+        raise ValueError(
+            f"Parameter values must have strided layout; got {source.layout}."
+        )
     compute_dtype = adapter.compute_dtype(source)
     if not compute_dtype.is_floating_point:
         raise ValueError(
@@ -40,6 +49,72 @@ def _select_value_adapter(
             f"got {compute_dtype}."
         )
     return adapter
+
+
+def _validate_value_entry(
+    source: object,
+    *,
+    dtype: torch.dtype | None,
+) -> None:
+    """Validate one tensor, :class:`FileTensor`, or structured parameter value entry."""
+    if dtype is not None and not dtype.is_floating_point:
+        raise ValueError(
+            f"Parameter values must have a floating-point compute dtype; got {dtype}."
+        )
+    if isinstance(source, torch.Tensor):
+        if source.requires_grad:
+            raise ValueError(
+                "Parameter values are inference-only and must be frozen (requires_grad=False)."
+            )
+        representation = param_representation(source)
+        adapter = _select_value_adapter(representation)
+        adapter.layout_signature(representation)
+        compute_dtype = adapter.compute_dtype(representation)
+        if not isinstance(adapter, RegularAdapter) and dtype is not None and dtype is not compute_dtype:
+            raise ValueError(
+                "A structured parameter value is already encoded for "
+                f"compute dtype {compute_dtype}; dtype={dtype} would discard "
+                "its representation. Prequantize the value with the desired "
+                "logical dtype instead."
+            )
+        return
+    if isinstance(source, FileTensor):
+        compute_dtype = source.dtype
+        is_file_tensor = True
+    elif isinstance(source, (QuantizedEntry, TrellisEntry)):
+        compute_dtype = source.dtype
+        is_file_tensor = False
+    elif isinstance(source, GgufEntry):
+        if len(source.logical_shape) != 2:
+            raise ValueError(
+                "GGUF ConvRot sources must represent a matrix, got logical shape "
+                f"{source.logical_shape}"
+            )
+        _convrot_group_size(source.logical_shape[1])
+        compute_dtype = GGUF_COMPUTE_DTYPE
+        is_file_tensor = False
+    else:
+        raise TypeError(
+            "Parameter values must be torch.Tensor, FileTensor, or structured "
+            f"entries; got {type(source).__name__}."
+        )
+    if not compute_dtype.is_floating_point:
+        raise ValueError(
+            "Parameter values must have a floating-point compute dtype; "
+            f"got {compute_dtype}."
+        )
+    if dtype is not None and dtype is not compute_dtype:
+        if is_file_tensor:
+            raise ValueError(
+                f"Cannot cast FileTensor parameter value from {compute_dtype} "
+                f"to {dtype} without reading file data."
+            )
+        raise ValueError(
+            "A structured parameter value is already encoded for "
+            f"compute dtype {compute_dtype}; dtype={dtype} would discard "
+            "its representation. Prequantize the value with the desired "
+            "logical dtype instead."
+        )
 
 
 @dataclass(slots=True, frozen=True)
@@ -62,9 +137,32 @@ class ParameterValue:
                 "ParameterValue backing must be a HostParam; "
                 f"got {type(self.backing).__name__}."
             )
-        _select_value_adapter(
-            param_representation(self.backing.make_cpu_param())
-        )
+        if self.backing.is_meta:
+            raise ValueError("Parameter values must own physical values, not meta storage.")
+        if not self.backing.compute_dtype.is_floating_point:
+            raise ValueError(
+                "Parameter values must have a floating-point compute dtype; "
+                f"got {self.backing.compute_dtype}."
+            )
+
+    @classmethod
+    def from_entry(
+        cls,
+        source: torch.Tensor | FileTensor | QuantizedEntry | TrellisEntry | GgufEntry,
+        *,
+        dtype: torch.dtype | None = None,
+        scale_with_strength: bool = False,
+    ) -> ParameterValue:
+        """Validate and capture one replacement entry without reading file payloads."""
+        if isinstance(source, torch.Tensor):
+            return cls.from_tensor(
+                source,
+                dtype=dtype,
+                scale_with_strength=scale_with_strength,
+            )
+        _validate_value_entry(source, dtype=dtype)
+        backing = HostParam.from_entry(source)
+        return cls(backing, scale_with_strength=scale_with_strength)
 
     @classmethod
     def from_tensor(
@@ -75,6 +173,10 @@ class ParameterValue:
         scale_with_strength: bool = False,
     ) -> ParameterValue:
         """Validate and capture one physical replacement representation."""
+        if dtype is not None and not dtype.is_floating_point:
+            raise ValueError(
+                f"Parameter values must have a floating-point compute dtype; got {dtype}."
+            )
         if not isinstance(source, torch.Tensor):
             raise ValueError(
                 "Parameter values must be tensor representations; "
@@ -87,14 +189,20 @@ class ParameterValue:
         # Inspect only the source representation and dtype policy here. The
         # final captured representation is validated once by
         # ``ParameterValue.__post_init__``.
-        adapter = _select_value_adapter(source)
-        compute_dtype = adapter.compute_dtype(source)
+        representation = param_representation(source)
+        adapter = _select_value_adapter(representation)
+        compute_dtype = adapter.compute_dtype(representation)
         if isinstance(adapter, RegularAdapter):
             tensor = (
-                source
-                if dtype is None or source.dtype is dtype
-                else source.to(dtype=dtype)
+                representation
+                if dtype is None or representation.dtype is dtype
+                else representation.to(dtype=dtype)
             )
+            # Wrap in a fresh Parameter so HostParam.__init__'s low-peak
+            # ``param.data`` repointing never mutates a caller-supplied
+            # plain nn.Parameter while still transferring compatible CPU
+            # storage zero-copy.
+            parameter = nn.Parameter(tensor.detach(), requires_grad=False)
         else:
             if dtype is not None and dtype is not compute_dtype:
                 raise ValueError(
@@ -103,12 +211,11 @@ class ParameterValue:
                     "its representation. Prequantize the value with the desired "
                     "logical dtype instead."
                 )
-            tensor = source
-        parameter = (
-            cast(nn.Parameter, tensor)
-            if issubclass(type(tensor), nn.Parameter)
-            else nn.Parameter(tensor, requires_grad=False)
-        )
+            parameter = (
+                cast(nn.Parameter, source)
+                if type(source) is not nn.Parameter and issubclass(type(source), nn.Parameter)
+                else nn.Parameter(representation, requires_grad=False)
+            )
         return cls(
             HostParam(parameter),
             scale_with_strength=scale_with_strength,

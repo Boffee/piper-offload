@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Any, cast
 import torch
 from torch import nn
 
+from .file_tensor import FileSlice, FileTensor
 from .host_module import ParameterTransform
 from .host_param import HostParam
 from .lora import (
@@ -21,6 +22,7 @@ from .lora import (
     _materialize_weight_factors,
     _MaterializedWeightFactor,
     _pack_materialized_weight_factors,
+    _plain_host_source,
     _validate_factor_shapes,
 )
 from .parameter_delta import ParameterDelta, ScaledParameterDelta
@@ -38,6 +40,8 @@ from .tensor_adapters import (
     transfer_,
     validate_broadcast_merge,
 )
+
+type _DenseSource = torch.Tensor | FileTensor
 
 if TYPE_CHECKING:
     from .adapter import Adapter, AdapterTarget
@@ -185,7 +189,7 @@ class _DenseMergePlan:
     """
 
     adapter: DenseMergeTensorAdapter[Any, Any]
-    dense_sources: tuple[tuple[torch.Tensor, float], ...]
+    dense_sources: tuple[tuple[_DenseSource, float], ...]
     factors: tuple[_MaterializedWeightFactor, ...]
     logical_shape: tuple[int, ...]
     update_shape: tuple[int, ...]
@@ -323,7 +327,12 @@ class _DenseMergeTransform:
             local_shape, offsets = adapter.merge_local_shape_and_offsets(target)
             dense_sources = [
                 (
-                    _local_dense_view(source.expand(shape), offsets=offsets, local_shape=local_shape),
+                    _localize_dense_source(
+                        source,
+                        full_shape=shape,
+                        offsets=offsets,
+                        local_shape=local_shape,
+                    ),
                     strength,
                 )
                 for source, strength in dense_sources
@@ -334,15 +343,16 @@ class _DenseMergeTransform:
                     out_range=(offsets[-2], local_shape[-2]),
                     in_range=(offsets[-1], local_shape[-1]),
                 )
-
-        update_shape = (
-            tuple(torch.broadcast_shapes(
-                *(source.shape for source, _strength in dense_sources),
-                *((factor.b.shape[0], factor.a.shape[1]) for factor in factors),
-            ))
-            if dense_sources or factors
-            else local_shape
-        )
+            update_shape = local_shape
+        else:
+            update_shape = (
+                tuple(torch.broadcast_shapes(
+                    *(source.shape for source, _strength in dense_sources),
+                    *((factor.b_shape[0], factor.a_shape[1]) for factor in factors),
+                ))
+                if dense_sources or factors
+                else local_shape
+            )
 
         return _DenseMergePlan(
             adapter=adapter,
@@ -369,7 +379,12 @@ class _DenseMergeTransform:
         self._merge_index += 1
 
     def storage_tensors(self) -> tuple[HostSource, ...]:
-        """Return all physical host sources read while staging the delta."""
+        """Return all host sources read while staging the delta."""
+        if self._dense_plan is not None:
+            sources: list[HostSource] = [src for src, _strength in self._dense_plan.dense_sources]
+            for factor in self._dense_plan.factors:
+                sources.extend((factor.a, factor.b))
+            return tuple(sources)
         tensors: list[HostSource] = []
         for scaled in self._deltas:
             delta = scaled.delta
@@ -380,16 +395,13 @@ class _DenseMergeTransform:
                 tensors.extend(delta.dense.storage_tensors())
         return tuple(tensors)
 
-    def _materialize_dense_sources(self) -> list[tuple[torch.Tensor, float]]:
-        sources: list[tuple[torch.Tensor, float]] = []
+    def _materialize_dense_sources(self) -> list[tuple[_DenseSource, float]]:
+        sources: list[tuple[_DenseSource, float]] = []
         for bound in self._deltas:
             backing = bound.delta.dense
             if backing is None:
                 continue
-            source = param_representation(backing.make_cpu_param())
-            assert type(source) is torch.Tensor
-            assert source.device.type == "cpu"
-            sources.append((source, bound.strength))
+            sources.append((_plain_host_source(backing), bound.strength))
         return sources
 
     def _stage_update_for_plan(
@@ -476,6 +488,44 @@ def _select_dense_merge_adapter(
     return adapter
 
 
+def _localize_dense_source(
+    source: _DenseSource,
+    *,
+    full_shape: tuple[int, ...],
+    offsets: tuple[int, ...],
+    local_shape: tuple[int, ...],
+) -> _DenseSource:
+    """Keep a local view (or unsliced/empty :class:`FileTensor`) matching trailing broadcasted dims."""
+    if isinstance(source, torch.Tensor):
+        return _local_dense_view(
+            source.expand(full_shape),
+            offsets=offsets,
+            local_shape=local_shape,
+        )
+    if source.nbytes == 0:
+        return FileTensor(
+            FileSlice(source.file_ref, source.slice.offset, 0),
+            source.dtype,
+            local_shape,
+        )
+    pad = len(full_shape) - len(source.shape)
+    for src_dim, dim_size in enumerate(source.shape):
+        full_dim = src_dim + pad
+        if dim_size == 1:
+            continue
+        if offsets[full_dim] != 0 or local_shape[full_dim] != dim_size:
+            raise NotImplementedError(
+                "Sharded DTensor localization for FileTensor dense deltas is not yet supported."
+            )
+    if any(sz == 0 for sz in local_shape):
+        return FileTensor(
+            FileSlice(source.file_ref, source.slice.offset, 0),
+            source.dtype,
+            local_shape,
+        )
+    return source
+
+
 def _local_dense_view(
     source: torch.Tensor,
     *,
@@ -506,7 +556,9 @@ class ParameterUpdatePlan:
     def validate_parameter(self, param: nn.Parameter) -> None:
         if self.source is not None:
             _validate_value_target(self.source, param)
-            param = self.source.make_cpu_param()
+            if self.update is not None:
+                self.update.validate_host_param(self.source)
+            return
         if self.update is not None:
             self.update.validate_parameter(param)
 

@@ -31,7 +31,7 @@ maps implementation ownership and extension points.
 """
 
 from ._host_registration import HostRegistrationError
-from .adapter import Adapter, AdapterTarget
+from .adapter import Adapter, AdapterEntry, AdapterTarget
 from .block_compile import BlockCompileConfig
 from .checkpoint import (
     CheckpointError,
@@ -100,6 +100,7 @@ from .vram_budget import (
 
 __all__ = [
     "Adapter",
+    "AdapterEntry",
     "AdapterSpec",
     "AdapterTarget",
     "ArenaCapacityError",
