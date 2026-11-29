@@ -154,12 +154,16 @@ class ModelStore:
             raise ValueError(
                 "Offloading requires at least one parameter or buffer entry to manage."
             )
-        hosts_by_identity: dict[tuple[object, ...], HostParam] = {}
-        captured: dict[str, HostParam] = {}
+        # Resolve entry identities across the whole mapping before capture can
+        # repoint normalized nn.Parameter.data storage and alter later keys.
+        resolved: list[tuple[str, ModelEntry, tuple[object, ...] | None]] = []
         for name, entry in entries.items():
             if not isinstance(name, str) or not name:
                 raise ValueError("ModelStore entry names must be non-empty strings.")
-            identity = _entry_identity(entry)
+            resolved.append((name, entry, _entry_identity(entry)))
+        hosts_by_identity: dict[tuple[object, ...], HostParam] = {}
+        captured: dict[str, HostParam] = {}
+        for name, entry, identity in resolved:
             if identity is not None and identity in hosts_by_identity:
                 captured[name] = hosts_by_identity[identity]
                 continue

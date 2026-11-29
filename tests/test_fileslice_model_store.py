@@ -1049,3 +1049,65 @@ def test_model_store_from_entries_shared_plain_meta_across_units() -> None:
                 assert act.b0.w.is_meta and act.b1.w.is_meta
     finally:
         off.deactivate()
+
+
+def _make_two_linear_meta_shell(in_features: int, out_features: int) -> nn.Module:
+    shell = nn.Module()
+    for name in ("a", "b"):
+        layer = nn.Linear(in_features, out_features, bias=False).requires_grad_(False)
+        layer.weight = nn.Parameter(
+            torch.empty((out_features, in_features), dtype=torch.bfloat16, device="meta"),
+            requires_grad=False,
+        )
+        setattr(shell, name, layer)
+    shell.eval().requires_grad_(False)
+    return shell
+
+
+def test_from_entries_resolves_aliases_before_parameter_capture_mutation() -> None:
+    torch.manual_seed(11)
+    raw = torch.randn(16, 8, dtype=torch.bfloat16)
+    ref_weight = raw.t().contiguous()
+    shared_param = nn.Parameter(raw.t(), requires_grad=False)
+
+    store = ModelStore.from_entries({"a.weight": shared_param, "b.weight": shared_param})
+    assert store._entries is not None
+    assert store._entries["a.weight"] is store._entries["b.weight"]
+    assert store.cache_bytes == 8 * 16 * 2
+
+    raw_view = torch.randn(16, 8, dtype=torch.bfloat16).t()
+    p1 = nn.Parameter(raw_view, requires_grad=False)
+    p2 = nn.Parameter(raw_view, requires_grad=False)
+    store_distinct = ModelStore.from_entries({"x": p1, "y": p2})
+    assert store_distinct._entries is not None
+    assert store_distinct._entries["x"] is store_distinct._entries["y"]
+
+    guard_param = nn.Parameter(torch.randn(16, 8, dtype=torch.bfloat16).t(), requires_grad=False)
+    orig_ptr = guard_param.data_ptr()
+    orig_stride = tuple(guard_param.stride())
+    bad_param = nn.Parameter(torch.randn(4, 4, dtype=torch.bfloat16), requires_grad=True)
+    with pytest.raises(ValueError, match="frozen"):
+        ModelStore.from_entries({"first": guard_param, "bad": bad_param})
+    assert guard_param.data_ptr() == orig_ptr
+    assert tuple(guard_param.stride()) == orig_stride
+
+    if not torch.cuda.is_available():
+        return
+
+    shell = _make_two_linear_meta_shell(16, 8)
+    off = store.bind(shell, OffloadConfig())
+    lora_a = torch.randn(2, 16, dtype=torch.bfloat16) * 0.05
+    lora_b = torch.randn(8, 2, dtype=torch.bfloat16) * 0.05
+    lora = Adapter.from_state_dict({"a.lora_A.weight": lora_a, "a.lora_B.weight": lora_b})
+    expected = ref_weight.cuda().addmm(lora_b.cuda(), lora_a.cuda())
+    try:
+        with activated_model(off, "cuda", adapters=[lora], stochastic_rounding=False) as act:
+            assert act.a.weight is act.b.weight
+            torch.testing.assert_close(act.b.weight, expected, rtol=0, atol=0)
+    finally:
+        off.deactivate()
+
+    cuda_param = nn.Parameter(torch.randn(8, 16, dtype=torch.bfloat16, device="cuda"), requires_grad=False)
+    cuda_store = ModelStore.from_entries({"c.weight": cuda_param, "d.weight": cuda_param})
+    assert cuda_store._entries is not None
+    assert cuda_store._entries["c.weight"] is cuda_store._entries["d.weight"]
