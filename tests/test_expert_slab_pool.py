@@ -19,6 +19,8 @@ import pytest
 import torch
 
 import piper_offload.checkpoint as checkpoint_module
+import piper_offload.file_tensor as file_tensor_module
+import piper_offload.pin_manager as pin_module
 from piper_offload import (
     ArenaCapacityError,
     DeviceTransferContext,
@@ -32,7 +34,9 @@ from piper_offload import (
     VramBudget,
     VramBudgetExhaustedError,
 )
+from piper_offload._direct_io import DirectFileReader
 from piper_offload.dual_arena import HighSlotLayout
+from piper_offload.file_tensor import FileRef, FileSlice, FileTensor
 from piper_offload.stream_lease import StreamLease
 
 CUDA = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
@@ -1502,3 +1506,256 @@ def test_obtain_slot_waits_for_relocating_and_inflight_frees(
     finally:
         monkeypatch.undo()
         pm.clear()
+
+
+def _write_file_tensor_experts(
+    path: Path,
+    experts: list[dict[str, torch.Tensor]],
+    *,
+    reshape_arena_2d: bool = False,
+) -> list[dict[str, FileTensor]]:
+    """Pack expert tensors into one binary file and return handle-free :class:`FileTensor` descriptors."""
+    payload = bytearray()
+    layout: list[dict[str, tuple[int, int, torch.dtype, tuple[int, ...]]]] = []
+    for expert in experts:
+        spec: dict[str, tuple[int, int, torch.dtype, tuple[int, ...]]] = {}
+        for name, tensor in expert.items():
+            contig = tensor.detach().cpu().contiguous()
+            offset = len(payload)
+            raw = ctypes.string_at(contig.data_ptr(), contig.nbytes) if contig.nbytes > 0 else b""
+            payload.extend(raw)
+            shape = tuple(contig.shape)
+            if reshape_arena_2d and name == "up" and len(shape) == 1 and shape[0] % 2 == 0:
+                shape = (2, shape[0] // 2)
+            spec[name] = (offset, contig.nbytes, contig.dtype, shape)
+        layout.append(spec)
+    path.write_bytes(bytes(payload))
+    with path.open("rb") as f:
+        ref = FileRef.from_fd(path, f.fileno())
+    return [
+        {
+            name: FileTensor(FileSlice(ref, off, nbytes), dtype, shape)
+            for name, (off, nbytes, dtype, shape) in spec.items()
+        }
+        for spec in layout
+    ]
+
+
+def _install_file_read_spies(monkeypatch: pytest.MonkeyPatch) -> list[tuple[int, int]]:
+    read_spans: list[tuple[int, int]] = []
+    orig_read_exact = file_tensor_module._read_opened_exact
+    orig_read_into = DirectFileReader.read_into
+    orig_read_aligned = DirectFileReader.read_aligned
+
+    def spy_read_exact(handle: Any, file_offset: int, target: memoryview) -> None:
+        read_spans.append((file_offset, len(target)))
+        orig_read_exact(handle, file_offset, target)
+
+    def spy_read_into(self: DirectFileReader, requests: Any) -> None:
+        for req in requests:
+            read_spans.append((req.source.offset, req.source.length))
+        orig_read_into(self, requests)
+
+    def spy_read_aligned(
+        self: DirectFileReader,
+        file: Any,
+        aligned_offset: int,
+        aligned_length: int,
+        min_required_bytes: int,
+        dst: memoryview,
+    ) -> int:
+        read_spans.append((aligned_offset, aligned_length))
+        return orig_read_aligned(self, file, aligned_offset, aligned_length, min_required_bytes, dst)
+
+    monkeypatch.setattr(file_tensor_module, "_read_opened_exact", spy_read_exact)
+    monkeypatch.setattr(pin_module, "_read_opened_exact", spy_read_exact)
+    monkeypatch.setattr(DirectFileReader, "read_into", spy_read_into)
+    monkeypatch.setattr(DirectFileReader, "read_aligned", spy_read_aligned)
+    return read_spans
+
+
+def test_file_tensor_expert_slab_pool_validation_without_disk_reads(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    expected = [_make_synthetic_expert(0, up_bytes=192, down_bytes=96, scale_len=4)]
+    ft_experts = _write_file_tensor_experts(tmp_path / "val_ft_experts.bin", expected)
+    read_spans = _install_file_read_spies(monkeypatch)
+    schema = SlotSchema({"up": 256, "down": 128}, {"scale": (torch.float32, (4,))})
+    ref = ft_experts[0]["up"].file_ref
+
+    with (
+        Uint8DualArena(4096, device="cpu", alignment=256) as arena,
+        ExpertSlabPool(arena, schema, max_slots=2) as pool,
+    ):
+        with pytest.raises(ValueError, match="must be torch.uint8"):
+            pool.register_group(
+                "bad_dtype",
+                [{
+                    "up": FileTensor(FileSlice(ref, 0, 64), torch.int8, (64,)),
+                    "down": ft_experts[0]["down"],
+                    "scale": ft_experts[0]["scale"],
+                }],
+            )
+        with pytest.raises(ValueError, match="must lie in"):
+            pool.register_group(
+                "empty_arena",
+                [{
+                    "up": FileTensor(FileSlice(ref, 0, 0), torch.uint8, (0,)),
+                    "down": ft_experts[0]["down"],
+                    "scale": ft_experts[0]["scale"],
+                }],
+            )
+        with pytest.raises(ValueError, match="must lie in"):
+            pool.register_group(
+                "oversized_arena",
+                [{
+                    "up": FileTensor(FileSlice(ref, 0, 257), torch.uint8, (257,)),
+                    "down": ft_experts[0]["down"],
+                    "scale": ft_experts[0]["scale"],
+                }],
+            )
+        with pytest.raises(ValueError, match="expected"):
+            pool.register_group(
+                "bad_side",
+                [{
+                    "up": ft_experts[0]["up"],
+                    "down": ft_experts[0]["down"],
+                    "scale": FileTensor(FileSlice(ref, 0, 8), torch.float32, (2,)),
+                }],
+            )
+        assert read_spans == []
+
+
+def test_file_tensor_expert_slab_pool_cpu_lazy_reads(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    expected = [
+        _make_synthetic_expert(0, up_bytes=192, down_bytes=96, scale_len=4),
+        _make_synthetic_expert(1, up_bytes=256, down_bytes=128, scale_len=4),
+        _make_synthetic_expert(2, up_bytes=128, down_bytes=64, scale_len=4),
+    ]
+    ft_experts = _write_file_tensor_experts(tmp_path / "cpu_ft_experts.bin", expected, reshape_arena_2d=True)
+    assert ft_experts[0]["up"].ndim == 2
+    read_spans = _install_file_read_spies(monkeypatch)
+
+    schema = SlotSchema({"up": 256, "down": 128}, {"scale": (torch.float32, (4,))})
+    pm = PinManager(max_pinned_bytes=0, max_private_bytes=0)
+    try:
+        with (
+            Uint8DualArena(4096, device="cpu", alignment=256) as arena,
+            ExpertSlabPool(arena, schema, max_slots=3, pin_manager=pm) as pool,
+        ):
+            pool.register_group("ft_moe", ft_experts)
+            assert read_spans == []
+
+            # Cold miss on expert 0 reads ONLY expert 0's valid byte lengths (192, 96, 16).
+            with pool.waves("ft_moe", [0]) as waves:
+                _assert_wave_contents(next(waves), expected)
+            assert read_spans == [
+                (ft_experts[0]["up"].slice.offset, 192),
+                (ft_experts[0]["down"].slice.offset, 96),
+                (ft_experts[0]["scale"].slice.offset, 16),
+            ]
+
+            # Warm cache hit performs zero disk reads; cold miss on expert 2 reads only expert 2.
+            read_spans.clear()
+            with pool.waves("ft_moe", [0]) as waves:
+                w_hit = next(waves)
+                assert w_hit.is_hit_wave
+                _assert_wave_contents(w_hit, expected)
+            assert read_spans == []
+
+            with pool.waves("ft_moe", [2]) as waves:
+                _assert_wave_contents(next(waves), expected)
+            assert read_spans == [
+                (ft_experts[2]["up"].slice.offset, 128),
+                (ft_experts[2]["down"].slice.offset, 64),
+                (ft_experts[2]["scale"].slice.offset, 16),
+            ]
+
+            # Mixed group (FileTensor arena + plain CPU torch.Tensor side) works cleanly.
+            read_spans.clear()
+            mixed: list[dict[str, torch.Tensor | FileTensor]] = [
+                {"up": ft_experts[1]["up"], "down": ft_experts[1]["down"], "scale": expected[1]["scale"]}
+            ]
+            pool.register_group("mixed", mixed)
+            assert read_spans == []
+            with pool.waves("mixed", [0]) as waves:
+                _assert_wave_contents(next(waves), [expected[1]])
+            assert read_spans == [
+                (ft_experts[1]["up"].slice.offset, 256),
+                (ft_experts[1]["down"].slice.offset, 128),
+            ]
+    finally:
+        pm.clear()
+
+
+@CUDA
+def test_cuda_file_tensor_expert_slab_pool_bypass_and_decode(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    expected = [
+        _make_synthetic_expert(10, up_bytes=200, down_bytes=96, scale_len=4),
+        _make_synthetic_expert(11, up_bytes=256, down_bytes=128, scale_len=4),
+        _make_synthetic_expert(12, up_bytes=160, down_bytes=112, scale_len=4),
+    ]
+    ft_experts = _write_file_tensor_experts(tmp_path / "cuda_ft_experts.bin", expected, reshape_arena_2d=True)
+    disk_reads = _install_file_read_spies(monkeypatch)
+
+    schema = SlotSchema({"up": 256, "down": 128}, {"scale": (torch.float32, (4,))})
+    pin_mgr = PinManager(max_pinned_bytes=64 * 1024 * 1024, max_private_bytes=0)
+    work_stream = torch.cuda.Stream()
+    out_scale = torch.empty((3, 4), dtype=torch.float32, device="cuda")
+    out_up = torch.zeros((3, 256), dtype=torch.uint8, device="cuda")
+
+    try:
+        with (
+            DeviceTransferContext("cuda") as ctx,
+            Uint8DualArena(4096, device="cuda", alignment=256) as arena,
+            ExpertSlabPool(arena, schema, max_slots=2, transfer_context=ctx, pin_manager=pin_mgr) as pool,
+        ):
+            pool.register_group("ft_cuda", ft_experts)
+            assert disk_reads == []
+
+            # bypass=True: 0 new registrations, lazy read of expert 0 only, zero sync on CUDA stream.
+            torch.cuda.synchronize()
+            with _strict_no_cuda_sync():
+                with torch.cuda.stream(work_stream), pool.waves("ft_cuda", [0], bypass=True) as waves:
+                    _gather_wave_to_gpu(next(waves), out_scale, out_up)
+            assert pin_mgr.stats.registrations == 0
+            assert disk_reads == [
+                (ft_experts[0]["up"].slice.offset, 200),
+                (ft_experts[0]["down"].slice.offset, 96),
+                (ft_experts[0]["scale"].slice.offset, 16),
+            ]
+
+            # bypass=False: pins expert 1 into Tier 2a via DirectFileReader and stages onto CUDA.
+            disk_reads.clear()
+            with torch.cuda.stream(work_stream), pool.waves("ft_cuda", [1], bypass=False) as waves:
+                _gather_wave_to_gpu(next(waves), out_scale, out_up)
+            assert pin_mgr.stats.registrations == 3
+            assert sorted(disk_reads) == sorted([
+                (ft_experts[1]["up"].slice.offset, 256),
+                (ft_experts[1]["down"].slice.offset, 128),
+                (ft_experts[1]["scale"].slice.offset, 16),
+            ])
+
+            # Evict expert 1, then reload it from warm Tier 2a with zero disk reads.
+            with torch.cuda.stream(work_stream), pool.waves("ft_cuda", [2], bypass=True) as waves:
+                _gather_wave_to_gpu(next(waves), out_scale, out_up)
+            with torch.cuda.stream(work_stream), pool.waves("ft_cuda", [0, 2], bypass=False) as waves:
+                _ = list(waves)
+            disk_reads.clear()
+            with torch.cuda.stream(work_stream), pool.waves("ft_cuda", [1], bypass=False) as waves:
+                _gather_wave_to_gpu(next(waves), out_scale, out_up)
+            assert disk_reads == []
+
+            work_stream.synchronize()
+            _assert_gpu_gathered_experts(out_scale, out_up, expected)
+        assert pin_mgr.stats.active_leases == 0
+    finally:
+        pin_mgr.clear()
+    assert pin_mgr.stats.pinned_bytes == 0

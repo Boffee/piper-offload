@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import io
 import mmap
 import threading
 import weakref
@@ -17,7 +16,7 @@ import torch
 
 from . import _host_memory as host_memory
 from . import _transfer_priority as transfer_priority
-from ._direct_io import AlignedSpan, DirectFileReader, align_span
+from ._direct_io import AlignedSpan, DirectFileReader, FileSource, align_span
 from ._host_memory import AlignedRegion
 from ._host_region import (
     _align_down,
@@ -28,7 +27,7 @@ from ._host_region import (
     _validate_int,
 )
 from ._host_registration import HostRegistrationBackend, HostRegistrationError, RuntimeHostRegistration
-from .checkpoint import FileSlice
+from .file_tensor import FileSlice
 
 DEFAULT_BOUNCE_SLOT_BYTES = 4 * 1024 * 1024
 DEFAULT_BOUNCE_SLOTS = 4
@@ -37,6 +36,30 @@ DEFAULT_MIN_BOUNCE_BYTES = 256 * 1024
 
 def _is_standard_strided(tensor: torch.Tensor) -> bool:
     return type(tensor) in (torch.Tensor, torch.nn.Parameter) and tensor.layout is torch.strided
+
+
+def _is_contiguous_destination_eligible(
+    destination: torch.Tensor,
+    *,
+    device_type: str,
+    shape: tuple[int, ...],
+    dtype: torch.dtype,
+    nbytes: int,
+    min_bytes: int = 1,
+) -> bool:
+    """Return whether ``destination`` matches contiguous buffered/bounce copy preconditions."""
+    if (
+        not _is_standard_strided(destination)
+        or destination.requires_grad
+        or destination.device.type != device_type
+        or destination.shape != shape
+        or destination.dtype is not dtype
+        or not destination.is_contiguous()
+        or destination.is_conj()
+        or destination.is_neg()
+    ):
+        return False
+    return nbytes > 0 and destination.nbytes == nbytes and nbytes >= min_bytes
 
 
 def is_bounce_transfer_eligible(
@@ -48,23 +71,21 @@ def is_bounce_transfer_eligible(
     """Return whether ``source -> destination`` satisfies bounce-ring CUDA copy preconditions."""
     if (
         not _is_standard_strided(source)
-        or not _is_standard_strided(destination)
         or source.requires_grad
-        or destination.requires_grad
         or source.device.type != "cpu"
-        or destination.device.type != "cuda"
-        or destination.shape != source.shape
-        or destination.dtype is not source.dtype
-        or not destination.is_contiguous()
         or not source.is_contiguous()
         or source.is_conj()
         or source.is_neg()
-        or destination.is_conj()
-        or destination.is_neg()
     ):
         return False
-    nbytes = source.nbytes
-    return nbytes > 0 and nbytes >= min_bounce_bytes
+    return _is_contiguous_destination_eligible(
+        destination,
+        device_type="cuda",
+        shape=source.shape,
+        dtype=source.dtype,
+        nbytes=source.nbytes,
+        min_bytes=min_bounce_bytes,
+    )
 
 
 class _RingState(Enum):
@@ -493,7 +514,7 @@ class PinnedBounceRing:
         self,
         slot: _BounceSlot,
         reader: DirectFileReader,
-        file_obj: io.BufferedReader,
+        file_obj: FileSource,
         span: AlignedSpan,
     ) -> int:
         region = self._res.backing.region if self._res.backing is not None else None
@@ -548,7 +569,7 @@ class PinnedBounceRing:
     def _submit_prefetch_slot(
         self,
         reader: DirectFileReader,
-        file_obj: io.BufferedReader,
+        file_obj: FileSource,
         chunk: tuple[int, int, AlignedSpan],
         *,
         blocking: bool,
@@ -590,7 +611,7 @@ class PinnedBounceRing:
         next_idx: int,
         limit: int,
         reader: DirectFileReader,
-        file_obj: io.BufferedReader,
+        file_obj: FileSource,
         *,
         allow_first_blocking: bool = False,
     ) -> int:

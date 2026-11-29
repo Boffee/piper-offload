@@ -15,8 +15,9 @@
 - :class:`ResourceCache` and :class:`ObjectSpec` support other cached resources.
 - :class:`Adapter` holds reusable model updates; :func:`merge_adapter` applies
   them permanently.
-- :class:`MappedCheckpoint` and :data:`host_pin_manager` provide checkpoint
-  backing and host transfer controls.
+- :class:`CheckpointManifest`, :class:`FileRef`, :class:`FileSlice`,
+  :class:`FileTensor`, :class:`GgufEntry`, :class:`MappedCheckpoint`, and
+  :data:`host_pin_manager` provide checkpoint backing and host transfer controls.
 - :class:`TensorAdapter` and :func:`register_adapter` integrate tensor formats.
 - :class:`MpsWeights` materializes frozen CPU models on Apple MPS.
 
@@ -31,7 +32,13 @@ maps implementation ownership and extension points.
 from ._host_registration import HostRegistrationError
 from .adapter import Adapter, AdapterTarget
 from .block_compile import BlockCompileConfig
-from .checkpoint import CheckpointError, FileSlice, MappedCheckpoint, file_slice
+from .checkpoint import (
+    CheckpointError,
+    CheckpointManifest,
+    GgufEntry,
+    MappedCheckpoint,
+    file_slice,
+)
 from .device_transfer import DeviceTransferContext
 from .dual_arena import (
     ArenaCapacityError,
@@ -39,6 +46,7 @@ from .dual_arena import (
     Uint8DualArena,
 )
 from .expert_slab_pool import ExpertPoolStats, ExpertSlabPool, ExpertWave
+from .file_tensor import FileRef, FileSlice, FileTensor
 from .gguf_parameter import GgufParameter
 from .kv_chunk_pool import KvBatch, KvChunkPool, KvPoolStats
 from .lora import LoRAFactor, ScaledLoRAFactor
@@ -96,6 +104,7 @@ __all__ = [
     "BlockCompileConfig",
     "CacheError",
     "CheckpointError",
+    "CheckpointManifest",
     "DeviceTransferContext",
     "DuplicateResourceKeyError",
     "EvictionCandidate",
@@ -105,7 +114,10 @@ __all__ = [
     "ExpertPoolStats",
     "ExpertSlabPool",
     "ExpertWave",
+    "FileRef",
     "FileSlice",
+    "FileTensor",
+    "GgufEntry",
     "GgufParameter",
     "HostRegistrationError",
     "KvBatch",

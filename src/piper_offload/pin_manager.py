@@ -20,15 +20,15 @@ one-shot resident upload leases it pageable.
 
 Storage without checkpoint file provenance registers in place using whole
 storage byte ranges (preserving alias shared pages and in-place mutation
-for relay buffers). Storage that records a checkpoint file slice
-(:func:`file_slice`) is never pinned in place: the mapping stays read-only
-page cache, and pinning allocates an owned span inside a pre-pinned Tier 2a
+for relay buffers). Storage that wraps a checkpoint :class:`FileTensor`
+or records a mapped :func:`file_slice` is never pinned in place: file backing
+stays unmodified while Tier 2a allocates an owned span inside a pre-pinned
 ``HostSlabArena`` filled via ``DirectFileReader`` (``O_DIRECT`` /
 ``FILE_FLAG_NO_BUFFERING`` with buffered fallback). Evicting an idle Tier 2a
 copy under pin pressure demotes it to a Tier 2b private pageable
 ``HostSlabArena`` when ``max_private_bytes`` allows, and a later pinning
 acquisition promotes it back in RAM without re-reading disk. Dropping the last
-tensor owner retires the entry and releases empty slabs once active leases
+live owner retires the entry and releases empty slabs once active leases
 close.
 
 Transfers go through :func:`transfer_`, which reuses pre-resolved views on
@@ -43,6 +43,7 @@ synchronous transfer completes cleanly.
 from __future__ import annotations
 
 import contextlib
+import io
 import logging
 import mmap
 import threading
@@ -64,13 +65,14 @@ from ._direct_io import (
     DirectReadRequest,
     align_span,
 )
-from ._host_region import _align_up
+from ._host_region import _align_up, _as_flat_uint8
 from ._host_registration import (
     HostRegistrationBackend,
     HostRegistrationRefusedError,
     RuntimeHostRegistration,
 )
-from .checkpoint import FileSlice, file_slice
+from .checkpoint import file_slice
+from .file_tensor import FileRef, FileSlice, FileTensor, _read_opened_exact, open_verified_file_ref
 from .host_arena import (
     DEFAULT_BOUNCE_SLOT_BYTES,
     DEFAULT_BOUNCE_SLOTS,
@@ -80,13 +82,38 @@ from .host_arena import (
     ArenaAllocation,
     HostSlabArena,
     PinnedBounceRing,
+    _is_contiguous_destination_eligible,
     is_bounce_transfer_eligible,
 )
+
+type HostSource = torch.Tensor | FileTensor
+type _FileRangeKey = tuple[FileRef, int, int]
+type _EntryKey = int | _FileRangeKey
 
 logger = logging.getLogger(__name__)
 
 _DEFAULT_PIN_BUDGET = host_memory.default_pin_budget()
 _DEFAULT_PRIVATE_BUDGET = host_memory.default_private_budget()
+_BUFFERED_FALLBACK_CHUNK_BYTES = 4 * 1024 * 1024
+_BUFFERED_FALLBACK_MAX_INFLIGHT = 2
+
+
+def _file_range_key(tensor: FileTensor) -> _FileRangeKey:
+    return (tensor.file_ref, tensor.slice.offset, tensor.slice.length)
+
+
+def _alloc_view_for_source(alloc: ArenaAllocation, source: HostSource) -> torch.Tensor:
+    if isinstance(source, FileTensor):
+        with torch.inference_mode(False):
+            template = torch.empty(source.shape, dtype=source.dtype, device="meta")
+        return alloc.tensor_view(template)
+    return alloc.tensor_view(source)
+
+
+def _drain_pending_staging(pending: deque[tuple[torch.cuda.Event, torch.Tensor]]) -> None:
+    while pending:
+        event, _staged = pending.popleft()
+        event.synchronize()
 
 
 def _validate_non_negative_int(value: int, name: str) -> None:
@@ -129,20 +156,30 @@ class PinStats:
 
 @dataclass(slots=True, weakref_slot=True)
 class _OwnerTracker:
-    """Shared retirement bit across Tier 2a <-> Tier 2b promotions and demotions."""
+    """Shared live-owner set and retirement bit across Tier 2a <-> Tier 2b moves."""
 
+    owners: dict[int, weakref.ReferenceType[HostSource]] = field(default_factory=dict)
     retired: bool = False
 
 
 @dataclass(eq=False)
 class _Registration:
-    pointer: int
+    key: _EntryKey
     size: int
-    storage: torch.UntypedStorage
+    storage: torch.UntypedStorage | None
     copy: ArenaAllocation | None = None
-    owners: dict[int, weakref.ReferenceType[torch.Tensor]] = field(default_factory=dict)
     tracker: _OwnerTracker = field(default_factory=_OwnerTracker)
     leases: int = 0
+    pin_leases: int = 0
+
+    @property
+    def pointer(self) -> int:
+        assert isinstance(self.key, int)
+        return self.key
+
+    @property
+    def owners(self) -> dict[int, weakref.ReferenceType[HostSource]]:
+        return self.tracker.owners
 
     @property
     def retired(self) -> bool:
@@ -155,20 +192,26 @@ class _Registration:
     @property
     def registered(self) -> int:
         """The pointer registered with the backend: the copy's, or the storage's own."""
-        return self.pointer if self.copy is None else self.copy.pointer
+        if self.copy is not None:
+            return self.copy.pointer
+        assert isinstance(self.key, int)
+        return self.key
 
 
 @dataclass(eq=False)
 class _PrivateCopy:
-    """Warm Tier 2b private pageable copy of a demoted checkpoint storage."""
+    """Warm Tier 2b private pageable copy of a demoted checkpoint storage or file slice."""
 
-    pointer: int
+    key: _EntryKey
     size: int
-    storage: torch.UntypedStorage
+    storage: torch.UntypedStorage | None
     alloc: ArenaAllocation
-    owners: dict[int, weakref.ReferenceType[torch.Tensor]]
     tracker: _OwnerTracker
     leases: int = 0
+
+    @property
+    def owners(self) -> dict[int, weakref.ReferenceType[HostSource]]:
+        return self.tracker.owners
 
     @property
     def retired(self) -> bool:
@@ -177,8 +220,10 @@ class _PrivateCopy:
 
 @dataclass(slots=True)
 class _Request:
-    storage: torch.UntypedStorage
-    tensors: list[torch.Tensor]
+    size: int
+    storage: torch.UntypedStorage | None
+    source_slice: FileSlice | None
+    tensors: list[HostSource]
 
 
 @dataclass(slots=True)
@@ -189,7 +234,7 @@ class _Pageable:
 
 @dataclass(slots=True)
 class _Candidate:
-    pointer: int
+    key: _EntryKey
     request: _Request
     size: int
     source: FileSlice | None
@@ -202,14 +247,13 @@ class _Candidate:
 
 @dataclass(slots=True)
 class _PreparedCopy:
-    pointer: int
+    key: _EntryKey
     request: _Request
     source: FileSlice
     alloc: ArenaAllocation
     head_pad: int
     use_direct_aligned: bool
     filled: bool = False
-    promoted_owners: dict[int, weakref.ReferenceType[torch.Tensor]] | None = None
     promoted_tracker: _OwnerTracker | None = None
     error: str | None = None
 
@@ -222,9 +266,12 @@ class _ManagerResources:
     tier2a: HostSlabArena
     tier2b: HostSlabArena
     bounce_ring: PinnedBounceRing | None = None
+    pending_staging: deque[tuple[torch.cuda.Event, torch.Tensor]] = field(default_factory=deque)
 
 
 def _finalize_manager_resources(res: _ManagerResources) -> None:
+    with contextlib.suppress(Exception):
+        _drain_pending_staging(res.pending_staging)
     with contextlib.suppress(Exception):
         res.reader.close()
     if res.bounce_ring is not None:
@@ -321,8 +368,8 @@ class _SortedPointers:
 class _LeaseState:
     registrations: deque[_Registration]
     private_copies: deque[_PrivateCopy]
-    pageable: deque[int]
-    tensors: tuple[torch.Tensor, ...]
+    pageable: deque[_EntryKey]
+    tensors: tuple[HostSource, ...]
     view_ids: deque[int]
     retired_registrations: deque[_Registration] = field(default_factory=deque)
 
@@ -397,7 +444,7 @@ class TransferLease:
     def open(self) -> bool:
         return self._lease is not None
 
-    def start(self, manager: PinManager, tensors: Iterable[torch.Tensor], device: torch.device) -> None:
+    def start(self, manager: PinManager, tensors: Iterable[HostSource], device: torch.device) -> None:
         if self._lease is not None:
             raise RuntimeError(
                 "A host transfer is still unfinished; release the component so its "
@@ -489,13 +536,14 @@ class PinManager:
         self._backend = backend if backend is not None else RuntimeHostRegistration()
 
         self._lock = threading.RLock()
-        self._registrations: dict[int, _Registration] = {}
-        self._private_copies: OrderedDict[int, _PrivateCopy] = OrderedDict()
-        self._pageable: dict[int, _Pageable] = {}
-        self._pending: dict[int, _Request] = {}
+        self._registrations: dict[_EntryKey, _Registration] = {}
+        self._private_copies: OrderedDict[_EntryKey, _PrivateCopy] = OrderedDict()
+        self._pageable: dict[_EntryKey, _Pageable] = {}
+        self._pending: dict[_EntryKey, _Request] = {}
         self._pending_changed = threading.Condition(self._lock)
+        # Pointer-range index strictly for RamOwned `int` storage pointers.
         self._starts = _SortedPointers()
-        self._idle: OrderedDict[int, None] = OrderedDict()
+        self._idle: OrderedDict[_EntryKey, None] = OrderedDict()
         # Only in-place ranges share sub-page endpoints; Tier 2a slabs are whole pages.
         self._boundary_pages: dict[int, int] = {}
         self._in_place_pinned_bytes = 0
@@ -616,14 +664,14 @@ class PinManager:
             bounce_bytes=bounce_reserved,
         )
 
-    def acquire(self, tensors: Iterable[torch.Tensor], *, pin: bool = True) -> PinLease:
-        """Lease whole storages for a transfer, registering them only if ``pin``."""
+    def acquire(self, tensors: Iterable[HostSource], *, pin: bool = True) -> PinLease:
+        """Lease whole storages or file byte ranges for a transfer, registering them only if ``pin``."""
         requests = self._requests(tensors)
-        held: dict[int, _Registration] = {}
-        held_private: dict[int, _PrivateCopy] = {}
+        held: dict[_EntryKey, _Registration] = {}
+        held_private: dict[_EntryKey, _PrivateCopy] = {}
         created: list[_Registration] = []
-        pageable: list[int] = []
-        pending_keys: list[int] = []
+        pageable: list[_EntryKey] = []
+        pending_keys: list[_EntryKey] = []
         candidate_list: list[_Candidate] = []
         prepared_copies: list[_PreparedCopy] = []
         deferred_2a: list[ArenaAllocation] = []
@@ -693,16 +741,16 @@ class PinManager:
 
     @staticmethod
     def _needs_off_lock_views(
-        held: dict[int, _Registration],
-        held_private: dict[int, _PrivateCopy],
+        held: dict[_EntryKey, _Registration],
+        held_private: dict[_EntryKey, _PrivateCopy],
     ) -> bool:
         return bool(held_private) or any(reg.copy is not None for reg in held.values())
 
     def _finish_lease_off_lock(
         self,
-        requests: dict[int, _Request],
-        held: dict[int, _Registration],
-        held_private: dict[int, _PrivateCopy],
+        requests: dict[_EntryKey, _Request],
+        held: dict[_EntryKey, _Registration],
+        held_private: dict[_EntryKey, _PrivateCopy],
     ) -> PinLease:
         built_views: dict[int, torch.Tensor] = {}
         try:
@@ -715,9 +763,9 @@ class PinManager:
 
     def _maybe_commit_early_locked(
         self,
-        requests: dict[int, _Request],
-        held: dict[int, _Registration],
-        held_private: dict[int, _PrivateCopy],
+        requests: dict[_EntryKey, _Request],
+        held: dict[_EntryKey, _Registration],
+        held_private: dict[_EntryKey, _PrivateCopy],
     ) -> tuple[PinLease | None, bool]:
         if self._needs_off_lock_views(held, held_private):
             return None, True
@@ -725,41 +773,46 @@ class PinManager:
 
     def _prepare_acquire_locked(
         self,
-        requests: dict[int, _Request],
+        requests: dict[_EntryKey, _Request],
         *,
         pin: bool,
-        held: dict[int, _Registration],
-        held_private: dict[int, _PrivateCopy],
-        pageable: list[int],
+        held: dict[_EntryKey, _Registration],
+        held_private: dict[_EntryKey, _PrivateCopy],
+        pageable: list[_EntryKey],
         candidate_list: list[_Candidate],
-        pending_keys: list[int],
+        pending_keys: list[_EntryKey],
     ) -> tuple[PinLease | None, bool]:
         if self._try_hold_registered_locked(requests, held):
             return self._maybe_commit_early_locked(requests, held, held_private)
         while self._pending and (pin or not self._pending.keys().isdisjoint(requests)):
             self._pending_changed.wait()
         self._validate_ranges_locked(requests)
-        for pointer, request in requests.items():
-            registration = self._registrations.get(pointer)
+        for key, request in requests.items():
+            registration = self._registrations.get(key)
             if registration is not None:
                 self._hold_locked(registration, request, held)
             else:
-                self._hold_pageable_locked(pointer, request)
-                pageable.append(pointer)
+                self._hold_pageable_locked(key, request)
+                pageable.append(key)
 
         if not pin or self._max_pinned_bytes == 0:
             self._hold_warm_private_copies_locked(pageable, requests, held_private)
             return self._maybe_commit_early_locked(requests, held, held_private)
 
-        for pointer, request in requests.items():
-            if pointer in held or self._pageable[pointer].leases > 1:
+        for key, request in requests.items():
+            if key in held or self._pageable[key].leases > 1:
                 continue
+            source = (
+                request.source_slice
+                if request.source_slice is not None
+                else (None if request.storage is None else file_slice(request.storage))
+            )
             candidate_list.append(
                 _Candidate(
-                    pointer=pointer,
+                    key=key,
                     request=request,
-                    size=request.storage.nbytes(),
-                    source=file_slice(request.storage),
+                    size=request.size,
+                    source=source,
                 )
             )
         if not candidate_list:
@@ -767,19 +820,19 @@ class PinManager:
             return self._maybe_commit_early_locked(requests, held, held_private)
 
         for candidate in candidate_list:
-            self._pending[candidate.pointer] = candidate.request
-            pending_keys.append(candidate.pointer)
+            self._pending[candidate.key] = candidate.request
+            pending_keys.append(candidate.key)
         return None, False
 
     def _commit_acquire(
         self,
-        requests: dict[int, _Request],
+        requests: dict[_EntryKey, _Request],
         prepared_copies: list[_PreparedCopy],
-        held: dict[int, _Registration],
-        held_private: dict[int, _PrivateCopy],
+        held: dict[_EntryKey, _Registration],
+        held_private: dict[_EntryKey, _PrivateCopy],
         created: list[_Registration],
-        pageable: list[int],
-        pending_keys: list[int],
+        pageable: list[_EntryKey],
+        pending_keys: list[_EntryKey],
         deferred_2a: list[ArenaAllocation],
     ) -> PinLease:
         with self._lock:
@@ -789,7 +842,7 @@ class PinManager:
                 created,
                 deferred_2a,
             )
-            unheld_pageable = [p for p in pageable if p not in held]
+            unheld_pageable = [key for key in pageable if key not in held]
             self._hold_warm_private_copies_locked(unheld_pageable, requests, held_private)
 
         built_views: dict[int, torch.Tensor] = {}
@@ -814,16 +867,16 @@ class PinManager:
     def _plan_candidates(
         self,
         candidates: list[_Candidate],
-        held: dict[int, _Registration],
+        held: dict[_EntryKey, _Registration],
     ) -> int | None:
         """Compute alignment metadata, pin warm Tier 2b promotion sources, and determine headroom."""
         with self._lock:
             budget = self._max_pinned_bytes
             held_approx = sum(
                 (
-                    ((reg.pointer + reg.size - 1) // mmap.PAGESIZE - reg.pointer // mmap.PAGESIZE + 1)
+                    ((reg.key + reg.size - 1) // mmap.PAGESIZE - reg.key // mmap.PAGESIZE + 1)
                     * mmap.PAGESIZE
-                    if reg.copy is None and reg.size > 0
+                    if reg.copy is None and reg.size > 0 and isinstance(reg.key, int)
                     else _page_rounded(reg.size)
                 )
                 for reg in held.values()
@@ -831,10 +884,10 @@ class PinManager:
             for candidate in candidates:
                 if candidate.source is None:
                     continue
-                priv = self._private_copies.get(candidate.pointer)
-                if priv is not None and priv.size == candidate.size and not priv.retired:
+                priv = self._private_copies.get(candidate.key)
+                if priv is not None and priv.size == candidate.size and (not priv.retired or priv.leases > 0):
                     priv.leases += 1
-                    self._private_copies.move_to_end(candidate.pointer)
+                    self._private_copies.move_to_end(candidate.key)
                     candidate.private_source = priv
                     candidate.aligned_size = _page_rounded(candidate.size)
             ring_active = self._resources.bounce_ring is not None
@@ -884,21 +937,21 @@ class PinManager:
         self,
         unvisited: Sequence[_Candidate],
         prepared_copies: list[_PreparedCopy],
-        pending_keys: list[int],
+        pending_keys: list[_EntryKey],
     ) -> None:
         if not unvisited:
             return
         self._release_private_candidate_holds(unvisited)
-        prepared_pointers = {item.pointer for item in prepared_copies}
+        prepared_keys = {item.key for item in prepared_copies}
         with self._lock:
             removed = False
             for skipped in unvisited:
-                if skipped.pointer in prepared_pointers:
+                if skipped.key in prepared_keys:
                     continue
-                if self._pending.pop(skipped.pointer, None) is not None:
+                if self._pending.pop(skipped.key, None) is not None:
                     removed = True
-                if skipped.pointer in pending_keys:
-                    pending_keys.remove(skipped.pointer)
+                if skipped.key in pending_keys:
+                    pending_keys.remove(skipped.key)
             if removed:
                 self._pending_changed.notify_all()
 
@@ -906,12 +959,12 @@ class PinManager:
         self,
         candidates: list[_Candidate],
         effective_ceiling: int | None,
-        held: dict[int, _Registration],
+        held: dict[_EntryKey, _Registration],
         created: list[_Registration],
         prepared_copies: list[_PreparedCopy],
-        pending_keys: list[int],
+        pending_keys: list[_EntryKey],
     ) -> None:
-        held_set = set(held)
+        held_set: set[_EntryKey] = set(held)
         for idx, candidate in enumerate(candidates):
             if candidate.source is None:
                 exhausted = self._acquire_in_place_candidate(
@@ -927,14 +980,14 @@ class PinManager:
 
             # Pop already-settled / skipped non-copy candidates so waiters proceed promptly.
             if candidate.source is None or (
-                not prepared_copies or prepared_copies[-1].pointer != candidate.pointer
+                not prepared_copies or prepared_copies[-1].key != candidate.key
             ):
                 self._release_private_candidate_holds([candidate])
                 with self._lock:
-                    if self._pending.pop(candidate.pointer, None) is not None:
+                    if self._pending.pop(candidate.key, None) is not None:
                         self._pending_changed.notify_all()
-                if candidate.pointer in pending_keys:
-                    pending_keys.remove(candidate.pointer)
+                if candidate.key in pending_keys:
+                    pending_keys.remove(candidate.key)
 
             if exhausted:
                 self._release_exhausted_candidates(candidates[idx + 1 :], prepared_copies, pending_keys)
@@ -943,16 +996,19 @@ class PinManager:
     def _commit_in_place_locked(
         self,
         candidate: _Candidate,
-        held: dict[int, _Registration],
+        held: dict[_EntryKey, _Registration],
         created: list[_Registration],
-        protected: set[int],
+        protected: set[_EntryKey],
     ) -> None:
-        pointer = candidate.pointer
+        assert isinstance(candidate.key, int)
+        assert candidate.request.storage is not None
+        pointer = candidate.key
         reg = _Registration(pointer, candidate.size, candidate.request.storage)
-        self._register_owners_locked(pointer, candidate.request, reg.owners, reg.tracker)
+        self._register_owners_locked(pointer, candidate.request, reg.tracker)
         self._registrations[pointer] = reg
         created.append(reg)
         reg.leases += 1
+        reg.pin_leases += 1
         held[pointer] = reg
         self._idle.pop(pointer, None)
         protected.add(pointer)
@@ -969,12 +1025,13 @@ class PinManager:
         self,
         candidate: _Candidate,
         effective_ceiling: int | None,
-        held: dict[int, _Registration],
+        held: dict[_EntryKey, _Registration],
         created: list[_Registration],
-        protected: set[int],
+        protected: set[_EntryKey],
     ) -> bool:
         """Reserve and register one in-place range in request order; return whether runtime capacity ran out."""
-        pointer = candidate.pointer
+        assert isinstance(candidate.key, int)
+        pointer = candidate.key
         size = candidate.size
         while True:
             with self._lock:
@@ -1017,7 +1074,7 @@ class PinManager:
                     self._unreserve_range_locked(pointer, size)
 
     def _register_in_place_with_retry(
-        self, pointer: int, size: int, *, protected: set[int]
+        self, pointer: int, size: int, *, protected: set[_EntryKey]
     ) -> bool:
         target = max(mmap.PAGESIZE, _page_rounded(size))
         while True:
@@ -1056,7 +1113,7 @@ class PinManager:
         assert candidate.source is not None
         priv = candidate.private_source
         item = _PreparedCopy(
-            pointer=candidate.pointer,
+            key=candidate.key,
             request=candidate.request,
             source=candidate.source,
             alloc=alloc,
@@ -1071,11 +1128,10 @@ class PinManager:
                     candidate.private_source = None
                     item.filled = True
                     priv.leases -= 1
-                    if self._private_copies.get(candidate.pointer) is priv and priv.leases == 0:
-                        del self._private_copies[candidate.pointer]
+                    if self._private_copies.get(candidate.key) is priv and priv.leases == 0:
+                        del self._private_copies[candidate.key]
                         retired_2b.append(priv.alloc)
                         if not priv.tracker.retired:
-                            item.promoted_owners = priv.owners
                             item.promoted_tracker = priv.tracker
                     self._drop_lifetime_root_if_empty_locked()
             finally:
@@ -1092,7 +1148,7 @@ class PinManager:
         candidate: _Candidate,
         effective_ceiling: int | None,
         prepared_copies: list[_PreparedCopy],
-        protected: set[int],
+        protected: set[_EntryKey],
     ) -> bool:
         """Allocate a Tier 2a span for one checkpoint candidate; return whether runtime capacity ran out."""
         assert candidate.source is not None
@@ -1195,13 +1251,13 @@ class PinManager:
     def _commit_prepared_copies_locked(
         self,
         prepared_copies: list[_PreparedCopy],
-        held: dict[int, _Registration],
+        held: dict[_EntryKey, _Registration],
         created: list[_Registration],
         deferred_2a: list[ArenaAllocation],
     ) -> None:
         while prepared_copies:
             item = prepared_copies.pop(0)
-            pointer = item.pointer
+            key = item.key
 
             if item.error is not None:
                 logger.warning("Could not fill a pinned copy from the checkpoint; it stays pageable: %s", item.error)
@@ -1209,37 +1265,33 @@ class PinManager:
                 continue
 
             if item.promoted_tracker is not None and not item.promoted_tracker.retired:
-                owners = item.promoted_owners if item.promoted_owners is not None else {}
                 tracker = item.promoted_tracker
             else:
-                owners = {}
                 tracker = _OwnerTracker()
-            item.promoted_owners = None
             item.promoted_tracker = None
 
             reg = _Registration(
-                pointer=pointer,
-                size=item.request.storage.nbytes(),
+                key=key,
+                size=item.request.size,
                 storage=item.request.storage,
                 copy=item.alloc,
-                owners=owners,
                 tracker=tracker,
             )
-            self._registrations[pointer] = reg
+            self._registrations[key] = reg
             created.append(reg)
             self._hold_locked(reg, item.request, held)
-            del self._pageable[pointer]
+            del self._pageable[key]
             _live_managers.add(self)
 
     def _rollback_acquire(
         self,
         prepared_copies: list[_PreparedCopy],
         candidates: list[_Candidate],
-        pending_keys: list[int],
+        pending_keys: list[_EntryKey],
         created: list[_Registration],
-        held: dict[int, _Registration],
-        held_private: dict[int, _PrivateCopy],
-        pageable: list[int],
+        held: dict[_EntryKey, _Registration],
+        held_private: dict[_EntryKey, _PrivateCopy],
+        pageable: list[_EntryKey],
         deferred_2a: list[ArenaAllocation],
     ) -> None:
         retired_2a: list[ArenaAllocation] = []
@@ -1281,19 +1333,26 @@ class PinManager:
         with self._lock:
             self._drop_lifetime_root_if_empty_locked()
 
-    def transfer(self, destination: torch.Tensor, source: torch.Tensor, *, non_blocking: bool) -> None:
+    def transfer(self, destination: torch.Tensor, source: HostSource, *, non_blocking: bool) -> None:
         """Copy ``source`` into ``destination``, routing Tier 2a, Tier 2b, or direct FileSlice cleanly.
 
-        Asynchronous transfers whose exact source tensor is held by an open
-        lease reuse its pre-resolved view lock-free when pinned. Transfers from
-        Tier 2b private copies, uncached ``FileSlice`` tensors, or plain
-        pageable CPU memory to CUDA pipeline through the lazy
-        ``PinnedBounceRing`` when eligible (leaving zero extra bytes in host
-        RAM for direct ``Disk -> Bounce Ring -> GPU`` copies). Asynchronous
-        transfers of pinned storage outside an active lease raise, while a
-        synchronous transfer completes cleanly.
+        Asynchronous transfers whose exact source tensor or :class:`FileTensor`
+        is held by an open lease reuse its pre-resolved view lock-free when
+        pinned. Transfers from Tier 2b private copies, uncached ``FileTensor`` /
+        ``FileSlice`` sources, or plain pageable CPU memory to CUDA pipeline
+        through the lazy ``PinnedBounceRing`` when eligible (leaving zero extra
+        bytes in host RAM for direct ``Disk -> Bounce Ring -> GPU`` copies) and
+        otherwise fall back to bounded buffered positional reads for uncached
+        ``FileTensor`` sources. Asynchronous transfers of pinned storage outside
+        an active lease raise, while a synchronous transfer completes cleanly.
         """
-        if source.device.type != "cpu" or source.numel() == 0:
+        if isinstance(source, FileTensor):
+            if source.nbytes == 0:
+                with torch.inference_mode(False):
+                    empty = torch.empty(source.shape, dtype=source.dtype, device="cpu")
+                destination.copy_(empty, non_blocking=non_blocking)
+                return
+        elif source.device.type != "cpu" or source.numel() == 0:
             destination.copy_(source, non_blocking=non_blocking)
             return
 
@@ -1310,7 +1369,7 @@ class PinManager:
     def _transfer_leased_async(
         self,
         destination: torch.Tensor,
-        source: torch.Tensor,
+        source: HostSource,
         view: torch.Tensor,
         *,
         is_pinned: bool,
@@ -1328,7 +1387,7 @@ class PinManager:
 
     def _acquire_transfer_hold_locked(
         self,
-        source: torch.Tensor,
+        source: HostSource,
         *,
         asynchronous: bool,
     ) -> tuple[
@@ -1339,7 +1398,9 @@ class PinManager:
         _Registration | None,
         _PrivateCopy | None,
     ]:
-        ptr = source.untyped_storage().data_ptr()
+        is_file_tensor = isinstance(source, FileTensor)
+        key: _EntryKey = _file_range_key(source) if is_file_tensor else source.untyped_storage().data_ptr()
+        source_size = source.nbytes if is_file_tensor else source.untyped_storage().nbytes()
 
         entry = self._leased_views.get(id(source))
         if entry is not None:
@@ -1348,38 +1409,41 @@ class PinManager:
             held_priv: _PrivateCopy | None = None
             from_private = not is_pinned and view is not source
             if is_pinned:
-                reg = self._registrations.get(ptr)
+                reg = self._registrations.get(key)
                 if reg is not None:
                     reg.leases += 1
-                    self._idle.pop(ptr, None)
+                    self._idle.pop(key, None)
                     held_reg = reg
             elif from_private:
-                priv = self._private_copies.get(ptr)
+                priv = self._private_copies.get(key)
                 if priv is not None:
                     priv.leases += 1
-                    self._private_copies.move_to_end(ptr)
+                    self._private_copies.move_to_end(key)
                     held_priv = priv
             return view, None, is_pinned, from_private, held_reg, held_priv
 
-        registration = self._registrations.get(ptr)
+        registration = self._registrations.get(key)
         if registration is not None:
-            if asynchronous and registration.leases == 0:
+            if asynchronous and registration.pin_leases == 0:
                 raise RuntimeError(
                     "Asynchronous transfer of pinned host storage outside a lease; acquire one "
                     "over the tensors first (pin=False for a one-time transfer) and keep it "
                     "until the transfer has completed."
                 )
             registration.leases += 1
-            self._idle.pop(ptr, None)
+            self._idle.pop(key, None)
             if registration.copy is None:
+                assert isinstance(source, torch.Tensor)
                 return source, None, True, False, registration, None
             return None, registration.copy, True, False, registration, None
 
-        priv = self._private_copies.get(ptr)
-        if priv is not None and priv.size == source.untyped_storage().nbytes() and not priv.retired:
+        priv = self._private_copies.get(key)
+        if priv is not None and priv.size == source_size and (not priv.retired or priv.leases > 0):
             priv.leases += 1
-            self._private_copies.move_to_end(ptr)
+            self._private_copies.move_to_end(key)
             return None, priv.alloc, False, True, None, priv
+        if is_file_tensor:
+            return None, None, False, False, None, None
         return source, None, False, False, None, None
 
     def _release_transient_transfer_hold(
@@ -1393,7 +1457,7 @@ class PinManager:
         try:
             with self._lock:
                 if held_reg is not None:
-                    retired_regs = self._release_registrations_locked(deque([held_reg]))
+                    retired_regs = self._release_registrations_locked(deque([held_reg]), from_pin_lease=False)
                     self._pop_retired_registrations_locked(retired_regs, retired_2a)
                 if held_priv is not None:
                     self._release_private_copies_locked(deque([held_priv]), retired_2b)
@@ -1415,7 +1479,7 @@ class PinManager:
     def _transfer_locked_fallback(
         self,
         destination: torch.Tensor,
-        source: torch.Tensor,
+        source: HostSource,
         *,
         to_cuda: bool,
         non_blocking: bool,
@@ -1435,8 +1499,14 @@ class PinManager:
                     held_reg,
                     held_priv,
                 ) = self._acquire_transfer_hold_locked(source, asynchronous=asynchronous)
+            if view is None and source_alloc is not None:
+                view = _alloc_view_for_source(source_alloc, source)
             if view is None:
-                view = source if source_alloc is None else source_alloc.tensor_view(source)
+                assert isinstance(source, FileTensor)
+                self._transfer_uncached_file_tensor(
+                    destination, source, to_cuda=to_cuda, non_blocking=non_blocking
+                )
+                return
 
             if is_pinned_source:
                 if to_cuda and asynchronous:
@@ -1462,6 +1532,32 @@ class PinManager:
             if held_reg is not None or held_priv is not None:
                 self._release_transient_transfer_hold(held_reg, held_priv)
 
+    def _collect_clear_state_locked(
+        self,
+        to_release_2a: list[ArenaAllocation],
+        to_release_2b: list[ArenaAllocation],
+        to_drain: deque[tuple[torch.cuda.Event, torch.Tensor]],
+    ) -> int:
+        failed = 0
+        to_drain.extend(self._resources.pending_staging)
+        self._resources.pending_staging.clear()
+        for key in tuple(self._idle):
+            registration = self._registrations.get(key)
+            if registration is None:
+                self._idle.pop(key, None)
+            elif registration.copy is None:
+                if not self._unregister_in_place_locked(registration):
+                    failed += 1
+            else:
+                to_release_2a.append(self._detach_tier2a_registration_locked(registration))
+
+        for key in tuple(self._private_copies):
+            priv = self._private_copies[key]
+            if priv.leases == 0:
+                del self._private_copies[key]
+                to_release_2b.append(priv.alloc)
+        return failed
+
     def clear(self) -> None:
         """Release all idle registrations, Tier 2a/2b slabs, and the bounce ring.
 
@@ -1469,31 +1565,15 @@ class PinManager:
         storage and budget charges for retry; failed slab or bounce-ring
         unregistrations retain their backing mappings without further retries.
         """
-        failed = 0
         to_release_2a: list[ArenaAllocation] = []
         to_release_2b: list[ArenaAllocation] = []
+        to_drain: deque[tuple[torch.cuda.Event, torch.Tensor]] = deque()
         try:
             with self._lock:
-                for pointer in tuple(self._idle):
-                    registration = self._registrations.get(pointer)
-                    if registration is None:
-                        self._idle.pop(pointer, None)
-                        continue
-                    if registration.copy is None:
-                        if not self._unregister_in_place_locked(registration):
-                            failed += 1
-                    else:
-                        del self._registrations[pointer]
-                        self._starts.remove(pointer)
-                        self._idle.pop(pointer, None)
-                        to_release_2a.append(registration.copy)
-
-                for pointer in tuple(self._private_copies):
-                    priv = self._private_copies[pointer]
-                    if priv.leases == 0:
-                        del self._private_copies[pointer]
-                        to_release_2b.append(priv.alloc)
+                failed = self._collect_clear_state_locked(to_release_2a, to_release_2b, to_drain)
         except BaseException:
+            with contextlib.suppress(Exception):
+                _drain_pending_staging(to_drain)
             if to_release_2a or to_release_2b:
                 self._drop_detached_allocations(
                     to_release_2a,
@@ -1506,9 +1586,12 @@ class PinManager:
             raise
 
         try:
-            self._release_allocations(to_release_2a)
+            _drain_pending_staging(to_drain)
         finally:
-            self._release_allocations(to_release_2b)
+            try:
+                self._release_allocations(to_release_2a)
+            finally:
+                self._release_allocations(to_release_2b)
         try:
             failed += self._tier2a.trim_empty(0)
         finally:
@@ -1527,32 +1610,53 @@ class PinManager:
     # ------------------------------------------------------------------
 
     @staticmethod
-    def _requests(tensors: Iterable[torch.Tensor]) -> dict[int, _Request]:
-        requests: dict[int, _Request] = {}
+    def _requests(tensors: Iterable[HostSource]) -> dict[_EntryKey, _Request]:
+        requests: dict[_EntryKey, _Request] = {}
         seen: set[int] = set()
-        for tensor in tensors:
-            if type(tensor) is not torch.Tensor:
-                raise TypeError("PinManager requires plain CPU storage tensors")
-            if tensor.device.type != "cpu" or tensor.layout is not torch.strided:
-                raise ValueError("PinManager requires strided CPU storage tensors")
-            if id(tensor) in seen or tensor.numel() == 0:
+        for item in tensors:
+            if isinstance(item, FileTensor):
+                if id(item) in seen or item.nbytes == 0:
+                    continue
+                seen.add(id(item))
+                file_key: _EntryKey = _file_range_key(item)
+                request = requests.get(file_key)
+                if request is None:
+                    requests[file_key] = _Request(
+                        size=item.nbytes,
+                        storage=None,
+                        source_slice=item.slice,
+                        tensors=[item],
+                    )
+                else:
+                    request.tensors.append(item)
                 continue
-            seen.add(id(tensor))
-            storage = tensor.untyped_storage()
+            if type(item) is not torch.Tensor:
+                raise TypeError("PinManager requires plain CPU storage tensors or FileTensor")
+            if item.device.type != "cpu" or item.layout is not torch.strided:
+                raise ValueError("PinManager requires strided CPU storage tensors")
+            if id(item) in seen or item.numel() == 0:
+                continue
+            seen.add(id(item))
+            storage = item.untyped_storage()
             pointer = storage.data_ptr()
             request = requests.get(pointer)
             if request is None:
-                requests[pointer] = _Request(storage, [tensor])
-            elif request.storage.nbytes() != storage.nbytes():
+                requests[pointer] = _Request(
+                    size=storage.nbytes(),
+                    storage=storage,
+                    source_slice=None,
+                    tensors=[item],
+                )
+            elif request.size != storage.nbytes():
                 raise ValueError("Overlapping host storage ranges must use views of one storage")
             else:
-                request.tensors.append(tensor)
+                request.tensors.append(item)
         return requests
 
-    def _validate_ranges_locked(self, requests: dict[int, _Request]) -> None:
+    def _validate_ranges_locked(self, requests: dict[_EntryKey, _Request]) -> None:
         prior_end = 0
-        for pointer in sorted(requests):
-            end = pointer + requests[pointer].storage.nbytes()
+        for pointer in sorted(key for key in requests if isinstance(key, int)):
+            end = pointer + requests[pointer].size
             neighbors = self._starts.neighbors(pointer)
             if pointer < prior_end:
                 raise ValueError("Overlapping host storage ranges must use views of one storage")
@@ -1599,15 +1703,23 @@ class PinManager:
     # Leases and weakref owner tracking
     # ------------------------------------------------------------------
 
+    def _detach_tier2a_registration_locked(self, registration: _Registration) -> ArenaAllocation:
+        assert registration.copy is not None
+        del self._registrations[registration.key]
+        if isinstance(registration.key, int):
+            self._starts.remove(registration.key)
+        self._idle.pop(registration.key, None)
+        return registration.copy
+
     def _try_hold_registered_locked(
-        self, requests: dict[int, _Request], held: dict[int, _Registration]
+        self, requests: dict[_EntryKey, _Request], held: dict[_EntryKey, _Registration]
     ) -> bool:
         if self._pending and not self._pending.keys().isdisjoint(requests):
             return False
         pairs: list[tuple[_Registration, _Request]] = []
-        for pointer, request in requests.items():
-            registration = self._registrations.get(pointer)
-            if registration is None or registration.size != request.storage.nbytes():
+        for key, request in requests.items():
+            registration = self._registrations.get(key)
+            if registration is None or registration.size != request.size:
                 return False
             pairs.append((registration, request))
         for registration, request in pairs:
@@ -1615,12 +1727,12 @@ class PinManager:
         return True
 
     def _make_owner_gone_callback(
-        self, pointer: int, tracker: _OwnerTracker
-    ) -> Callable[[weakref.ReferenceType[torch.Tensor]], None]:
+        self, key: _EntryKey, tid: int, tracker: _OwnerTracker
+    ) -> Callable[[weakref.ReferenceType[HostSource]], None]:
         manager_ref = weakref.ref(self)
         tracker_ref = weakref.ref(tracker)
 
-        def owner_gone(_ref: weakref.ReferenceType[torch.Tensor]) -> None:
+        def owner_gone(dead_ref: weakref.ReferenceType[HostSource]) -> None:
             manager, live_tracker = manager_ref(), tracker_ref()
             if manager is None or live_tracker is None:
                 return
@@ -1628,19 +1740,20 @@ class PinManager:
             retired_2b: list[ArenaAllocation] = []
             try:
                 with manager._lock:
+                    if live_tracker.owners.get(tid) is dead_ref:
+                        del live_tracker.owners[tid]
+                    if live_tracker.owners:
+                        return
                     live_tracker.retired = True
-                    reg = manager._registrations.get(pointer)
+                    reg = manager._registrations.get(key)
                     if reg is not None and reg.tracker is live_tracker and reg.leases == 0:
                         if reg.copy is None:
                             manager._unregister_in_place_locked(reg)
                         else:
-                            del manager._registrations[pointer]
-                            manager._starts.remove(pointer)
-                            manager._idle.pop(pointer, None)
-                            retired_2a.append(reg.copy)
-                    priv = manager._private_copies.get(pointer)
+                            retired_2a.append(manager._detach_tier2a_registration_locked(reg))
+                    priv = manager._private_copies.get(key)
                     if priv is not None and priv.tracker is live_tracker and priv.leases == 0:
-                        del manager._private_copies[pointer]
+                        del manager._private_copies[key]
                         retired_2b.append(priv.alloc)
                     manager._drop_lifetime_root_if_empty_locked()
             finally:
@@ -1661,50 +1774,52 @@ class PinManager:
 
     def _register_owners_locked(
         self,
-        pointer: int,
+        key: _EntryKey,
         request: _Request,
-        owners: dict[int, weakref.ReferenceType[torch.Tensor]],
         tracker: _OwnerTracker,
     ) -> None:
-        if all(id(tensor) in owners for tensor in request.tensors):
-            return
-        callback = self._make_owner_gone_callback(pointer, tracker)
+        owners = tracker.owners
         for tensor in request.tensors:
             tid = id(tensor)
-            if tid not in owners:
-                owners[tid] = weakref.ref(tensor, callback)
+            existing = owners.get(tid)
+            if existing is not None and existing() is tensor:
+                continue
+            callback = self._make_owner_gone_callback(key, tid, tracker)
+            owners[tid] = weakref.ref(tensor, callback)
+        if owners:
+            tracker.retired = False
 
     def _hold_locked(
-        self, registration: _Registration, request: _Request, held: dict[int, _Registration]
+        self, registration: _Registration, request: _Request, held: dict[_EntryKey, _Registration]
     ) -> None:
         registration.leases += 1
-        held[registration.pointer] = registration
-        self._idle.pop(registration.pointer, None)
-        self._register_owners_locked(
-            registration.pointer, request, registration.owners, registration.tracker
-        )
+        registration.pin_leases += 1
+        held[registration.key] = registration
+        self._idle.pop(registration.key, None)
+        self._register_owners_locked(registration.key, request, registration.tracker)
 
     def _hold_warm_private_copies_locked(
         self,
-        pageable_pointers: Sequence[int],
-        requests: dict[int, _Request],
-        held_private: dict[int, _PrivateCopy],
+        pageable_keys: Sequence[_EntryKey],
+        requests: dict[_EntryKey, _Request],
+        held_private: dict[_EntryKey, _PrivateCopy],
     ) -> None:
-        for pointer in pageable_pointers:
-            priv = self._private_copies.get(pointer)
-            request = requests[pointer]
-            if priv is not None and priv.size == request.storage.nbytes() and not priv.retired:
+        for key in pageable_keys:
+            priv = self._private_copies.get(key)
+            request = requests[key]
+            if priv is not None and priv.size == request.size and (not priv.retired or priv.leases > 0):
                 priv.leases += 1
-                self._private_copies.move_to_end(pointer)
-                held_private[pointer] = priv
-                self._register_owners_locked(pointer, request, priv.owners, priv.tracker)
+                self._private_copies.move_to_end(key)
+                held_private[key] = priv
+                self._register_owners_locked(key, request, priv.tracker)
 
-    def _hold_pageable_locked(self, pointer: int, request: _Request) -> None:
-        pageable = self._pageable.get(pointer)
+    def _hold_pageable_locked(self, key: _EntryKey, request: _Request) -> None:
+        pageable = self._pageable.get(key)
         if pageable is None:
-            pageable = _Pageable(request.storage.nbytes())
-            self._pageable[pointer] = pageable
-            self._starts.add(pointer)
+            pageable = _Pageable(request.size)
+            self._pageable[key] = pageable
+            if isinstance(key, int):
+                self._starts.add(key)
         pageable.leases += 1
 
     def _release_views_locked(self, view_ids: deque[int]) -> None:
@@ -1721,26 +1836,26 @@ class PinManager:
 
     @staticmethod
     def _build_lease_views_off_lock(
-        requests: dict[int, _Request],
-        held: dict[int, _Registration],
-        held_private: dict[int, _PrivateCopy],
+        requests: dict[_EntryKey, _Request],
+        held: dict[_EntryKey, _Registration],
+        held_private: dict[_EntryKey, _PrivateCopy],
         built: dict[int, torch.Tensor],
     ) -> None:
         view: torch.Tensor | None = None
         try:
-            for pointer, request in requests.items():
-                reg = held.get(pointer)
+            for key, request in requests.items():
+                reg = held.get(key)
                 copy_alloc = (
                     reg.copy
                     if reg is not None
-                    else (held_private[pointer].alloc if pointer in held_private else None)
+                    else (held_private[key].alloc if key in held_private else None)
                 )
                 if copy_alloc is None:
                     continue
                 for tensor in request.tensors:
                     tid = id(tensor)
                     if tid not in built:
-                        view = copy_alloc.tensor_view(tensor)
+                        view = _alloc_view_for_source(copy_alloc, tensor)
                         built[tid] = view
                         view = None
         except BaseException:
@@ -1749,50 +1864,52 @@ class PinManager:
 
     def _commit_lease_locked(
         self,
-        requests: dict[int, _Request],
-        held: dict[int, _Registration],
-        held_private: dict[int, _PrivateCopy],
+        requests: dict[_EntryKey, _Request],
+        held: dict[_EntryKey, _Registration],
+        held_private: dict[_EntryKey, _PrivateCopy],
         built_views: dict[int, torch.Tensor],
         *,
-        pending_keys: list[int] | None = None,
+        pending_keys: list[_EntryKey] | None = None,
     ) -> PinLease:
-        key = self._next_lease
+        lease_key = self._next_lease
         self._next_lease += 1
-        pageable_pointers = () if len(held) == len(requests) else tuple(
-            pointer for pointer in requests if pointer not in held
+        pageable_keys = () if len(held) == len(requests) else tuple(
+            entry_key for entry_key in requests if entry_key not in held
         )
         registered = sum(registration.size for registration in held.values())
         pageable_bytes = (
-            sum(requests[pointer].storage.nbytes() for pointer in pageable_pointers)
-            if pageable_pointers
+            sum(requests[entry_key].size for entry_key in pageable_keys)
+            if pageable_keys
             else 0
         )
         prepared: list[tuple[int, tuple[torch.Tensor, int, bool]]] = []
         view_ids: deque[int] = deque()
-        for pointer, request in requests.items():
-            is_pinned = pointer in held
+        for entry_key, request in requests.items():
+            is_pinned = entry_key in held
             for tensor in request.tensors:
                 tid = id(tensor)
                 prev = self._leased_views.get(tid)
                 if prev is not None:
-                    nxt = (prev[0], prev[1] + 1, prev[2])
-                else:
-                    view = built_views.get(tid, tensor)
-                    nxt = (view, 1, is_pinned)
-                prepared.append((tid, nxt))
-                view_ids.append(tid)
+                    prepared.append((tid, (prev[0], prev[1] + 1, prev[2])))
+                    view_ids.append(tid)
+                elif tid in built_views:
+                    prepared.append((tid, (built_views[tid], 1, is_pinned)))
+                    view_ids.append(tid)
+                elif isinstance(tensor, torch.Tensor):
+                    prepared.append((tid, (tensor, 1, is_pinned)))
+                    view_ids.append(tid)
         state = _LeaseState(
             deque(held.values()),
             deque(held_private.values()),
-            deque(pageable_pointers),
+            deque(pageable_keys),
             tuple(tensor for request in requests.values() for tensor in request.tensors),
             view_ids,
         )
-        lease = PinLease(self, key, registered, pageable_bytes)
+        lease = PinLease(self, lease_key, registered, pageable_bytes)
         for tid, committed_entry in prepared:
             self._leased_views[tid] = committed_entry
         built_views.clear()
-        self._leases[key] = state
+        self._leases[lease_key] = state
         _live_managers.add(self)
         if pending_keys:
             for pkey in pending_keys:
@@ -1801,13 +1918,19 @@ class PinManager:
             self._pending_changed.notify_all()
         return lease
 
-    def _release_registrations_locked(self, registrations: deque[_Registration]) -> list[_Registration]:
+    def _release_registrations_locked(
+        self, registrations: deque[_Registration], *, from_pin_lease: bool = True
+    ) -> list[_Registration]:
         retired: list[_Registration] = []
         while registrations:
             registration = registrations.popleft()
             registration.leases -= 1
+            if from_pin_lease:
+                assert registration.pin_leases > 0
+                registration.pin_leases -= 1
+            assert registration.leases >= registration.pin_leases
             if registration.leases == 0:
-                self._idle[registration.pointer] = None
+                self._idle[registration.key] = None
                 if registration.retired:
                     retired.append(registration)
         return retired
@@ -1815,14 +1938,11 @@ class PinManager:
     def _pop_one_retired_locked(
         self, registration: _Registration, retired_2a: list[ArenaAllocation]
     ) -> None:
-        if registration.leases == 0 and self._registrations.get(registration.pointer) is registration:
+        if registration.leases == 0 and self._registrations.get(registration.key) is registration:
             if registration.copy is None:
                 self._unregister_in_place_locked(registration)
             else:
-                del self._registrations[registration.pointer]
-                self._starts.remove(registration.pointer)
-                self._idle.pop(registration.pointer, None)
-                retired_2a.append(registration.copy)
+                retired_2a.append(self._detach_tier2a_registration_locked(registration))
 
     def _pop_retired_registrations_locked(
         self, retired: deque[_Registration] | Sequence[_Registration], retired_2a: list[ArenaAllocation]
@@ -1835,14 +1955,15 @@ class PinManager:
         for registration in retired:
             self._pop_one_retired_locked(registration, retired_2a)
 
-    def _release_pageable_locked(self, pointers: deque[int]) -> None:
-        while pointers:
-            pointer = pointers.popleft()
-            pageable = self._pageable[pointer]
+    def _release_pageable_locked(self, keys: deque[_EntryKey]) -> None:
+        while keys:
+            entry_key = keys.popleft()
+            pageable = self._pageable[entry_key]
             pageable.leases -= 1
             if pageable.leases == 0:
-                del self._pageable[pointer]
-                self._starts.remove(pointer)
+                del self._pageable[entry_key]
+                if isinstance(entry_key, int):
+                    self._starts.remove(entry_key)
 
     def _release_private_copies_locked(
         self, privates: deque[_PrivateCopy], retired_2b: list[ArenaAllocation]
@@ -1850,10 +1971,10 @@ class PinManager:
         while privates:
             priv = privates.popleft()
             priv.leases -= 1
-            if priv.leases == 0 and self._private_copies.get(priv.pointer) is priv:
-                self._private_copies.move_to_end(priv.pointer)
+            if priv.leases == 0 and self._private_copies.get(priv.key) is priv:
+                self._private_copies.move_to_end(priv.key)
                 if priv.retired:
-                    del self._private_copies[priv.pointer]
+                    del self._private_copies[priv.key]
                     retired_2b.append(priv.alloc)
 
     def _release_private_candidate_holds_locked(
@@ -1882,6 +2003,7 @@ class PinManager:
         retired_2a: list[ArenaAllocation] = []
         retired_2b: list[ArenaAllocation] = []
         closed = False
+        released_state: _LeaseState | None = None
         try:
             with self._lock:
                 state = self._leases.get(key)
@@ -1895,20 +2017,27 @@ class PinManager:
                         self._release_registrations_locked(state.registrations)
                     )
                     self._pop_retired_registrations_locked(state.retired_registrations, retired_2a)
-                    del self._leases[key]
+                    released_state = self._leases.pop(key)
                     closed = True
                 finally:
                     self._drop_lifetime_root_if_empty_locked()
+                state = None
         finally:
-            if retired_2a or retired_2b:
-                self._drop_detached_allocations(
-                    retired_2a,
-                    retired_2b,
-                    trim_2a=bool(retired_2a),
-                    trim_2b=bool(retired_2b),
-                )
-                with self._lock:
-                    self._drop_lifetime_root_if_empty_locked()
+            try:
+                if released_state is not None:
+                    # Drop strong tensor references strictly off self._lock so any final
+                    # owner_gone callback releasing Tier 2a/2b spans preserves lock ordering.
+                    released_state.tensors = ()
+            finally:
+                if retired_2a or retired_2b:
+                    self._drop_detached_allocations(
+                        retired_2a,
+                        retired_2b,
+                        trim_2a=bool(retired_2a),
+                        trim_2b=bool(retired_2b),
+                    )
+                    with self._lock:
+                        self._drop_lifetime_root_if_empty_locked()
 
         if closed:
             self._enforce_budgets_if_exceeded()
@@ -1957,8 +2086,10 @@ class PinManager:
     def _unregister_in_place_locked(self, registration: _Registration) -> bool:
         assert registration.leases == 0
         assert registration.copy is None
+        assert isinstance(registration.key, int)
+        pointer = registration.key
         try:
-            self._backend.unregister(registration.pointer)
+            self._backend.unregister(pointer)
         except Exception as error:
             self._unregistration_failures += 1
             logger.warning(
@@ -1966,19 +2097,19 @@ class PinManager:
                 str(error),
             )
             return False
-        del self._registrations[registration.pointer]
-        self._starts.remove(registration.pointer)
-        self._idle.pop(registration.pointer, None)
-        self._unreserve_range_locked(registration.pointer, registration.size)
+        del self._registrations[pointer]
+        self._starts.remove(pointer)
+        self._idle.pop(pointer, None)
+        self._unreserve_range_locked(pointer, registration.size)
         self._drop_lifetime_root_if_empty_locked()
         return True
 
     def _evict_one_private_copy(self) -> bool:
         popped: _PrivateCopy | None = None
         with self._lock:
-            for ptr, priv in self._private_copies.items():
+            for key, priv in self._private_copies.items():
                 if priv.leases == 0:
-                    popped = self._private_copies.pop(ptr)
+                    popped = self._private_copies.pop(key)
                     break
             self._drop_lifetime_root_if_empty_locked()
         if popped is None:
@@ -2029,18 +2160,17 @@ class PinManager:
                     not reg.retired
                     and cur_priv_budget != 0
                     and (cur_priv_budget is None or _page_rounded(reg.size) <= cur_priv_budget)
-                    and reg.pointer not in self._registrations
-                    and reg.pointer not in self._private_copies
+                    and reg.key not in self._registrations
+                    and reg.key not in self._private_copies
                 ):
-                    self._private_copies[reg.pointer] = _PrivateCopy(
-                        pointer=reg.pointer,
+                    self._private_copies[reg.key] = _PrivateCopy(
+                        key=reg.key,
                         size=reg.size,
                         storage=reg.storage,
                         alloc=priv_alloc,
-                        owners=reg.owners,
                         tracker=reg.tracker,
                     )
-                    self._private_copies.move_to_end(reg.pointer)
+                    self._private_copies.move_to_end(reg.key)
                     _live_managers.add(self)
                     priv_alloc = None
         finally:
@@ -2073,24 +2203,22 @@ class PinManager:
                 return False
 
     def _pop_next_idle_locked(
-        self, *, protected: set[int], unreleasable: set[int]
+        self, *, protected: set[_EntryKey], unreleasable: set[_EntryKey]
     ) -> tuple[bool, _Registration | None]:
         """Evict the oldest un-protected idle registration, returning ``(did_unreg_in_place, popped_tier2a)``."""
-        for ptr in tuple(self._idle):
-            if ptr in protected or ptr in unreleasable:
+        for key in tuple(self._idle):
+            if key in protected or key in unreleasable:
                 continue
-            reg = self._registrations.get(ptr)
+            reg = self._registrations.get(key)
             if reg is None:
-                self._idle.pop(ptr, None)
+                self._idle.pop(key, None)
                 continue
             if reg.copy is None:
                 if self._unregister_in_place_locked(reg):
                     return True, None
-                unreleasable.add(ptr)
+                unreleasable.add(key)
                 continue
-            del self._registrations[ptr]
-            self._starts.remove(ptr)
-            self._idle.pop(ptr, None)
+            self._detach_tier2a_registration_locked(reg)
             self._drop_lifetime_root_if_empty_locked()
             return False, reg
         return False, None
@@ -2099,11 +2227,11 @@ class PinManager:
         self,
         target_pinned: int,
         *,
-        protected: set[int],
+        protected: set[_EntryKey],
         close_bounce_last: bool,
     ) -> bool:
         """Evict idle registrations (and trim empty Tier 2a slabs) until ``pinned_bytes <= target_pinned``."""
-        unreleasable: set[int] = set()
+        unreleasable: set[_EntryKey] = set()
         progress = False
         while True:
             bounce_bytes = self._active_bounce_bytes_off_lock()[0]
@@ -2136,9 +2264,9 @@ class PinManager:
                 continue
             return progress
 
-    def _evict_one_for_tier2a(self, avail_2a: int | None, *, protected: set[int]) -> bool:
+    def _evict_one_for_tier2a(self, avail_2a: int | None, *, protected: set[_EntryKey]) -> bool:
         """Release one idle Tier 2a span for in-slab reuse, trim empty slabs, or evict an idle in-place entry."""
-        unreleasable: set[int] = set()
+        unreleasable: set[_EntryKey] = set()
         with self._lock:
             unreg_in_place, popped_2a = self._pop_next_idle_locked(
                 protected=protected, unreleasable=unreleasable
@@ -2157,10 +2285,10 @@ class PinManager:
         return False
 
     def _evict_idle_for_runtime_retry(
-        self, target_bytes: int, *, protected: set[int], close_bounce: bool = True
+        self, target_bytes: int, *, protected: set[_EntryKey], close_bounce: bool = True
     ) -> bool:
         """Evict an LRU batch and unregister empty Tier 2a slabs before retrying runtime capacity."""
-        unreleasable: set[int] = set()
+        unreleasable: set[_EntryKey] = set()
         before_total = (
             self._in_place_pinned_bytes_atomic()
             + self._tier2a.reserved_bytes
@@ -2425,6 +2553,173 @@ class PinManager:
             if ring is not None:
                 self._release_bounce_user(ring)
 
+    def _is_file_tensor_bounce_eligible(
+        self, destination: torch.Tensor, source: FileTensor
+    ) -> bool:
+        return _is_contiguous_destination_eligible(
+            destination,
+            device_type="cuda",
+            shape=source.shape,
+            dtype=source.dtype,
+            nbytes=source.nbytes,
+            min_bytes=self._min_bounce_bytes,
+        )
+
+    def _reap_completed_staging_locked(self) -> None:
+        pending = self._resources.pending_staging
+        for _ in range(len(pending)):
+            event, staged = pending.popleft()
+            if not event.query():
+                pending.append((event, staged))
+
+    def _record_pending_staging(self, items: Iterable[tuple[torch.cuda.Event, torch.Tensor]]) -> None:
+        entries = list(items)
+        if not entries:
+            return
+        with self._lock:
+            self._reap_completed_staging_locked()
+            self._resources.pending_staging.extend(entries)
+
+    @staticmethod
+    def _buffered_sync_copy(
+        handle: int | io.FileIO,
+        offset: int,
+        length: int,
+        dst_u8: torch.Tensor,
+    ) -> None:
+        buf = bytearray(min(length, _BUFFERED_FALLBACK_CHUNK_BYTES))
+        with torch.inference_mode(False):
+            chunk_t = torch.frombuffer(buf, dtype=torch.uint8)
+        with memoryview(buf) as mv:
+            for rel in range(0, length, len(buf)):
+                chunk_len = min(len(buf), length - rel)
+                _read_opened_exact(handle, offset + rel, mv[:chunk_len])
+                dst_u8[rel : rel + chunk_len].copy_(chunk_t[:chunk_len], non_blocking=False)
+
+    def _buffered_async_cuda_copy(
+        self,
+        handle: int | io.FileIO,
+        offset: int,
+        length: int,
+        dst_u8: torch.Tensor,
+        device: torch.device,
+    ) -> None:
+        inflight: deque[tuple[torch.cuda.Event, torch.Tensor, bytearray]] = deque()
+        stream = torch.cuda.current_stream(device)
+        try:
+            for rel in range(0, length, _BUFFERED_FALLBACK_CHUNK_BYTES):
+                chunk_len = min(_BUFFERED_FALLBACK_CHUNK_BYTES, length - rel)
+                if len(inflight) >= _BUFFERED_FALLBACK_MAX_INFLIGHT:
+                    old_ev, reuse_t, reuse_buf = inflight.popleft()
+                    old_ev.synchronize()
+                else:
+                    reuse_buf = bytearray(chunk_len)
+                    with torch.inference_mode(False):
+                        reuse_t = torch.frombuffer(reuse_buf, dtype=torch.uint8)
+                with memoryview(reuse_buf) as base_mv, base_mv[:chunk_len] as mv:
+                    _read_opened_exact(handle, offset + rel, mv)
+                transfer_priority.copy_host_to_device(dst_u8[rel : rel + chunk_len], reuse_t[:chunk_len])
+                ev = torch.cuda.Event()
+                ev.record(stream)
+                inflight.append((ev, reuse_t, reuse_buf))
+        except BaseException:
+            with contextlib.suppress(Exception):
+                stream.synchronize()
+            inflight.clear()
+            raise
+        self._record_pending_staging((ev, t) for ev, t, _buf in inflight)
+
+    def _stream_file_slice_with_ring(
+        self,
+        ring: PinnedBounceRing,
+        destination: torch.Tensor,
+        source: FileSlice,
+        *,
+        view_offset_bytes: int = 0,
+        view_nbytes: int | None = None,
+    ) -> bool:
+        try:
+            return ring.stream_file_slice_to_device(
+                destination,
+                source,
+                reader=self._reader,
+                view_offset_bytes=view_offset_bytes,
+                view_nbytes=view_nbytes,
+            )
+        except BaseException:
+            if torch.cuda.is_available():
+                with contextlib.suppress(Exception):
+                    torch.cuda.current_stream(destination.device).synchronize()
+            raise
+
+    def _transfer_uncached_file_tensor_cuda_bounce(
+        self,
+        destination: torch.Tensor,
+        source: FileTensor,
+        *,
+        non_blocking: bool,
+    ) -> bool:
+        if not self._is_file_tensor_bounce_eligible(destination, source):
+            return False
+        with self._use_bounce_ring() as ring:
+            if ring is None:
+                return False
+            used = self._stream_file_slice_with_ring(ring, destination, source.slice)
+            if used and not non_blocking:
+                torch.cuda.current_stream(destination.device).synchronize()
+            return used
+
+    def _transfer_uncached_file_tensor(
+        self,
+        destination: torch.Tensor,
+        source: FileTensor,
+        *,
+        to_cuda: bool,
+        non_blocking: bool,
+    ) -> None:
+        if to_cuda and self._transfer_uncached_file_tensor_cuda_bounce(
+            destination, source, non_blocking=non_blocking
+        ):
+            return
+        if to_cuda:
+            with self._lock:
+                self._reap_completed_staging_locked()
+
+        device_type = "cuda" if to_cuda else "cpu"
+        if _is_contiguous_destination_eligible(
+            destination,
+            device_type=device_type,
+            shape=source.shape,
+            dtype=source.dtype,
+            nbytes=source.nbytes,
+            min_bytes=1,
+        ):
+            with open_verified_file_ref(source.file_ref) as handle:
+                with torch.inference_mode(destination.is_inference()):
+                    dst_u8 = _as_flat_uint8(destination)
+                if to_cuda and non_blocking:
+                    self._buffered_async_cuda_copy(
+                        handle, source.slice.offset, source.nbytes, dst_u8, destination.device
+                    )
+                else:
+                    self._buffered_sync_copy(handle, source.slice.offset, source.nbytes, dst_u8)
+            return
+
+        staged = source.read_cpu()
+        if to_cuda and non_blocking:
+            stream = torch.cuda.current_stream(destination.device)
+            try:
+                transfer_priority.copy_host_to_device(destination, staged)
+                ev = torch.cuda.Event()
+                ev.record(stream)
+            except BaseException:
+                with contextlib.suppress(Exception):
+                    stream.synchronize()
+                raise
+            self._record_pending_staging(((ev, staged),))
+            return
+        destination.copy_(staged, non_blocking=False)
+
     def _transfer_unpinned_cuda(
         self,
         destination: torch.Tensor,
@@ -2443,10 +2738,10 @@ class PinManager:
             if source_file is not None and not getattr(source_file.file, "closed", False):
                 view_offset_bytes = int(source.storage_offset()) * source.element_size()
                 if view_offset_bytes + source.nbytes <= source_file.length:
-                    used = ring.stream_file_slice_to_device(
+                    used = self._stream_file_slice_with_ring(
+                        ring,
                         destination,
                         source_file,
-                        reader=self._reader,
                         view_offset_bytes=view_offset_bytes,
                         view_nbytes=source.nbytes,
                     )
@@ -2465,18 +2760,19 @@ _live_managers: set[PinManager] = set()
 host_pin_manager = PinManager()
 
 
-def transfer_(destination: torch.Tensor, source: torch.Tensor, *, non_blocking: bool) -> None:
+def transfer_(destination: torch.Tensor, source: HostSource, *, non_blocking: bool) -> None:
     """Copy ``source`` into ``destination`` through the process-wide manager.
 
-    Every host-to-device copy of a physical tensor goes through here, so a
-    checkpoint storage pinned through a Tier 2a slab is read from that copy
-    while the module's own tensor keeps pointing at the resting mapping, and
-    Tier 2b / uncached checkpoint tensors stream through the lazy
-    ``PinnedBounceRing`` when eligible. An asynchronous copy of pinned storage
-    must run under a lease kept until completion, and raises otherwise; a
-    synchronous copy needs none.
+    Every host-to-device copy of a physical tensor or :class:`FileTensor` goes
+    through here, so a checkpoint storage or file range pinned through a Tier 2a
+    slab is read from that copy, Tier 2b / uncached checkpoint sources stream
+    through the lazy ``PinnedBounceRing`` when eligible, and uncached
+    ``FileTensor`` sources fall back to bounded positional buffered reads when
+    bounce streaming is ineligible or unavailable. An asynchronous copy of
+    pinned storage must run under a lease kept until completion, and raises
+    otherwise; a synchronous copy needs none.
     """
     host_pin_manager.transfer(destination, source, non_blocking=non_blocking)
 
 
-__all__ = ["PinLease", "PinManager", "PinStats", "TransferLease", "host_pin_manager", "transfer_"]
+__all__ = ["HostSource", "PinLease", "PinManager", "PinStats", "TransferLease", "host_pin_manager", "transfer_"]

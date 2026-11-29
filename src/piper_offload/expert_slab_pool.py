@@ -49,7 +49,8 @@ from .dual_arena import (
     TypedSidePool,
     Uint8DualArena,
 )
-from .pin_manager import PinLease, PinManager
+from .file_tensor import FileTensor
+from .pin_manager import HostSource, PinLease, PinManager
 from .stream_lease import StreamLease, _record_event
 from .tensor_adapters import capture_host_tensor
 from .vram_budget import VramBudget
@@ -130,9 +131,9 @@ class ExpertPoolStats:
 
 @dataclass(frozen=True, slots=True)
 class _ExpertHostEntry:
-    arena_tensors: tuple[tuple[str, torch.Tensor], ...]
-    side_tensors: tuple[tuple[str, torch.Tensor], ...]
-    all_host_tensors: tuple[torch.Tensor, ...]
+    arena_tensors: tuple[tuple[str, HostSource], ...]
+    side_tensors: tuple[tuple[str, HostSource], ...]
+    all_host_tensors: tuple[HostSource, ...]
 
 
 @dataclass(slots=True)
@@ -303,8 +304,8 @@ def _validate_host_tensor_base(tensor: object, *, expert_idx: int, name: str) ->
         torch.nn.Parameter,
     ):
         raise ValueError(
-            f"Expert {expert_idx} field {name!r} must be a plain torch.Tensor "
-            f"(or frozen nn.Parameter); got {type(tensor).__name__}."
+            f"Expert {expert_idx} field {name!r} must be a plain torch.Tensor, "
+            f"frozen nn.Parameter, or FileTensor; got {type(tensor).__name__}."
         )
     if tensor.layout is not torch.strided:
         raise ValueError(f"Expert {expert_idx} field {name!r} must be a strided Tensor.")
@@ -317,14 +318,60 @@ def _validate_host_tensor_base(tensor: object, *, expert_idx: int, name: str) ->
     return tensor
 
 
+def _capture_arena_field(
+    raw: HostSource, *, expert_idx: int, name: str, max_bytes: int
+) -> HostSource:
+    source: HostSource = (
+        raw
+        if isinstance(raw, FileTensor)
+        else _validate_host_tensor_base(raw, expert_idx=expert_idx, name=name)
+    )
+    if source.dtype is not torch.uint8:
+        raise ValueError(
+            f"Expert {expert_idx} arena field {name!r} must be torch.uint8; got {source.dtype}."
+        )
+    if source.nbytes == 0 or source.nbytes > max_bytes:
+        raise ValueError(
+            f"Expert {expert_idx} arena field {name!r} size {source.nbytes} "
+            f"must lie in [1, {max_bytes}]."
+        )
+    if isinstance(source, FileTensor):
+        return source if source.ndim == 1 else source.reshape((-1,))
+    captured = capture_host_tensor(source, memory_format=torch.contiguous_format)
+    return captured if captured.ndim == 1 else captured.reshape(-1)
+
+
+def _capture_side_field(
+    raw: HostSource,
+    *,
+    expert_idx: int,
+    name: str,
+    expected_dtype: torch.dtype,
+    expected_shape: tuple[int, ...],
+) -> HostSource:
+    source: HostSource = (
+        raw
+        if isinstance(raw, FileTensor)
+        else _validate_host_tensor_base(raw, expert_idx=expert_idx, name=name)
+    )
+    if source.dtype is not expected_dtype or tuple(source.shape) != expected_shape:
+        raise ValueError(
+            f"Expert {expert_idx} side field {name!r} expected "
+            f"{expected_dtype} {expected_shape}, got {source.dtype} {tuple(source.shape)}."
+        )
+    if isinstance(source, FileTensor):
+        return source
+    return capture_host_tensor(source, memory_format=torch.contiguous_format)
+
+
 def _validate_and_capture_expert(
     schema: SlotSchema,
-    expert_mapping: Mapping[str, torch.Tensor],
+    expert_mapping: Mapping[str, HostSource],
     *,
     expert_idx: int,
 ) -> _ExpertHostEntry:
     if not isinstance(expert_mapping, Mapping):
-        raise TypeError(f"Expert {expert_idx} must be a mapping of field name -> Tensor.")
+        raise TypeError(f"Expert {expert_idx} must be a mapping of field name -> Tensor or FileTensor.")
     expected_keys = set(schema.arena_field_names) | set(schema.side_field_names)
     actual_keys = set(expert_mapping.keys())
     if actual_keys != expected_keys:
@@ -332,34 +379,25 @@ def _validate_and_capture_expert(
         extra = sorted(actual_keys - expected_keys)
         raise ValueError(f"Expert {expert_idx} fields mismatch: missing={missing}, extra={extra}.")
 
-    arena_tensors: list[tuple[str, torch.Tensor]] = []
-    side_tensors: list[tuple[str, torch.Tensor]] = []
-    all_host: list[torch.Tensor] = []
+    arena_tensors: list[tuple[str, HostSource]] = []
+    side_tensors: list[tuple[str, HostSource]] = []
+    all_host: list[HostSource] = []
 
     for af in schema.arena_fields:
-        tensor = _validate_host_tensor_base(expert_mapping[af.name], expert_idx=expert_idx, name=af.name)
-        if tensor.dtype is not torch.uint8:
-            raise ValueError(
-                f"Expert {expert_idx} arena field {af.name!r} must be torch.uint8; got {tensor.dtype}."
-            )
-        if tensor.nbytes == 0 or tensor.nbytes > af.nbytes:
-            raise ValueError(
-                f"Expert {expert_idx} arena field {af.name!r} size {tensor.nbytes} "
-                f"must lie in [1, {af.nbytes}]."
-            )
-        captured = capture_host_tensor(tensor, memory_format=torch.contiguous_format)
-        flat = captured if captured.ndim == 1 else captured.reshape(-1)
+        flat = _capture_arena_field(
+            expert_mapping[af.name], expert_idx=expert_idx, name=af.name, max_bytes=af.nbytes
+        )
         arena_tensors.append((af.name, flat))
         all_host.append(flat)
 
     for sf in schema.side_fields:
-        tensor = _validate_host_tensor_base(expert_mapping[sf.name], expert_idx=expert_idx, name=sf.name)
-        if tensor.dtype is not sf.dtype or tuple(tensor.shape) != sf.shape:
-            raise ValueError(
-                f"Expert {expert_idx} side field {sf.name!r} expected "
-                f"{sf.dtype} {sf.shape}, got {tensor.dtype} {tuple(tensor.shape)}."
-            )
-        captured = capture_host_tensor(tensor, memory_format=torch.contiguous_format)
+        captured = _capture_side_field(
+            expert_mapping[sf.name],
+            expert_idx=expert_idx,
+            name=sf.name,
+            expected_dtype=sf.dtype,
+            expected_shape=sf.shape,
+        )
         side_tensors.append((sf.name, captured))
         all_host.append(captured)
 
@@ -409,8 +447,9 @@ class ExpertSlabPool:
         ``_lock``.
 
     Caller Contracts:
-        - Host expert tensors passed to :meth:`register_group` must be frozen
-          (``requires_grad=False``) CPU plain tensors and stay immutable afterward.
+        - Host expert entries passed to :meth:`register_group` must be frozen
+          (``requires_grad=False``) CPU plain tensors or :class:`FileTensor`
+          descriptors and stay immutable afterward.
         - All :class:`ExpertWave` views are strictly read-only; GPU work using a
           wave must be enqueued on the stream active when fetching the wave before
           advancing the iterator or exiting ``with pool.waves(...)``.
@@ -640,9 +679,9 @@ class ExpertSlabPool:
     def register_group(
         self,
         group_id: Hashable,
-        experts: Iterable[Mapping[str, torch.Tensor]],
+        experts: Iterable[Mapping[str, HostSource]],
     ) -> None:
-        """Register an immutable sequence of frozen host expert tensors under ``group_id``."""
+        """Register an immutable sequence of frozen host tensors or :class:`FileTensor`s under ``group_id``."""
         with self._lock:
             self._require_open_unlocked()
             if group_id in self._groups:

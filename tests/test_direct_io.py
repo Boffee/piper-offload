@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import errno
 import gc
 import mmap
@@ -12,7 +13,7 @@ import tempfile
 import threading
 import time
 import weakref
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from pathlib import Path
@@ -25,18 +26,22 @@ from tests.test_checkpoint import _write as _write_safetensors
 
 import piper_offload._direct_io as direct_io_mod
 from piper_offload import MappedCheckpoint
+from piper_offload._bounce_ring import PinnedBounceRing
 from piper_offload._direct_io import (
+    DEFAULT_MAX_IDLE_HANDLES,
     DEFAULT_SECTOR_SIZE,
     AlignedSpan,
     DirectFileReader,
     DirectReadRequest,
     _Overlapped,
     _Win32IO,
+    _WinDirectHandle,
     align_span,
     read_file_slice,
 )
 from piper_offload._host_memory import allocate_aligned_region
 from piper_offload.checkpoint import FileSlice, file_slice
+from piper_offload.file_tensor import FileRef
 
 _WORKSPACE_TMP_ROOT = Path(__file__).resolve().parent.parent / ".pytest_cache"
 
@@ -621,11 +626,25 @@ class TestDirectFileReaderWindowsEmulation:
             with lock:
                 closed_handles.append(handle)
 
+        def open_direct_ref(ref: FileRef) -> _WinDirectHandle | None:
+            try:
+                raw_handle = open_direct(str(ref.path))
+            except OSError:
+                return None
+            try:
+                with open(ref.path, "rb", buffering=0) as probe:
+                    ref.verify_fd(probe.fileno())
+            except BaseException:
+                close_handle(raw_handle)
+                raise
+            return _WinDirectHandle(handle=raw_handle, fd=None)
+
         win32 = _Win32IO(
             open_direct=open_direct,
             read_at=read_at,
             close_handle=close_handle,
             sector_size=lambda _p: 8192,
+            open_direct_ref=open_direct_ref,
         )
         return win32, opened_threads, closed_handles, recorded_reads, fail_read_error, fail_open
 
@@ -1073,3 +1092,648 @@ class TestDirectFileReaderRegressions:
         assert reader2._gate._inflight == 0
 
 
+def _ref_for_path(path: Path) -> FileRef:
+    with path.open("rb") as f:
+        return FileRef.from_fd(path, f.fileno())
+
+
+class TestDirectFileReaderFileRef:
+    def test_fileref_direct_aligned_and_coalesced_reads(self, tmp_path: Path) -> None:
+        with _direct_capable_dir() as (work_dir, o_direct_supported):
+            path = work_dir / "fileref_payload.bin"
+            payload = random.Random(77).randbytes(4096 * 20 + 271)
+            path.write_bytes(payload)
+            ref = _ref_for_path(path)
+
+            with DirectFileReader(chunk_bytes=16384, max_workers=2) as reader:
+                assert reader.max_idle_handles == DEFAULT_MAX_IDLE_HANDLES == 32
+                # sector_size(ref) must not open or park any handle.
+                assert reader.sector_size(ref) == DEFAULT_SECTOR_SIZE
+                assert reader.idle_handle_count == 0
+
+                if o_direct_supported:
+                    assert reader.is_direct(ref)
+                    assert reader.idle_handle_count == 1
+
+                # Large aligned single-file read splits across chunks using checked-out FileRef handle.
+                span = align_span(4100, 48 * 1024)
+                reg = allocate_aligned_region(_page_align(span.aligned_length))
+                try:
+                    with memoryview(reg) as mv:
+                        req = DirectReadRequest(FileSlice(ref, 4100, 48 * 1024), mv, head_pad=span.head_pad)
+                        reader.read_into([req])
+                        assert bytes(mv[span.head_pad : span.head_pad + 48 * 1024]) == payload[4100 : 4100 + 48 * 1024]
+                finally:
+                    reg.close()
+
+                # Unaligned coalesced multi-span read + empty end slice.
+                b0, b1 = bytearray(300), bytearray(400)
+                with memoryview(b0) as mv0, memoryview(b1) as mv1, memoryview(bytearray(0)) as mv_empty:
+                    reader.read_into(
+                        [
+                            DirectReadRequest(FileSlice(ref, 123, 300), mv0, aligned_target=False),
+                            DirectReadRequest(FileSlice(ref, 10000, 400), mv1, aligned_target=False),
+                            DirectReadRequest(FileSlice(ref, ref.size, 0), mv_empty, aligned_target=False),
+                        ]
+                    )
+                assert bytes(b0) == payload[123:423]
+                assert bytes(b1) == payload[10000:10400]
+                assert reader.idle_handle_count == 1
+            assert reader.idle_handle_count == 0
+
+        # One-shot read_file_slice helper works with FileRef.
+        out_one = bytearray(512)
+        path2 = tmp_path / "oneshot.bin"
+        data2 = random.Random(88).randbytes(8192)
+        path2.write_bytes(data2)
+        ref2 = _ref_for_path(path2)
+        with memoryview(out_one) as mv_one:
+            read_file_slice(FileSlice(ref2, 100, 512), mv_one, aligned_target=False, direct_io=False)
+        assert bytes(out_one) == data2[100:612]
+
+    def test_fileref_posix_einval_downgrades_to_verified_buffered(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        if not hasattr(os, "preadv"):
+            pytest.skip("POSIX os.preadv required")
+        path = tmp_path / "einval_ref.bin"
+        data = random.Random(89).randbytes(8192)
+        path.write_bytes(data)
+        ref = _ref_for_path(path)
+
+        fadvise_calls: list[tuple[int, int, int, int]] = []
+        orig_open, orig_close, orig_preadv = os.open, os.close, os.preadv
+        direct_fds: set[int] = set()
+
+        def spy_open(p, flags, *args):
+            if flags & 0x4000:
+                fd = orig_open(p, flags & ~0x4000, *args)
+                direct_fds.add(fd)
+                return fd
+            return orig_open(p, flags, *args)
+
+        def spy_close(fd: int) -> None:
+            direct_fds.discard(fd)
+            orig_close(fd)
+
+        def failing_preadv(fd: int, buffers: list[memoryview], offset: int) -> int:
+            if fd in direct_fds:
+                raise OSError(errno.EINVAL, "simulated O_DIRECT EINVAL")
+            return orig_preadv(fd, buffers, offset)
+
+        with monkeypatch.context() as ctx:
+            ctx.setattr(os, "open", spy_open)
+            ctx.setattr(os, "close", spy_close)
+            ctx.setattr(os, "preadv", failing_preadv)
+            ctx.setattr(os, "O_DIRECT", 0x4000, raising=False)
+            ctx.setattr(direct_io_mod, "_O_DIRECT", 0x4000)
+            ctx.setattr(
+                os,
+                "posix_fadvise",
+                lambda fd, off, length, advice: fadvise_calls.append((fd, off, length, advice)),
+                raising=False,
+            )
+            out_fb = bytearray(len(data))
+            with DirectFileReader() as reader_fb:
+                assert reader_fb.is_direct(ref)
+                with memoryview(out_fb) as mv_fb:
+                    req = DirectReadRequest(FileSlice(ref, 0, len(data)), mv_fb, aligned_target=False)
+                    reader_fb.read_into([req])
+                assert not reader_fb.is_direct(ref)
+                assert bytes(out_fb) == data
+            assert any(advice == direct_io_mod._POSIX_FADV_DONTNEED for *_, advice in fadvise_calls)
+
+    @staticmethod
+    def _build_shards(directory: Path, count: int, size: int) -> tuple[list[FileRef], list[bytes]]:
+        refs: list[FileRef] = []
+        expected: list[bytes] = []
+        rng = random.Random(314)
+        for idx in range(count):
+            p = directory / f"shard_{idx:03d}.bin"
+            data = rng.randbytes(size)
+            p.write_bytes(data)
+            refs.append(_ref_for_path(p))
+            expected.append(data)
+        return refs, expected
+
+    @staticmethod
+    @contextmanager
+    def _track_dir_fds(directory: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[tuple[set[int], dict[str, int]]]:
+        target_dir = directory.resolve()
+        lock = threading.Lock()
+        live_fds: set[int] = set()
+        stats = {"peak_live": 0, "total_opens": 0}
+        orig_open, orig_close = os.open, os.close
+
+        def spy_open(p, flags, *args):
+            fd = orig_open(p, flags, *args)
+            if Path(os.fsdecode(p)).resolve().parent == target_dir:
+                with lock:
+                    live_fds.add(fd)
+                    stats["total_opens"] += 1
+                    stats["peak_live"] = max(stats["peak_live"], len(live_fds))
+            return fd
+
+        def spy_close(fd: int) -> None:
+            with lock:
+                live_fds.discard(fd)
+            orig_close(fd)
+
+        with monkeypatch.context() as ctx:
+            if sys.platform != "win32":
+                ctx.setattr(os, "open", spy_open)
+                ctx.setattr(os, "close", spy_close)
+            yield live_fds, stats
+
+    def test_streaming_over_32_shards_bounds_idle_and_open_handles(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        num_shards, max_workers = 48, 4
+        refs, expected = self._build_shards(tmp_path, num_shards, 4096)
+        outputs = [bytearray(512) for _ in range(num_shards)]
+        views = [memoryview(buf) for buf in outputs]
+        try:
+            requests = [
+                DirectReadRequest(FileSlice(ref, 128, 512), mv, aligned_target=False)
+                for ref, mv in zip(refs, views, strict=True)
+            ]
+            with self._track_dir_fds(tmp_path, monkeypatch) as (live_fds, stats):
+                with DirectFileReader(direct_io=False, max_workers=max_workers) as reader:
+                    prep_views: list[memoryview] = []
+                    try:
+                        grouped = reader._prepare_requests(requests, prep_views)
+                        assert len(grouped) == num_shards
+                        assert reader.idle_handle_count == 0
+                        if sys.platform != "win32":
+                            assert stats["total_opens"] == 0
+                    finally:
+                        for v in prep_views:
+                            v.release()
+
+                    reader.read_into(requests)
+                    assert reader.idle_handle_count == DEFAULT_MAX_IDLE_HANDLES == 32
+                    if sys.platform != "win32":
+                        assert stats["total_opens"] == num_shards
+                        assert stats["peak_live"] <= DEFAULT_MAX_IDLE_HANDLES + max_workers
+                        assert stats["peak_live"] < num_shards
+                        assert len(live_fds) == DEFAULT_MAX_IDLE_HANDLES
+
+                    for out, exp in zip(outputs, expected, strict=True):
+                        assert bytes(out) == exp[128 : 128 + 512]
+                assert reader.idle_handle_count == 0
+                if sys.platform != "win32":
+                    assert len(live_fds) == 0
+        finally:
+            for mv in views:
+                mv.release()
+
+    def test_max_idle_handles_zero_and_equal_size_rewrite_after_lru_eviction(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        p_a = tmp_path / "a.bin"
+        p_b = tmp_path / "b.bin"
+        p_c = tmp_path / "c.bin"
+        orig_a = b"A" * 4096
+        orig_b = b"B" * 4096
+        orig_c = b"C" * 4096
+        p_a.write_bytes(orig_a)
+        p_b.write_bytes(orig_b)
+        p_c.write_bytes(orig_c)
+        ref_a, ref_b, ref_c = _ref_for_path(p_a), _ref_for_path(p_b), _ref_for_path(p_c)
+
+        # 1. max_idle_handles=0 closes handles immediately after each read.
+        with DirectFileReader(direct_io=False, max_idle_handles=0, max_workers=1) as reader0:
+            buf = bytearray(256)
+            with memoryview(buf) as mv:
+                reader0.read_into([DirectReadRequest(FileSlice(ref_a, 0, 256), mv, aligned_target=False)])
+            assert bytes(buf) == orig_a[:256]
+            assert reader0.idle_handle_count == 0
+
+        # 2. Equal-size in-place rewrite after LRU eviction fails loudly on reopen.
+        with DirectFileReader(direct_io=False, max_idle_handles=2, max_workers=1) as reader:
+            buf = bytearray(256)
+            with memoryview(buf) as mv:
+                reader.read_into([DirectReadRequest(FileSlice(ref_a, 0, 256), mv, aligned_target=False)])
+                assert reader.idle_handle_count == 1
+                reader.read_into([DirectReadRequest(FileSlice(ref_b, 0, 256), mv, aligned_target=False)])
+                reader.read_into([DirectReadRequest(FileSlice(ref_c, 0, 256), mv, aligned_target=False)])
+                assert reader.idle_handle_count == 2
+
+                with p_a.open("r+b") as wf:
+                    wf.write(b"Z" * 4096)
+                    wf.flush()
+                os.utime(p_a, ns=(ref_a.mtime_ns + 5_000_000, ref_a.mtime_ns + 5_000_000))
+
+                with pytest.raises(OSError, match="changed since FileRef"):
+                    reader.read_into([DirectReadRequest(FileSlice(ref_a, 0, 256), mv, aligned_target=False)])
+
+                # Atomic replace with equal-size file after evicting B also fails loudly on reopen.
+                ref_a2 = _ref_for_path(p_a)
+                reader.read_into([DirectReadRequest(FileSlice(ref_a2, 0, 256), mv, aligned_target=False)])
+                reader.read_into([DirectReadRequest(FileSlice(ref_c, 0, 256), mv, aligned_target=False)])
+                staged = tmp_path / "b_staged.bin"
+                staged.write_bytes(b"Y" * 4096)
+                staged.replace(p_b)
+                with pytest.raises(OSError, match="changed since FileRef"):
+                    reader.read_into([DirectReadRequest(FileSlice(ref_b, 0, 256), mv, aligned_target=False)])
+
+        # 3. Premature mid-read EOF retires the FileRef handle without parking it idle.
+        if hasattr(os, "preadv"):
+            p_trunc = tmp_path / "trunc_ref.bin"
+            p_trunc.write_bytes(b"T" * 4096)
+            ref_t = _ref_for_path(p_trunc)
+            with DirectFileReader(direct_io=False, max_idle_handles=4) as reader_t:
+                with monkeypatch.context() as ctx:
+                    ctx.setattr(os, "preadv", lambda _fd, _bufs, _off: 0)
+                    out_t = bytearray(512)
+                    with memoryview(out_t) as mv_t, pytest.raises(OSError, match="checkpoint ended"):
+                        reader_t.read_into([DirectReadRequest(FileSlice(ref_t, 0, 512), mv_t, aligned_target=False)])
+                assert reader_t.idle_handle_count == 0
+
+    def test_windows_emulation_fileref_downgrade_and_eviction(self, tmp_path: Path) -> None:
+        p1 = tmp_path / "w1.bin"
+        p2 = tmp_path / "w2.bin"
+        d1 = random.Random(501).randbytes(24576)
+        d2 = random.Random(502).randbytes(24576)
+        p1.write_bytes(d1)
+        p2.write_bytes(d2)
+        ref1, ref2 = _ref_for_path(p1), _ref_for_path(p2)
+
+        win32, opened_threads, closed_handles, _, fail_read_error, _ = (
+            TestDirectFileReaderWindowsEmulation._make_fake_win32(d1)
+        )
+        with DirectFileReader(win32_io=win32, max_idle_handles=1, max_workers=2) as reader:
+            assert reader.sector_size(ref1) == 8192
+            assert not opened_threads
+
+            out1 = bytearray(1024)
+            with memoryview(out1) as mv1:
+                reader.read_into([DirectReadRequest(FileSlice(ref1, 100, 1024), mv1, aligned_target=False)])
+            assert bytes(out1) == d1[100:1124]
+            assert reader.idle_handle_count == 1
+            assert len(opened_threads) == 1
+
+            # Downgrade on winerror=87 falls back cleanly to verified buffered FileIO and reaps direct handle.
+            fail_read_error[0] = 87
+            out1_fb = bytearray(1024)
+            with memoryview(out1_fb) as mv1_fb:
+                reader.read_into([DirectReadRequest(FileSlice(ref1, 200, 1024), mv1_fb, aligned_target=False)])
+            assert bytes(out1_fb) == d1[200:1224]
+            assert not reader.is_direct(ref1)
+            assert len(closed_handles) == 1
+
+            # Evict ref1 by reading ref2, rewrite p1 with equal size, and verify reopen fails loudly.
+            fail_read_error[0] = None
+            out2 = bytearray(512)
+            with memoryview(out2) as mv2:
+                reader.read_into([DirectReadRequest(FileSlice(ref2, 0, 512), mv2, aligned_target=False)])
+            assert reader.idle_handle_count == 1
+
+            with p1.open("r+b") as wf:
+                wf.write(b"Q" * len(d1))
+                wf.flush()
+            os.utime(p1, ns=(ref1.mtime_ns + 5_000_000, ref1.mtime_ns + 5_000_000))
+            with memoryview(out1) as mv1, pytest.raises(OSError, match="changed since FileRef"):
+                reader.read_into([DirectReadRequest(FileSlice(ref1, 0, 512), mv1, aligned_target=False)])
+        assert len(closed_handles) == len(set(closed_handles)) == len(opened_threads)
+
+    def test_win32_open_osfhandle_sole_ownership_and_cleanup(self, tmp_path: Path) -> None:
+        raw_closed: list[int] = []
+        p_own = tmp_path / "own.bin"
+        p_own.write_bytes(b"OWN!" * 64)
+        ref_own = _ref_for_path(p_own)
+
+        # (a) Success: fd owns handle, close_handle is never called; closing via os.close(fd) frees it.
+        dh = direct_io_mod._open_win32_direct_ref_with_osfhandle(
+            lambda _p: 9001,
+            raw_closed.append,
+            lambda _h, _flags: os.open(p_own, os.O_RDONLY),
+            ref_own,
+        )
+        assert dh is not None
+        assert dh.handle == 9001
+        assert dh.fd is not None
+        assert not raw_closed
+        os.close(dh.fd)
+
+        # (b) open_osfhandle OSError: raw handle is closed via close_handle and None returned for fallback.
+        raw_closed.clear()
+        dh_fail_wrap = direct_io_mod._open_win32_direct_ref_with_osfhandle(
+            lambda _p: 9002,
+            raw_closed.append,
+            lambda _h, _flags: (_ for _ in ()).throw(OSError("osfhandle refused")),
+            ref_own,
+        )
+        assert dh_fail_wrap is None
+        assert raw_closed == [9002]
+
+        # (c) verify_fd mismatch AFTER open_osfhandle succeeds: closes fd via os.close, NEVER double-closes raw handle.
+        raw_closed.clear()
+        p_other = tmp_path / "other.bin"
+        p_other.write_bytes(b"DIFF" * 64)
+        opened_fd_holder: list[int] = []
+
+        def fake_osfhandle(_h: int, _flags: int) -> int:
+            fd = os.open(p_other, os.O_RDONLY)
+            opened_fd_holder.append(fd)
+            return fd
+
+        with pytest.raises(OSError, match="changed since FileRef"):
+            direct_io_mod._open_win32_direct_ref_with_osfhandle(
+                lambda _p: 9003,
+                raw_closed.append,
+                fake_osfhandle,
+                ref_own,
+            )
+        assert not raw_closed
+        assert len(opened_fd_holder) == 1
+        with pytest.raises(OSError) as exc_info:  # noqa: PT011 - asserted via errno.EBADF
+            os.fstat(opened_fd_holder[0])
+        assert exc_info.value.errno == errno.EBADF
+
+    @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+    def test_bounce_ring_streams_fileref_slices_to_cuda(self, tmp_path: Path) -> None:
+        page = mmap.PAGESIZE
+        path = tmp_path / "bounce_fileref.bin"
+        t_small = torch.randn(31, 47, dtype=torch.bfloat16)
+        t_large = torch.randn(192, 192, dtype=torch.float32)
+        small_bytes = bytes(memoryview(bytearray(t_small.untyped_storage()))[: t_small.nbytes])
+        large_bytes = bytes(memoryview(bytearray(t_large.untyped_storage()))[: t_large.nbytes])
+        prefix = b"HDR" * 17
+        large_off = len(prefix) + len(small_bytes) + 19
+        path.write_bytes(prefix + small_bytes + b"\x00" * 19 + large_bytes)
+        ref = _ref_for_path(path)
+
+        fs_small = FileSlice(ref, len(prefix), len(small_bytes))
+        fs_large = FileSlice(ref, large_off, len(large_bytes))
+        fs_empty = FileSlice(ref, ref.size, 0)
+
+        with DirectFileReader(max_idle_handles=4) as reader, PinnedBounceRing(
+            slot_bytes=8 * page, num_slots=4, min_bounce_bytes=0
+        ) as ring:
+            dst_small = torch.empty_like(t_small, device="cuda")
+            assert ring.stream_file_slice_to_device(dst_small, fs_small, reader=reader)
+            torch.cuda.synchronize()
+            torch.testing.assert_close(dst_small.cpu(), t_small, rtol=0, atol=0)
+
+            dst_large = torch.empty_like(t_large, device="cuda")
+            assert ring.stream_file_slice_to_device(dst_large, fs_large, reader=reader)
+            torch.cuda.synchronize()
+            torch.testing.assert_close(dst_large.cpu(), t_large, rtol=0, atol=0)
+
+            row_bytes = t_large.shape[1] * 4
+            sub_dst = torch.empty((41, 192), dtype=torch.float32, device="cuda")
+            assert ring.stream_file_slice_to_device(
+                sub_dst,
+                fs_large,
+                reader=reader,
+                view_offset_bytes=17 * row_bytes,
+                view_nbytes=41 * row_bytes,
+            )
+            torch.cuda.synchronize()
+            torch.testing.assert_close(sub_dst.cpu(), t_large[17:58], rtol=0, atol=0)
+
+            empty_dst = torch.empty((0, 192), dtype=torch.float32, device="cuda")
+            assert ring.stream_file_slice_to_device(empty_dst, fs_empty, reader=reader)
+            assert reader.idle_handle_count == 1
+
+        # With max_idle_handles=0, replacing the file before streaming fails loudly and leaks zero ring slots.
+        with DirectFileReader(max_idle_handles=0) as reader0, PinnedBounceRing(
+            slot_bytes=8 * page, num_slots=2, min_bounce_bytes=0
+        ) as ring0:
+            staged = tmp_path / "bounce_replaced.bin"
+            staged.write_bytes(b"\x00" * ref.size)
+            staged.replace(path)
+            dst_fail = torch.empty_like(t_small, device="cuda")
+            with pytest.raises(OSError, match="changed since FileRef"):
+                ring0.stream_file_slice_to_device(dst_fail, fs_small, reader=reader0)
+            assert ring0._checked_out == 0
+            assert reader0.idle_handle_count == 0
+
+    def test_posix_fileref_downgrade_respects_single_fd_bound_with_zero_idle(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        if not hasattr(os, "preadv"):
+            pytest.skip("POSIX preadv required")
+        path = tmp_path / "posix_downgrade.bin"
+        data = random.Random(77).randbytes(16384)
+        path.write_bytes(data)
+        ref = _ref_for_path(path)
+
+        orig_open, orig_close, orig_preadv = os.open, os.close, os.preadv
+        o_direct_flag = getattr(os, "O_DIRECT", 0) or 0x4000
+        open_fds: set[int] = set()
+        direct_fds: set[int] = set()
+        max_open = 0
+
+        def spy_open(p, flags, *args):
+            nonlocal max_open
+            is_target = Path(os.fsdecode(p)).resolve() == ref.path
+            real_flags = flags & ~o_direct_flag if is_target else flags
+            fd = orig_open(p, real_flags, *args)
+            if is_target:
+                open_fds.add(fd)
+                max_open = max(max_open, len(open_fds))
+                if flags & o_direct_flag:
+                    direct_fds.add(fd)
+            return fd
+
+        def spy_close(fd: int) -> None:
+            open_fds.discard(fd)
+            direct_fds.discard(fd)
+            orig_close(fd)
+
+        def spy_preadv(fd: int, buffers, offset: int) -> int:
+            if fd in direct_fds:
+                raise OSError(errno.EINVAL, "simulated direct read downgrade")
+            return orig_preadv(fd, buffers, offset)
+
+        out = bytearray(2048)
+        with monkeypatch.context() as ctx:
+            ctx.setattr(direct_io_mod, "_O_DIRECT", o_direct_flag)
+            ctx.setattr(os, "open", spy_open)
+            ctx.setattr(os, "close", spy_close)
+            ctx.setattr(os, "preadv", spy_preadv)
+            with DirectFileReader(direct_io=True, max_idle_handles=0, max_workers=1) as reader:
+                with memoryview(out) as mv:
+                    reader.read_into([DirectReadRequest(FileSlice(ref, 128, 2048), mv, aligned_target=False)])
+                assert reader.idle_handle_count == 0
+        assert bytes(out) == data[128 : 128 + 2048]
+        assert max_open == 1
+        assert not open_fds
+
+    def test_win32_emulation_downgrade_closes_direct_handle_before_buffered_open(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        path = tmp_path / "win_downgrade_bound.bin"
+        data = random.Random(88).randbytes(24576)
+        path.write_bytes(data)
+        ref = _ref_for_path(path)
+
+        win32, opened_threads, closed_handles, _, fail_read_error, _ = (
+            TestDirectFileReaderWindowsEmulation._make_fake_win32(data)
+        )
+        fail_read_error[0] = 87
+        active_direct_at_buffered_open: list[int] = []
+        orig_open_buf = direct_io_mod._WindowsFileRefBackend._open_verified_buffered
+
+        def spy_open_buf(self):
+            active_direct_at_buffered_open.append(len(opened_threads) - len(closed_handles))
+            return orig_open_buf(self)
+
+        out = bytearray(1024)
+        with monkeypatch.context() as ctx:
+            ctx.setattr(direct_io_mod._WindowsFileRefBackend, "_open_verified_buffered", spy_open_buf)
+            with DirectFileReader(win32_io=win32, max_idle_handles=0, max_workers=1) as reader:
+                with memoryview(out) as mv:
+                    reader.read_into([DirectReadRequest(FileSlice(ref, 256, 1024), mv, aligned_target=False)])
+                assert reader.idle_handle_count == 0
+        assert bytes(out) == data[256 : 256 + 1024]
+        assert active_direct_at_buffered_open == [0]
+        assert len(closed_handles) == len(opened_threads) == 1
+
+    def test_fileref_handle_cache_release_closes_handle_when_reap_retired_raises(
+        self, tmp_path: Path
+    ) -> None:
+        path = tmp_path / "cache_interrupt.bin"
+        path.write_bytes(b"Z" * 16)
+        ref = _ref_for_path(path)
+        events: list[str] = []
+
+        class _InterruptingHandle:
+            def reap_retired(self) -> None:
+                events.append("reap")
+                raise KeyboardInterrupt
+
+            def close(self) -> None:
+                events.append("close")
+
+        cache = direct_io_mod._FileRefHandleCache(
+            lambda _r: _InterruptingHandle(),  # type: ignore[return-value,arg-type]
+            max_idle=4,
+        )
+        handle = _InterruptingHandle()
+        with pytest.raises(KeyboardInterrupt):
+            cache.release(ref, handle)  # type: ignore[arg-type]
+        assert events == ["reap", "close"]
+        assert cache.idle_count == 0
+
+    @staticmethod
+    def _run_fifo_bounded(fifo_path: Path, fn: Callable[[], object], *, timeout: float = 2.0) -> object:
+        result: list[object] = []
+        error: list[BaseException] = []
+        done = threading.Event()
+
+        def _worker() -> None:
+            try:
+                result.append(fn())
+            except BaseException as exc:
+                error.append(exc)
+            finally:
+                done.set()
+
+        thread = threading.Thread(target=_worker, daemon=True)
+        thread.start()
+        if not done.wait(timeout=timeout):
+            # Wake any reader blocked in blocking open(O_RDONLY) so daemon thread can exit.
+            nonblock_flag = getattr(os, "O_NONBLOCK", 0)
+            with contextlib.suppress(OSError):
+                wfd = os.open(fifo_path, os.O_WRONLY | nonblock_flag)
+                os.close(wfd)
+            thread.join(timeout=timeout)
+            pytest.fail(f"Reading/closing FIFO {fifo_path} blocked longer than {timeout}s.")
+        thread.join(timeout=timeout)
+        if error:
+            raise error[0]
+        return result[0] if result else None
+
+    def test_posix_fifo_replacement_on_open_and_legacy_fails_nonblockingly(self, tmp_path: Path) -> None:
+        if sys.platform == "win32" or not hasattr(os, "mkfifo") or not hasattr(os, "preadv"):
+            pytest.skip("POSIX mkfifo and preadv required")
+
+        for direct_flag in (True, False):
+            path = tmp_path / f"replaced_{direct_flag}.bin"
+            path.write_bytes(b"A" * 4096)
+            ref = _ref_for_path(path)
+            path.unlink()
+            os.mkfifo(path)
+
+            def _read_fifo(r: FileRef = ref, d: bool = direct_flag) -> None:
+                buf = bytearray(512)
+                with memoryview(buf) as mv, DirectFileReader(direct_io=d, max_workers=1) as reader:
+                    reader.read_into([DirectReadRequest(FileSlice(r, 0, 512), mv, aligned_target=False)])
+
+            with pytest.raises(OSError, match="not a regular file"):
+                self._run_fifo_bounded(path, _read_fifo)
+
+        legacy_path = tmp_path / "legacy_fifo.bin"
+        legacy_payload = random.Random(202).randbytes(8192)
+        legacy_path.write_bytes(legacy_payload)
+        with legacy_path.open("rb") as legacy_file:
+            legacy_path.unlink()
+            os.mkfifo(legacy_path)
+
+            def _run_legacy() -> bytes:
+                out = bytearray(2048)
+                with memoryview(out) as mv, DirectFileReader(direct_io=True, max_workers=1) as reader:
+                    reader.read_into([DirectReadRequest(FileSlice(legacy_file, 256, 2048), mv, aligned_target=False)])
+                return bytes(out)
+
+            assert self._run_fifo_bounded(legacy_path, _run_legacy) == legacy_payload[256 : 256 + 2048]
+
+    def test_posix_fifo_replacement_on_downgrade_reopen_fails_nonblockingly(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        if sys.platform == "win32" or not hasattr(os, "mkfifo") or not hasattr(os, "preadv"):
+            pytest.skip("POSIX mkfifo and preadv required")
+
+        downgrade_path = tmp_path / "downgrade_fifo.bin"
+        downgrade_path.write_bytes(random.Random(101).randbytes(8192))
+        downgrade_ref = _ref_for_path(downgrade_path)
+        orig_open, orig_close, orig_preadv = os.open, os.close, os.preadv
+        o_direct_flag = getattr(os, "O_DIRECT", 0) or 0x4000
+        open_fds: set[int] = set()
+        direct_fds: set[int] = set()
+
+        def spy_open(p, flags, *args):
+            is_target = Path(os.fsdecode(p)).resolve() == downgrade_ref.path
+            real_flags = flags & ~o_direct_flag if is_target else flags
+            fd = orig_open(p, real_flags, *args)
+            if is_target:
+                open_fds.add(fd)
+                if flags & o_direct_flag:
+                    direct_fds.add(fd)
+            return fd
+
+        def spy_close(fd: int) -> None:
+            open_fds.discard(fd)
+            direct_fds.discard(fd)
+            orig_close(fd)
+
+        def spy_preadv(fd: int, buffers, offset: int) -> int:
+            if fd in direct_fds:
+                if downgrade_path.exists():
+                    downgrade_path.unlink()
+                    os.mkfifo(downgrade_path)
+                raise OSError(errno.EINVAL, "simulated downgrade to FIFO")
+            return orig_preadv(fd, buffers, offset)
+
+        with monkeypatch.context() as ctx:
+            ctx.setattr(direct_io_mod, "_O_DIRECT", o_direct_flag)
+            ctx.setattr(os, "open", spy_open)
+            ctx.setattr(os, "close", spy_close)
+            ctx.setattr(os, "preadv", spy_preadv)
+
+            def _run_downgrade_to_fifo() -> None:
+                buf = bytearray(1024)
+                with (
+                    memoryview(buf) as mv,
+                    DirectFileReader(direct_io=True, max_idle_handles=0, max_workers=1) as reader,
+                ):
+                    reader.read_into(
+                        [DirectReadRequest(FileSlice(downgrade_ref, 0, 1024), mv, aligned_target=False)]
+                    )
+
+            with pytest.raises(OSError, match="not a regular file"):
+                self._run_fifo_bounded(downgrade_path, _run_downgrade_to_fifo)
+        assert not open_fds
