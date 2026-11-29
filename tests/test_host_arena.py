@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import ctypes
 import gc
 import logging
@@ -2179,4 +2180,70 @@ class TestPinnedHostBuffer:
         finally:
             with host_region_mod._RETAINED_STORAGES_LOCK:
                 host_region_mod._RETAINED_STORAGES.pop(kb_id, None)
+
+    def test_non_cpu_precondition_and_cuda_device_scoping(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        with pytest.raises(ValueError, match="requires a CPU tensor"):
+            host_region_mod.PinnedHostBuffer(torch.empty(4, device="meta"), label="meta test buf")
+        if torch.cuda.is_available():
+            with pytest.raises(ValueError, match="requires a CPU tensor"):
+                host_region_mod.PinnedHostBuffer(torch.empty(4, device="cuda"), label="cuda test buf")
+
+        active_devices: list[torch.device] = []
+
+        @contextlib.contextmanager
+        def track_cuda_device(dev: object):
+            assert isinstance(dev, torch.device)
+            active_devices.append(dev)
+            try:
+                yield
+            finally:
+                active_devices.pop()
+
+        class _DeviceTrackingBackend(_FakeBackend):
+            def __init__(self) -> None:
+                super().__init__()
+                self.interrupt_next = False
+                self.register_devices: list[torch.device | None] = []
+                self.unregister_devices: list[torch.device | None] = []
+
+            def register(self, pointer: int, size: int) -> bool:
+                self.register_devices.append(active_devices[-1] if active_devices else None)
+                return super().register(pointer, size)
+
+            def unregister(self, pointer: int) -> None:
+                self.unregister_devices.append(active_devices[-1] if active_devices else None)
+                if self.interrupt_next:
+                    self.interrupt_next = False
+                    raise KeyboardInterrupt("injected device-scoped unregister interrupt")
+                super().unregister(pointer)
+
+        monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+        monkeypatch.setattr(torch.cuda, "device", track_cuda_device)
+        target_device = torch.device("cuda", 1)
+        backend = _DeviceTrackingBackend()
+
+        buf = host_region_mod.PinnedHostBuffer(torch.empty(PAGE, dtype=torch.uint8), backend=backend)
+        assert buf.ensure_pinned(target_device)
+        assert backend.register_devices == [target_device]
+        assert buf._state.device == target_device
+
+        backend.interrupt_next = True
+        with pytest.raises(KeyboardInterrupt, match="injected device-scoped unregister interrupt"):
+            buf.close()
+        assert backend.unregister_devices == [target_device]
+        assert buf.pinned and buf._state.device == target_device
+
+        assert buf.close()
+        assert backend.unregister_devices == [target_device, target_device]
+        assert not buf.pinned and buf._state.device is None
+
+        gc_backend = _DeviceTrackingBackend()
+        buf_gc = host_region_mod.PinnedHostBuffer(torch.empty(PAGE, dtype=torch.uint8), backend=gc_backend)
+        assert buf_gc.ensure_pinned(target_device)
+        ref_gc = weakref.ref(buf_gc)
+        del buf_gc
+        gc.collect()
+        assert ref_gc() is None
+        assert gc_backend.register_devices == [target_device]
+        assert gc_backend.unregister_devices == [target_device]
 

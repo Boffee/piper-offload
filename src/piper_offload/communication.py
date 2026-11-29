@@ -414,7 +414,7 @@ class _RelayProcessGroup(dist.ProcessGroup):
                 try:
                     slot = self._acquire_p2p_slot(device, chunk_bytes)
                     pin_buf, stream = slot
-                    pin_buf.ensure_pinned()
+                    pin_buf.ensure_pinned(device)
                     with (
                         torch.cuda.stream(stream),
                         foreground_transfer(device),
@@ -605,7 +605,7 @@ class _RelayProcessGroup(dist.ProcessGroup):
                 self._staging_pin = PinnedHostBuffer(self._staging_buffer, label="relay staging buffer")
             pin = self._staging_pin
             region = self._staging_buffer
-        pinned = pin.ensure_pinned() if device.type == "cuda" else False
+        pinned = pin.ensure_pinned(device) if device.type == "cuda" else False
         yield region.detach(), pinned
 
     def _slot_bytes(self, slots: int) -> int:

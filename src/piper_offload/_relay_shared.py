@@ -1185,7 +1185,7 @@ class SharedRelay:
             asynchronous = (
                 True
                 if ipc is not None
-                else (self._buffer_pin.ensure_pinned() if device.type == "cuda" else False)
+                else (self._buffer_pin.ensure_pinned(device) if device.type == "cuda" else False)
             )
             failed = False
             self._download_dirty = False

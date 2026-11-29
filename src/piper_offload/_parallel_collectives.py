@@ -6,7 +6,7 @@ import functools
 import threading
 import time
 from collections.abc import Callable, Iterable, Iterator, Sequence
-from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
 from typing import Literal
 
@@ -747,20 +747,11 @@ class _ParallelTransport:
             if self._poisoned or self._pending is not None:
                 raise RuntimeError("piper_parallel transport is poisoned or pending drain")
 
-    def _pin_device_context(self) -> AbstractContextManager[object]:
-        if self._mode == "host_staged" and self._devices and self._devices[0].type == "cuda":
-            return torch.cuda.device(self._devices[0])
-        return nullcontext()
-
-    def _close_stage(self, stage: PinnedHostBuffer) -> None:
-        with self._pin_device_context():
-            stage.close()
-
     def _release_stage_or_close(self, stage: PinnedHostBuffer) -> None:
         with self._lock:
             dropped = self._stage.release(stage)
         if dropped is not None:
-            self._close_stage(dropped)
+            dropped.close()
 
     def _quarantine_stage_and_close(self, *, poison: bool = True) -> None:
         with self._lock:
@@ -768,7 +759,7 @@ class _ParallelTransport:
                 self._poisoned = True
             dropped = self._stage.quarantine()
         if dropped is not None:
-            self._close_stage(dropped)
+            dropped.close()
 
     def _abort_poisoned_entry(self, stage: PinnedHostBuffer | None) -> None:
         if stage is not None:
@@ -778,7 +769,7 @@ class _ParallelTransport:
         stage_ref = record.stage
         if stage_ref is not None and not release_stage:
             try:
-                self._close_stage(stage_ref)
+                stage_ref.close()
             except BaseException:
                 self._quarantine_stage_and_close(poison=True)
                 raise
@@ -793,7 +784,7 @@ class _ParallelTransport:
             if stage_ref is not None and release_stage:
                 dropped = self._stage.release(stage_ref)
         if dropped is not None:
-            self._close_stage(dropped)
+            dropped.close()
 
     def _run_and_sync_transfer(
         self,
@@ -1370,16 +1361,20 @@ class _ParallelTransport:
         with self._lock:
             stage, dropped = self._stage.checkout(min_bytes, max_bytes)
         if dropped is not None:
-            self._close_stage(dropped)
+            dropped.close()
             dropped = None
         if stage is None:
             stage = PinnedHostBuffer(
                 torch.empty(min_bytes, dtype=torch.uint8, device="cpu"),
                 label="parallel host stage",
             )
+        pin_device = (
+            self._devices[0]
+            if self._mode == "host_staged" and self._devices and self._devices[0].type == "cuda"
+            else None
+        )
         try:
-            with self._pin_device_context():
-                pinned = stage.ensure_pinned()
+            pinned = stage.ensure_pinned(pin_device)
         except BaseException:
             self._release_stage_or_close(stage)
             raise

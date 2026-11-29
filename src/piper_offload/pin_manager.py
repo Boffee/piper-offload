@@ -57,7 +57,7 @@ import torch
 
 from . import _host_memory as host_memory
 from . import _transfer_priority as transfer_priority
-from ._host_region import _as_flat_uint8
+from ._host_region import _as_flat_uint8, _retain_storage
 from ._host_registration import HostRegistrationBackend, RuntimeHostRegistration
 from ._pin_stores import (
     EntryKey,
@@ -75,7 +75,6 @@ from ._pin_stores import (
     _InPlacePool,
     _page_rounded,
     _PreparedFileCopy,
-    _retain_storage,
 )
 from .checkpoint import file_slice
 from .file_tensor import FileSlice, FileTensor, open_verified_file_ref

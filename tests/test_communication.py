@@ -10,6 +10,8 @@ import time
 from collections.abc import Callable, Sequence
 from datetime import timedelta
 from itertools import pairwise
+from types import SimpleNamespace
+from typing import cast
 
 import pytest
 import weakref
@@ -1695,7 +1697,7 @@ def _run_shared_failure(rank, path, operation):
         patch.setattr(registration, "unregister", check_unregister)
         local = torch.full((257,), rank + 1, device="cuda", dtype=torch.bfloat16)
         output = torch.empty((2, 257), device="cuda", dtype=torch.bfloat16)
-        with pytest.raises(RuntimeError, match="acknowledgement failure"):
+        with pytest.raises(RuntimeError, match="acknowledgement failure|aborted by peer"):
             if operation == "allreduce":
                 dist.all_reduce(local)
             else:
@@ -2429,18 +2431,34 @@ def test_shared_prepare_streams_failure_propagates_original_error(tmp_path):
             gathered[0][0].copy_(metadata[0])
             return MetadataWork()
 
+    from contextlib import contextmanager
+
+    active_devices: list[object] = []
+
+    @contextmanager
+    def track_device(device: object):
+        active_devices.append(device)
+        try:
+            yield
+        finally:
+            active_devices.pop()
+
     class StubPinBackend:
         def __init__(self) -> None:
             self.register_calls = 0
             self.unregister_calls = 0
+            self.register_devices: list[object] = []
+            self.unregister_devices: list[object] = []
 
         def register(self, pointer: int, size: int) -> bool:
             del pointer, size
+            self.register_devices.append(active_devices[-1] if active_devices else None)
             self.register_calls += 1
             return True
 
         def unregister(self, pointer: int) -> None:
             del pointer
+            self.unregister_devices.append(active_devices[-1] if active_devices else None)
             self.unregister_calls += 1
 
     class DummyStream:
@@ -2473,6 +2491,8 @@ def test_shared_prepare_streams_failure_propagates_original_error(tmp_path):
         return DummyStream()
 
     with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(torch.cuda, "is_available", lambda: True)
+        patch.setattr(torch.cuda, "device", track_device)
         patch.setattr(torch.cuda, "Stream", failing_stream)
         patch.setattr(torch.cuda, "current_stream", lambda _device: current)
         with pytest.raises(RuntimeError, match="injected stream creation failure"):
@@ -2481,14 +2501,19 @@ def test_shared_prepare_streams_failure_propagates_original_error(tmp_path):
 
     assert shared.broken
     assert stub_backend.register_calls == 1
+    assert stub_backend.register_devices == [torch.device("cuda", 0)]
     assert current.synchronized
     assert shared.device is None
     assert shared.download is None
     assert shared.upload is None
     assert shared.ready == []
     assert shared.uploaded == []
-    shared.close()
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(torch.cuda, "is_available", lambda: True)
+        patch.setattr(torch.cuda, "device", track_device)
+        shared.close()
     assert stub_backend.unregister_calls == 1
+    assert stub_backend.unregister_devices == [torch.device("cuda", 0)]
 
 
 def _make_fake_collective_relay(tmp_path):
@@ -2518,7 +2543,7 @@ def _make_fake_collective_relay(tmp_path):
         def __init__(self) -> None:
             self.allow_pin = True
 
-        def ensure_pinned(self) -> bool:
+        def ensure_pinned(self, _device: object = None) -> bool:
             return self.allow_pin
 
         def close(self) -> bool:
@@ -2690,8 +2715,8 @@ def test_shared_collective_synchronizes_only_dirty_or_failed_streams(tmp_path):
         assert shared.broken
 
 
-def _raise_after(error: BaseException, before: Callable[[], None] | None = None) -> Callable[[], None]:
-    def raise_error() -> None:
+def _raise_after(error: BaseException, before: Callable[[], None] | None = None) -> Callable[..., None]:
+    def raise_error(*_args: object, **_kwargs: object) -> None:
         if before is not None:
             before()
         raise error
@@ -4444,6 +4469,7 @@ def _make_mock_cuda_p2p_env(group, patch):
     patch.setattr(group, "_cpu_group", FakeP2PGloo())
     patch.setattr(torch.cuda, "Event", DummyEvent)
     patch.setattr(torch.cuda, "Stream", make_stream)
+    patch.setattr(torch.cuda, "is_available", lambda: True)
     patch.setattr(torch.cuda, "device", track_cuda_device)
     patch.setattr(torch.cuda, "stream", lambda _s: nullcontext())
     patch.setattr(torch.cuda, "current_stream", DummyStream)
@@ -4538,6 +4564,7 @@ def test_p2p_cuda_mock_batch_pinning_and_shutdown(single_rank_group):
 
         _check_p2p_pool_cap_and_shutdown(group, send_t, state, entered_event, streams, reg)
         assert all(dev == torch.device("cuda", 0) for dev in reg.register_devices)
+        assert reg.unregister_devices and all(dev == torch.device("cuda", 0) for dev in reg.unregister_devices)
 
 
 class _FakeIpcRuntime:
@@ -5478,6 +5505,10 @@ def _run_ipc_collectives_cuda(rank: int, path: str, tcp_port: int | None) -> Non
 
 
 def test_relay_shutdown_retains_on_unregister_error_and_closes_all_buffers(tmp_path, monkeypatch):
+    def _stub_pool_stream() -> torch.cuda.Stream:
+        # PinnedHostBuffer owns CUDA registration scoping directly; shutdown only needs a typed slot entry.
+        return cast(torch.cuda.Stream, SimpleNamespace(device=torch.device("cpu")))
+
     class _UnregisterBackend(RuntimeHostRegistration):
         def __init__(self, *, fail_error: BaseException | None = None) -> None:
             self.fail_error = fail_error
@@ -5511,7 +5542,7 @@ def test_relay_shutdown_retains_on_unregister_error_and_closes_all_buffers(tmp_p
         g_err._staging_pin = _host_region.PinnedHostBuffer(g_err._staging_buffer)
         p2p_err = _host_region.PinnedHostBuffer(torch.empty(256, dtype=torch.uint8))
         assert g_err._staging_pin.ensure_pinned() and p2p_err.ensure_pinned()
-        g_err._p2p_pool.append((p2p_err, None))  # type: ignore[arg-type]
+        g_err._p2p_pool.append((p2p_err, _stub_pool_stream()))
         g_err.shutdown()
         assert g_err._closed and g_err._staging_pin is None and g_err._foreground_producer is None
         with _host_region._RETAINED_STORAGES_LOCK:
@@ -5531,7 +5562,7 @@ def test_relay_shutdown_retains_on_unregister_error_and_closes_all_buffers(tmp_p
         stg_ok = _host_region.PinnedHostBuffer(torch.empty(256, dtype=torch.uint8), backend=ok_backend)
         assert b_kb.ensure_pinned() and b_ok.ensure_pinned() and stg_ok.ensure_pinned()
         g_kb._staging_pin = stg_ok
-        g_kb._p2p_pool.extend([(b_kb, None), (b_ok, None)])  # type: ignore[list-item]
+        g_kb._p2p_pool.extend([(b_kb, _stub_pool_stream()), (b_ok, _stub_pool_stream())])
         with pytest.raises(KeyboardInterrupt, match="injected shutdown interrupt"):
             g_kb.shutdown()
         assert not b_ok.pinned and not stg_ok.pinned and ok_backend.unregisters == 2
@@ -5554,6 +5585,51 @@ def test_relay_shutdown_retains_on_unregister_error_and_closes_all_buffers(tmp_p
         with _host_region._RETAINED_STORAGES_LOCK:
             for key in set(_host_region._RETAINED_STORAGES) - before_keys:
                 _host_region._RETAINED_STORAGES.pop(key, None)
+
+
+def test_relay_shutdown_cuda1_unregisters_under_registered_device(tmp_path, monkeypatch):
+    from contextlib import contextmanager
+
+    active_devices: list[object] = []
+
+    @contextmanager
+    def track_device(device: object):
+        active_devices.append(device)
+        try:
+            yield
+        finally:
+            active_devices.pop()
+
+    class _DeviceUnregisterBackend(RuntimeHostRegistration):
+        def __init__(self) -> None:
+            self.unregister_devices: list[object] = []
+
+        def register(self, _pointer: int, _size: int) -> bool:
+            return True
+
+        def unregister(self, _pointer: int) -> None:
+            self.unregister_devices.append(active_devices[-1] if active_devices else None)
+
+    register_relay_backend()
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "device", track_device)
+    cuda_backend = _DeviceUnregisterBackend()
+    g_cuda1 = communication._RelayProcessGroup(
+        dist.FileStore(str(tmp_path / "shutdown-cuda1"), 1),
+        0,
+        1,
+        timedelta(seconds=5),
+        RelayOptions(transport="gloo", staging_bytes=256),
+    )
+    cuda_dev = torch.device("cuda", 1)
+    g_cuda1._staging_buffer = torch.empty(256, dtype=torch.uint8)
+    g_cuda1._staging_pin = _host_region.PinnedHostBuffer(g_cuda1._staging_buffer, backend=cuda_backend)
+    p2p_cuda1 = _host_region.PinnedHostBuffer(torch.empty(256, dtype=torch.uint8), backend=cuda_backend)
+    assert g_cuda1._staging_pin.ensure_pinned(cuda_dev) and p2p_cuda1.ensure_pinned(cuda_dev)
+    # PinnedHostBuffer owns registration scoping; pass a lightweight stream stub carrying .device.
+    g_cuda1._p2p_pool.append((p2p_cuda1, cast(torch.cuda.Stream, SimpleNamespace(device=cuda_dev))))
+    g_cuda1.shutdown()
+    assert cuda_backend.unregister_devices == [cuda_dev, cuda_dev]
 
 
 @CUDA

@@ -18,7 +18,7 @@ import torch
 from . import _transfer_priority as transfer_priority
 from . import file_tensor as _file_tensor
 from ._direct_io import DirectFileReader, DirectReadRequest
-from ._host_region import _RETAINED_STORAGES, _RETAINED_STORAGES_LOCK, _retain_storage  # noqa: F401
+from ._host_region import _retain_storage
 from ._host_registration import HostRegistrationBackend, HostRegistrationRefusedError
 from .file_tensor import FileRef, FileSlice, FileTensor
 from .host_arena import ArenaAllocation, HostSlabArena

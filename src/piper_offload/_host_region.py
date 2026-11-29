@@ -1,4 +1,17 @@
-"""Shared host-memory alignment, registration ownership, and executor teardown helpers."""
+"""Shared host-memory alignment, registration ownership, and executor teardown helpers.
+
+Owns OS host-region mappings (``_RegisteredRegion``) and direct whole-storage
+CUDA/HIP registrations (``PinnedHostBuffer``) outside ``PinManager`` budgets.
+
+Lock ordering:
+- ``_RegState.lock`` -> ``_RETAINED_LOCK``
+- ``_PinState.lock`` -> (``_CachedRuntimeDescriptor._lock`` | ``_RETAINED_STORAGES_LOCK``)
+
+``_RETAINED_LOCK`` and ``_RETAINED_STORAGES_LOCK`` are strict leaf locks.
+Callers holding subsystem locks (such as ``_ParallelTransport._lock`` or
+``_RelayProcessGroup._p2p_lock``) must release them before calling
+``PinnedHostBuffer.ensure_pinned()`` or ``PinnedHostBuffer.close()``.
+"""
 
 from __future__ import annotations
 
@@ -327,6 +340,13 @@ class _PinState:
     backend: HostRegistrationBackend | None
     pinned: bool
     lock: threading.Lock
+    device: torch.device | None = None
+
+
+def _cuda_device_context(device: torch.device | None) -> contextlib.AbstractContextManager[object]:
+    if device is not None and device.type == "cuda" and torch.cuda.is_available():
+        return torch.cuda.device(device)
+    return contextlib.nullcontext()
 
 
 def _finalize_pin_state(state: _PinState, label: str) -> None:
@@ -336,12 +356,14 @@ def _finalize_pin_state(state: _PinState, label: str) -> None:
             return
         if state.pinned and state.backend is not None:
             try:
-                state.backend.unregister(state.pointer)
+                with _cuda_device_context(state.device):
+                    state.backend.unregister(state.pointer)
             except BaseException as error:
                 _retain_storage(storage)
                 state.pinned = False
                 state.storage = None
                 state.backend = None
+                state.device = None
                 if isinstance(error, Exception):
                     logger.warning(
                         "GC cleanup failed to unregister %s; retaining storage: %s",
@@ -353,10 +375,27 @@ def _finalize_pin_state(state: _PinState, label: str) -> None:
             state.pinned = False
         state.storage = None
         state.backend = None
+        state.device = None
 
 
 class PinnedHostBuffer:
-    """Own optional in-place CUDA/HIP host registration over an existing CPU tensor."""
+    """Own optional in-place CUDA/HIP host registration over an existing CPU tensor.
+
+    Contracts and invariants:
+    - Validates ``tensor.device.type == "cpu"`` on construction and registers the
+      entire backing ``UntypedStorage`` without initializing CUDA eagerly.
+    - Resolves ``_DEFAULT_HOST_REGISTRATION`` lazily in ``ensure_pinned(device)``,
+      records the active CUDA device, and returns ``False`` on unavailable
+      runtime, exhausted capacity, or ``HostRegistrationRefusedError``.
+    - Scopes both ``register()`` and subsequent ``unregister()`` (in ``close()``
+      and GC finalization) to that CUDA device so multi-GPU processes never
+      touch another device's primary context.
+    - Acquires ``_PinState.lock`` only (which may nest runtime descriptor init or
+      leaf ``_RETAINED_STORAGES_LOCK``); never call under subsystem locks.
+    - ``close()`` is idempotent, preserves retryability and device context on
+      ``BaseException``, and retains storage in ``_RETAINED_STORAGES`` without
+      further retries if ``Exception`` unregistration fails.
+    """
 
     def __init__(
         self,
@@ -365,6 +404,8 @@ class PinnedHostBuffer:
         backend: HostRegistrationBackend | None = None,
         label: str = "host staging buffer",
     ) -> None:
+        if tensor.device.type != "cpu":
+            raise ValueError(f"{label} requires a CPU tensor, got {tensor.device}.")
         storage = tensor.untyped_storage()
         state = _PinState(
             storage=storage,
@@ -373,6 +414,7 @@ class PinnedHostBuffer:
             backend=None,
             pinned=False,
             lock=threading.Lock(),
+            device=None,
         )
         self._tensor: torch.Tensor | None = tensor
         self._explicit_backend = backend
@@ -403,7 +445,7 @@ class PinnedHostBuffer:
     def size(self) -> int:
         return self._state.size
 
-    def ensure_pinned(self) -> bool:
+    def ensure_pinned(self, device: torch.device | None = None) -> bool:
         """Lazily pin the backing storage with CUDA/HIP; return False if unavailable or refused."""
         with self._state.lock:
             if self._state.pinned:
@@ -418,12 +460,14 @@ class PinnedHostBuffer:
                 else _DEFAULT_HOST_REGISTRATION
             )
             try:
-                ok = backend.register(self._state.pointer, self._state.size)
+                with _cuda_device_context(device):
+                    ok = backend.register(self._state.pointer, self._state.size)
             except HostRegistrationRefusedError:
                 return False
             if not ok:
                 return False
             self._state.backend = backend
+            self._state.device = device if device is not None and device.type == "cuda" else None
             self._state.pinned = True
             return True
 
@@ -437,12 +481,14 @@ class PinnedHostBuffer:
                 return True
             if self._state.pinned and self._state.backend is not None:
                 try:
-                    self._state.backend.unregister(self._state.pointer)
+                    with _cuda_device_context(self._state.device):
+                        self._state.backend.unregister(self._state.pointer)
                 except Exception as error:
                     _retain_storage(storage)
                     self._state.pinned = False
                     self._state.storage = None
                     self._state.backend = None
+                    self._state.device = None
                     self._tensor = None
                     self._finalizer.detach()
                     logger.warning(
@@ -454,6 +500,7 @@ class PinnedHostBuffer:
                 self._state.pinned = False
             self._state.storage = None
             self._state.backend = None
+            self._state.device = None
             self._tensor = None
             self._finalizer.detach()
             return True
