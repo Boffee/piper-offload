@@ -1,13 +1,19 @@
-"""Real CPU compilation over mapped weights and across device activations."""
+"""Real CPU compilation over checkpoint weights and across device activations."""
 
 import pytest
 import torch
 from torch import nn
 
-from piper_offload import BlockCompileConfig, MappedCheckpoint, file_slice
+from piper_offload import (
+    BlockCompileConfig,
+    CheckpointManifest,
+    ModelStore,
+    OffloadConfig,
+    QuantizedEntry,
+)
 from piper_offload.pin_manager import host_pin_manager
 from tests._block_compile_helpers import _BlockModel, _make_offloader
-from tests.conftest import activated_model, residency_engine
+from tests.conftest import activated_model, offloaded_units, residency_engine
 from tests.test_checkpoint import _write
 
 
@@ -17,48 +23,61 @@ def test_cpu_compilation_preserves_quantized_checkpoint_storage(
 ):
     int8 = pytest.importorskip("piper_kernels.weights.convrot.int8")
     torch.manual_seed(2081)
-    model = _BlockModel(width=64)
+    ref = _BlockModel(width=64)
     storage = {}
-    for index, block in enumerate(model.blocks):
+    for index, block in enumerate(ref.blocks):
         weight = int8.ConvRotInt8Tensor.from_hp(block.proj.weight, group_size=16)
+        block.proj.weight = nn.Parameter(weight, requires_grad=False)
         storage[f"{index}.qdata"] = weight.qdata
         storage[f"{index}.scale"] = weight.scale
     path = tmp_path / "weights.safetensors"
     _write(path, storage)
     original_bytes = path.read_bytes()
-    with MappedCheckpoint(path) as reader:
-        for index, block in enumerate(model.blocks):
-            block.proj.weight = nn.Parameter(
-                int8.ConvRotInt8Tensor.from_quantized(
-                    reader.get_tensor(f"{index}.qdata"), reader.get_tensor(f"{index}.scale"),
-                    group_size=16, logical_dtype=torch.float32,
-                ),
-                requires_grad=False,
-            )
 
-    def backing():
-        return [
-            (tensor.data_ptr(), file_slice(tensor))
-            for block in model.blocks
-            for tensor in (block.proj.weight.qdata, block.proj.weight.scale)
-        ]
-
-    original_backing = backing()
-    assert all(piece is not None for _pointer, piece in original_backing)
     inputs = [torch.randn(2, 64), torch.randn(3, 64)]
     with torch.inference_mode():
-        expected = [model(value) for value in inputs]
+        expected = [ref(value) for value in inputs]
+
+    manifest = CheckpointManifest.open(path)
+    entries = {
+        f"blocks.{index}.proj.weight": QuantizedEntry(
+            int8.ConvRotInt8Tensor,
+            storage={
+                "qdata": manifest[f"{index}.qdata"],
+                "scale": manifest[f"{index}.scale"],
+            },
+            metadata={
+                "group_size": 16,
+                "dtype": torch.float32,
+            },
+        )
+        for index in range(len(ref.blocks))
+    }
+    with torch.device("meta"):
+        model = _BlockModel(width=64)
 
     def forbid_pin(*args, **kwargs):
         pytest.fail("CPU block compilation must not acquire a pin lease")
 
     monkeypatch.setattr(host_pin_manager, "acquire", forbid_pin)
-    offloader = _make_offloader(
+    store = ModelStore.from_entries(entries)
+    offloader = store.bind(
         model,
-        vram_budget_bytes=vram_budget_bytes,
-        block_compile=BlockCompileConfig(fullgraph=True),
+        OffloadConfig(
+            offload_paths=("blocks",),
+            vram_budget_bytes=vram_budget_bytes,
+            block_compile=BlockCompileConfig(fullgraph=True),
+        ),
     )
-    assert backing() == original_backing
+
+    def backing():
+        return [
+            tuple(hp.storage_tensors())
+            for unit in offloaded_units(offloader)
+            for hp in unit.params.values()
+        ]
+
+    original_backing = backing()
     for _ in range(2):
         with activated_model(offloader, "cpu"), torch.inference_mode():
             for value, reference in zip(inputs, expected, strict=True):

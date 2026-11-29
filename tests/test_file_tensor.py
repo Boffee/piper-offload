@@ -15,7 +15,6 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-import piper_offload._mapped_file as mapped_file_mod
 import piper_offload.checkpoint as checkpoint_mod
 import piper_offload.file_tensor as file_tensor_mod
 from piper_offload._direct_io import read_file_slice_buffered
@@ -194,7 +193,6 @@ class TestFileRef:
 class TestFileSlice:
     def test_single_fileslice_class_and_bounds_validation(self, tmp_path: Path) -> None:
         assert checkpoint_mod.FileSlice is FileSlice
-        assert mapped_file_mod.FileSlice is FileSlice
 
         path = tmp_path / "slice.bin"
         path.write_bytes(b"0123456789")
@@ -212,11 +210,8 @@ class TestFileSlice:
         with pytest.raises(ValueError, match="FileSlice.length"):
             FileSlice(ref, 0, -1)
 
-        with path.open("rb") as f:
-            legacy = FileSlice(f, 2, 4)
-            assert legacy.file is f
-            assert legacy.offset == 2
-            assert legacy.length == 4
+        with path.open("rb") as f, pytest.raises(TypeError, match="FileRef"):
+            FileSlice(f, 2, 4)  # type: ignore[arg-type]
 
 
 class TestFileTensor:
@@ -563,7 +558,7 @@ class TestFileTensor:
 
 
 class TestReadFileSliceBuffered:
-    def test_buffered_helper_supports_fileref_legacy_and_fallbacks(
+    def test_buffered_helper_supports_fileref_and_fallbacks(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         path = tmp_path / "buf_helper.bin"
@@ -583,29 +578,21 @@ class TestReadFileSliceBuffered:
             read_file_slice_buffered(fs_ref, mv_2d[:0], view_offset_bytes=1024, view_nbytes=0)
         assert bytes(sub) == payload[132:196]
 
-        with path.open("rb") as f:
-            fs_legacy = FileSlice(f, 200, 512)
-            out_l = bytearray(512)
-            with memoryview(out_l) as mv_l:
-                read_file_slice_buffered(fs_legacy, mv_l)
-            assert bytes(out_l) == payload[200:712]
-
-            if hasattr(os, "pread"):
-                with monkeypatch.context() as ctx:
-                    ctx.setattr(os, "preadv", None, raising=False)
-                    out_pread = bytearray(512)
-                    with memoryview(out_pread) as mv_p:
-                        read_file_slice_buffered(fs_legacy, mv_p)
-                        read_file_slice_buffered(fs_ref, mv_p, view_offset_bytes=0, view_nbytes=512)
-                    assert bytes(out_pread) == payload[100:612]
-
+        if hasattr(os, "pread"):
             with monkeypatch.context() as ctx:
                 ctx.setattr(os, "preadv", None, raising=False)
-                ctx.setattr(os, "pread", None, raising=False)
-                out_seek = bytearray(512)
-                with memoryview(out_seek) as mv_s:
-                    read_file_slice_buffered(fs_legacy, mv_s)
-                assert bytes(out_seek) == payload[200:712]
+                out_pread = bytearray(512)
+                with memoryview(out_pread) as mv_p:
+                    read_file_slice_buffered(fs_ref, mv_p, view_offset_bytes=0, view_nbytes=512)
+                assert bytes(out_pread) == payload[100:612]
+
+        with monkeypatch.context() as ctx:
+            ctx.setattr(os, "preadv", None, raising=False)
+            ctx.setattr(os, "pread", None, raising=False)
+            out_seek = bytearray(512)
+            with memoryview(out_seek) as mv_s:
+                read_file_slice_buffered(fs_ref, mv_s, view_offset_bytes=0, view_nbytes=512)
+            assert bytes(out_seek) == payload[100:612]
 
         anon = mmap.mmap(-1, 4096)
         try:
@@ -615,7 +602,7 @@ class TestReadFileSliceBuffered:
         finally:
             anon.close()
 
-    def test_buffered_helper_validation_and_closed_reader_errors(self, tmp_path: Path) -> None:
+    def test_buffered_helper_validation_errors(self, tmp_path: Path) -> None:
         path = tmp_path / "buf_val.bin"
         path.write_bytes(b"V" * 2048)
         ref = _capture_ref(path)
@@ -629,9 +616,3 @@ class TestReadFileSliceBuffered:
             read_file_slice_buffered(fs_ref, memoryview(bytearray(8)), view_nbytes=16)
         with pytest.raises(ValueError, match="exceeds FileSlice length"):
             read_file_slice_buffered(fs_ref, memoryview(bytearray(16)), view_offset_bytes=1020, view_nbytes=16)
-
-        f = path.open("rb")
-        fs_legacy = FileSlice(f, 0, 512)
-        f.close()
-        with pytest.raises(ValueError, match="closed file"):
-            read_file_slice_buffered(fs_legacy, memoryview(bytearray(512)))

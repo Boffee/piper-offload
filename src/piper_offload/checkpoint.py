@@ -1,36 +1,27 @@
-"""Handle-free checkpoint manifests and legacy read-only checkpoint mappings.
+"""Handle-free checkpoint manifests for safetensors, sharded indices, and GGUF.
 
 ``CheckpointManifest`` validates safetensors, sharded safetensors index, and
 GGUF v2/v3 headers, captures immutable :class:`FileRef` fingerprints, and
 closes every OS file descriptor before returning. Entries are exposed raw as
 :class:`FileTensor` or :class:`GgufEntry` descriptors, and bounded inspection
 reads open, verify, read, and close immediately.
-
-``MappedCheckpoint`` maps a checkpoint file read-only and hands out tensors
-that are views into the mapping, like ``safetensors.safe_open`` with
-``device="cpu"``. Its mapping and open file live exactly as long as any tensor
-over them and are never closed explicitly. The file must not change while any
-tensor maps it.
 """
 
 import contextlib
 import io
 import json
-import mmap
 import os
 import stat
 import struct
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath, PureWindowsPath
-from types import EllipsisType
 from typing import Any, NoReturn, Self, TypeGuard, cast
 
 import torch
 from piper_kernels.gguf import GGUF_QUANT_SIZES, GGUFQuantizationType
 
 from ._host_region import _validate_int
-from ._mapped_file import MappedFile, file_slice
 from .entries import QuantizedEntry, TrellisEntry
 from .file_tensor import FileRef, FileSlice, FileTensor, _validate_exact_int
 from .gguf_parameter import GGUF_COMPUTE_DTYPE, GgufParameter
@@ -63,51 +54,9 @@ class CheckpointError(ValueError):
     """A checkpoint whose header does not describe supported tensor bytes."""
 
 
-type _Index = int | slice | EllipsisType | torch.Tensor | None
-
-
-@dataclass(frozen=True, slots=True)
-class TensorSlice:
-    """One tensor's header entry, as ``safe_open().get_slice()`` returns.
-
-    Indexing it indexes the mapped tensor, so the result is a view whose
-    pages are read when the view is.
-    """
-
-    checkpoint: MappedCheckpoint
-    name: str
-    tag: str
-    shape: tuple[int, ...]
-
-    def get_dtype(self) -> str:
-        """The safetensors dtype tag, such as ``"BF16"``."""
-        return self.tag
-
-    def get_shape(self) -> list[int]:
-        return list(self.shape)
-
-    def get_nbytes(self, *, dtype: torch.dtype | None = None) -> int:
-        """Stored bytes, optionally estimating a cast of ordinary safetensors floats.
-
-        GGUF loads preserve their stored encodings, including their plain float
-        tensors, so a dtype override does not change their storage estimate.
-        """
-        entry = self.checkpoint._entry(self.name)
-        if (
-            dtype is not None
-            and self.checkpoint.path.suffix.lower() != ".gguf"
-            and self.tag in {"F32", "F16", "BF16"}
-        ):
-            return entry.length // entry.storage_dtype.itemsize * dtype.itemsize
-        return entry.length
-
-    def __getitem__(self, key: _Index | tuple[_Index, ...]) -> torch.Tensor:
-        return self.checkpoint.get_tensor(self.name)[key]
-
-
 @dataclass(frozen=True, slots=True)
 class _TensorEntry:
-    """Logical descriptor and the byte layout used to build its mapped tensor."""
+    """Logical descriptor and byte layout parsed from a checkpoint header."""
 
     storage_dtype: torch.dtype
     tag: str  # logical dtype, in safetensors notation
@@ -460,95 +409,6 @@ class CheckpointManifest(Mapping[str, FileTensor | GgufEntry]):
         _validate_int(max_bytes, "max_bytes", minimum=0)
         entry = self[name]
         return entry.read_cpu(max_bytes=max_bytes)
-
-
-class MappedCheckpoint:
-    """A safetensors or GGUF file mapped read-only, with ``safe_open``'s reading surface.
-
-    ``keys()``, ``metadata()``, ``get_tensor()`` and ``get_slice()`` are named
-    and behave as on ``safetensors.safe_open(path, framework="pt",
-    device="cpu")`` so the reader is a drop-in replacement; the getter names
-    are deliberate. The safetensors header is validated in full before any
-    tensor can be built. GGUF encoding support is checked when a tensor's
-    descriptor or value is requested, allowing selective loads to skip unused
-    encodings. Tensors are views into the mapping and outlive the reader.
-
-    GGUF files must be little-endian, version 2 or 3. Quantized GGUF tensors
-    are returned as ``GgufParameter`` objects with logical shape and BF16
-    compute dtype. GGUF ``metadata()`` returns None: its key-value metadata is
-    not safetensors' application metadata and is not decoded.
-    """
-
-    def __init__(self, path: str | Path) -> None:
-        self.path = Path(path)
-        file = self.path.open("rb")
-        try:
-            size = file.seek(0, io.SEEK_END)
-            file.seek(0)
-            self._entries: Mapping[str, _TensorEntry | _UnsupportedTensor]
-            if self.path.suffix.lower() == ".gguf":
-                self._entries, self._metadata = _read_gguf_header(file, size), None
-            else:
-                self._entries, self._metadata = _read_header(file, size)
-            mapping = mmap.mmap(file.fileno(), 0, access=mmap.ACCESS_READ)
-            posix_fadvise = getattr(os, "posix_fadvise", None)
-            fadv_sequential = getattr(os, "POSIX_FADV_SEQUENTIAL", None)
-            if posix_fadvise is not None and fadv_sequential is not None:
-                # Doubles the kernel's readahead window for this file, as
-                # PyTorch's own file mapping does; cold loads run twice as
-                # fast. It is only advice: a file system or sandbox that
-                # rejects it costs the readahead, not the checkpoint.
-                with contextlib.suppress(OSError):
-                    posix_fadvise(file.fileno(), 0, size, fadv_sequential)
-        except BaseException:
-            file.close()
-            raise
-        self._mapping: MappedFile | None = MappedFile(file, mapping)
-
-    def __enter__(self) -> Self:
-        return self
-
-    def __exit__(self, *_exc: object) -> None:
-        self.close()
-
-    def close(self) -> None:
-        """Drop the reader's hold on the mapping. Tensors already built keep it alive."""
-        self._mapping = None
-
-    def keys(self) -> list[str]:
-        return sorted(self._entries)
-
-    def metadata(self) -> dict[str, str] | None:
-        """The ``__metadata__`` entry, or ``None`` when the file has none."""
-        return dict(self._metadata) if self._metadata is not None else None
-
-    def get_slice(self, name: str) -> TensorSlice:
-        entry = self._entry(name)
-        return TensorSlice(self, name, entry.tag, entry.shape)
-
-    def get_tensor(self, name: str) -> torch.Tensor:
-        """A tensor over the mapping whose storage is exactly its bytes and records their file slice."""
-        entry = self._entry(name)
-        mapping = self._mapping
-        if mapping is None:
-            raise RuntimeError(f"{self.path} is closed")
-        tensor = mapping.tensor(
-            entry.offset, entry.length, entry.storage_dtype, entry.packed_shape or entry.shape,
-        )
-        if entry.quant_type is not None:
-            return GgufParameter(tensor, quant_type=entry.quant_type)
-        return tensor
-
-    def _entry(self, name: str) -> _TensorEntry:
-        try:
-            entry = self._entries[name]
-        except KeyError:
-            raise KeyError(f"{self.path} has no tensor {name!r}") from None
-        if isinstance(entry, _UnsupportedTensor):
-            raise CheckpointError(f"unsupported GGUF quantization type {entry.quant_type!r} for {name!r}")
-        if entry.quant_type is not None and len(entry.shape) != 2:
-            raise CheckpointError(f"quantized GGUF tensor {name!r} must be a matrix, got {entry.shape}")
-        return entry
 
 
 # The GGUF v2 and v3 header, all little-endian: the magic "GGUF", a u32
@@ -1045,9 +905,6 @@ __all__ = [
     "FileSlice",
     "FileTensor",
     "GgufEntry",
-    "MappedCheckpoint",
     "QuantizedEntry",
-    "TensorSlice",
     "TrellisEntry",
-    "file_slice",
 ]

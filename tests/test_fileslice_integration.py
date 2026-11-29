@@ -17,6 +17,7 @@ from piper_offload import (
     CheckpointManifest,
     DeviceTransferContext,
     ExpertSlabPool,
+    FileRef,
     FileTensor,
     GgufEntry,
     PinManager,
@@ -24,7 +25,7 @@ from piper_offload import (
     Uint8DualArena,
     transfer_,
 )
-from piper_offload._direct_io import DirectFileReader, FileSource
+from piper_offload._direct_io import DirectFileReader
 from piper_offload.pin_manager import TransferLease
 from tests.test_checkpoint import _write as _write_safetensors
 from tests.test_checkpoint import _write_index
@@ -68,7 +69,7 @@ def _install_read_spy(monkeypatch: pytest.MonkeyPatch) -> list[tuple[int, int]]:
 
     def spy_read_aligned(
         self: DirectFileReader,
-        file: FileSource,
+        file: FileRef,
         aligned_offset: int,
         aligned_length: int,
         min_required_bytes: int,

@@ -14,7 +14,6 @@ import torch
 import torch.distributed as dist
 
 from ._host_region import PinnedHostBuffer
-from ._mapped_file import overlaps_mapped_file
 from ._transfer_priority import ForegroundProducer, foreground_transfer, register_foreground_producer
 
 TransportPreference = Literal["auto", "p2p", "host_staged"]
@@ -219,13 +218,6 @@ def validate_tensors(tensors: Sequence[torch.Tensor], expected_device: torch.dev
             )
         if not tensor.is_contiguous():
             raise ValueError("piper_parallel requires contiguous tensors")
-
-
-def validate_writable(tensors: Sequence[torch.Tensor]) -> None:
-    """Reject Piper read-only mapped checkpoint storage before collective mutation."""
-    for tensor in tensors:
-        if overlaps_mapped_file(tensor):
-            raise ValueError("piper_parallel cannot write into read-only mapped checkpoint storage")
 
 
 def validate_reduction_tensors(
@@ -553,7 +545,6 @@ def _validate_shared_device_disjointness(
     for r, writes in enumerate(writes_by_rank):
         if not writes:
             continue
-        validate_writable(writes)
         dev_r = group_devices[r]
         for q in range(group_size):
             if q == r or group_devices[q] != dev_r:
@@ -570,7 +561,7 @@ def validate_and_lower(
     calls: Sequence[CollectiveCall],
     group_devices: Sequence[torch.device],
 ) -> tuple[list[_CopySpec], list[_ReduceSpec]]:
-    """Validate structure, lower specs, and verify actual writes vs peer logical operands & writability."""
+    """Validate structure, lower specs, and verify actual writes vs peer logical operands."""
     op = calls[0].op
     for call in calls[1:]:
         if call.op != op:

@@ -31,7 +31,7 @@ from torch.distributed.tensor.parallel import ColwiseParallel, RowwiseParallel, 
 from piper_offload import (
     Adapter,
     BlockCompileConfig,
-    MappedCheckpoint,
+    CheckpointManifest,
     ModelCache,
     ModelOffloader,
     ModelStore,
@@ -52,7 +52,6 @@ from piper_offload._host_registration import (
     HostRegistrationRefusedError,
     RuntimeHostRegistration,
 )
-from piper_offload._mapped_file import MappedFile
 from piper_offload.parallel import ParallelExecutor
 from piper_offload.pin_manager import host_pin_manager
 from piper_offload.sequential import SequentialExecutor
@@ -768,9 +767,10 @@ class _SubclassTensor(torch.Tensor):
     pass
 
 
-def _exercise_mapped_ro_subrange(ro: torch.Tensor, ro_sub: torch.Tensor) -> None:
+def _run_shared_input_and_view_validation_checks() -> None:
+    shared_src = torch.arange(16, dtype=torch.float32)
     with ParallelExecutor(["cpu"], staging_bytes=256) as one_ex:
-        one_ex.run(lambda _r: dist.all_reduce(ro))
+        one_ex.run(lambda _r: dist.all_reduce(shared_src))
 
     with ParallelExecutor(["cpu", "cpu"], staging_bytes=256) as ex:
         def check_views(rank: int) -> None:
@@ -780,20 +780,15 @@ def _exercise_mapped_ro_subrange(ro: torch.Tensor, ro_sub: torch.Tensor) -> None
                 dist.all_reduce(z.conj().imag)
             with pytest.raises(ValueError, match="negative or conjugate"):
                 pg.broadcast([z.conj()], dist.BroadcastOptions())
-            with pytest.raises(ValueError, match="read-only mapped"):
-                dist.all_reduce(ro)
-            # Independently wrapped subrange over the same MappedFile must also be rejected!
-            with pytest.raises(ValueError, match="read-only mapped"):
-                dist.all_reduce(ro_sub)
 
-            b_buf = ro if rank == 0 else torch.empty_like(ro)
+            b_buf = shared_src if rank == 0 else torch.empty_like(shared_src)
             dist.broadcast(b_buf, src=0)
             torch.testing.assert_close(b_buf, torch.arange(16, dtype=torch.float32))
 
-            # Shared read-only CPU input with exact self-aliases in disjoint remote slots must succeed.
-            remote_out = torch.empty_like(ro)
-            outs = [ro, remote_out] if rank == 0 else [remote_out, ro]
-            dist.all_gather(outs, ro)
+            # Shared CPU input with exact self-aliases in disjoint remote slots must succeed.
+            remote_out = torch.empty_like(shared_src)
+            outs = [shared_src, remote_out] if rank == 0 else [remote_out, shared_src]
+            dist.all_gather(outs, shared_src)
             torch.testing.assert_close(remote_out, torch.arange(16, dtype=torch.float32))
 
             sub = _SubclassTensor(torch.ones(4))
@@ -813,44 +808,10 @@ def _exercise_mapped_ro_subrange(ro: torch.Tensor, ro_sub: torch.Tensor) -> None
         ex.run(check_views)
 
 
-def _run_mapped_ro_subrange_checks(tmp_path: Path) -> None:
-    ckpt_path = tmp_path / "readonly.bin"
-    src_raw = torch.arange(16, dtype=torch.float32)
-    raw = ctypes.string_at(src_raw.data_ptr(), src_raw.nbytes)
-    ckpt_path.write_bytes(raw)
-    f = ckpt_path.open("rb")
-    mm = mmap.mmap(f.fileno(), len(raw), access=mmap.ACCESS_READ)
-    mapped = MappedFile(f, mm)
-    ro_tensor = mapped.tensor(0, len(raw), torch.float32, (16,))
-    import warnings
-
-    with warnings.catch_warnings():
-        warnings.filterwarnings("ignore", message="The given buffer is not writable")
-        ro_sub = torch.frombuffer(memoryview(mapped)[8:24], dtype=torch.float32)
-
-    unwinding = False
-    try:
-        _exercise_mapped_ro_subrange(ro_tensor, ro_sub)
-    except BaseException:
-        unwinding = True
-        raise
-    finally:
-        del ro_sub, ro_tensor, mapped
-        gc.collect()
-        try:
-            mm.close()
-        except BufferError:
-            if not unwinding:
-                raise
-        finally:
-            f.close()
-
-
 def test_validation_subrange_scatter_alias_singleton_and_uneven_allgather(
-    tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    _run_mapped_ro_subrange_checks(tmp_path)
+    _run_shared_input_and_view_validation_checks()
 
     with ParallelExecutor(["cpu", "cpu"], staging_bytes=256) as ex:
         # CPU scatter self-alias collision: root sources [x=11, y=22], root out=x, rank 1 out=x.
@@ -1799,49 +1760,9 @@ class _InterruptReleaseLock:
         self._inner.release()
 
 
-def test_mapped_file_snapshot_and_session_lease_interrupt_retry(
+def test_session_lease_interrupt_retry(
     monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
 ) -> None:
-    from piper_offload import _mapped_file
-
-    ckpt_path = tmp_path / "snap.bin"
-    raw_src = torch.arange(8, dtype=torch.float32)
-    ckpt_path.write_bytes(ctypes.string_at(raw_src.data_ptr(), raw_src.nbytes))
-    with ckpt_path.open("rb") as f:
-        mm = mmap.mmap(f.fileno(), 32, access=mmap.ACCESS_READ)
-        try:
-            mapped = MappedFile(f, mm)
-            probe = torch.empty(4, dtype=torch.float32)
-
-            class _MutatingEntry:
-                @property
-                def mmap(self) -> Any:
-                    _mapped_file._mapping_ranges.pop(-999999, None)
-                    return type("_Closed", (), {"closed": True})()
-
-            with _mapped_file._lock:
-                _mapped_file._mapping_ranges[-999998] = (
-                    _MutatingEntry,  # type: ignore[dict-item]
-                    probe.data_ptr(),
-                    probe.data_ptr() + 16,
-                )
-                _mapped_file._mapping_ranges[-999999] = (
-                    weakref.ref(mapped),
-                    probe.data_ptr(),
-                    probe.data_ptr() + 16,
-                )
-            try:
-                assert _mapped_file.overlaps_mapped_file(probe)
-            finally:
-                with _mapped_file._lock:
-                    _mapped_file._mapping_ranges.pop(-999999, None)
-                    _mapped_file._mapping_ranges.pop(-999998, None)
-        finally:
-            del mapped
-            gc.collect()
-            mm.close()
-
     proxy_lock = _InterruptReleaseLock(_sequential_runtime.session_lock)
     monkeypatch.setattr(_sequential_runtime, "session_lock", proxy_lock)
     ex = ParallelExecutor(["cpu", "cpu"]).__enter__()
@@ -2373,10 +2294,10 @@ def _write_tp_safetensors(path: Path, tensors: dict[str, torch.Tensor]) -> None:
     path.write_bytes(struct.pack("<Q", len(encoded)) + encoded + bytes(payload))
 
 
-def _build_cached_tp_store(tmp_path: Path, ref: _TwoGpuTPModel) -> tuple[MappedCheckpoint, ModelCache, ModelStoreSpec]:
+def _build_cached_tp_store(tmp_path: Path, ref: _TwoGpuTPModel) -> tuple[ModelCache, ModelStoreSpec]:
     ckpt_path = tmp_path / "tp_two_gpu.safetensors"
     _write_tp_safetensors(ckpt_path, {k: v.clone() for k, v in ref.state_dict().items()})
-    ckpt = MappedCheckpoint(ckpt_path)
+    manifest = CheckpointManifest.open(ckpt_path)
 
     def load_proto() -> nn.Module:
         with torch.device("meta"):
@@ -2385,14 +2306,14 @@ def _build_cached_tp_store(tmp_path: Path, ref: _TwoGpuTPModel) -> tuple[MappedC
             parent = proto.get_submodule(name.rpartition(".")[0]) if "." in name else proto
             parent.register_parameter(
                 name.rpartition(".")[2],
-                nn.Parameter(ckpt.get_tensor(name), requires_grad=False),
+                nn.Parameter(manifest[name].read_cpu(), requires_grad=False),
             )
-        proto.register_buffer("scale", ckpt.get_tensor("scale").clone())
+        proto.register_buffer("scale", manifest["scale"].read_cpu().clone())
         return proto
 
     cache = ModelCache()
     spec = ModelStoreSpec(key="tp_two_gpu", factory=load_proto)
-    return ckpt, cache, spec
+    return cache, spec
 
 
 def _assert_two_gpu_pin_sharing(store: ModelStore) -> None:
@@ -2408,7 +2329,7 @@ def _assert_two_gpu_pin_sharing(store: ModelStore) -> None:
     [None, BlockCompileConfig(fullgraph=True)],
     ids=["eager", "compiled"],
 )
-def test_two_gpu_model_store_bind_tp_meta_shell_streaming_and_mmap(
+def test_two_gpu_model_store_bind_tp_meta_shell_streaming(
     tmp_path: Path,
     block_compile: BlockCompileConfig | None,
 ) -> None:
@@ -2419,7 +2340,7 @@ def test_two_gpu_model_store_bind_tp_meta_shell_streaming_and_mmap(
     with torch.inference_mode():
         expected = ref(x)
 
-    ckpt, cache, spec = _build_cached_tp_store(tmp_path, ref)
+    cache, spec = _build_cached_tp_store(tmp_path, ref)
     cfg = OffloadConfig(offload_paths=("blocks",), block_compile=block_compile)
     offloaders: list[ModelOffloader | None] = [None, None]
     try:
@@ -2477,7 +2398,6 @@ def test_two_gpu_model_store_bind_tp_meta_shell_streaming_and_mmap(
                 off.deactivate()
         offloaders.clear()
         cache.clear()
-        ckpt.close()
         host_pin_manager.clear()
 
 

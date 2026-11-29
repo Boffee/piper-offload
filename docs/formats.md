@@ -9,7 +9,7 @@ and the [README](../README.md) for the starting point.
 ## Choose a supported representation
 
 The table lists the extras required to execute each representation. Reading a
-GGUF checkpoint with `MappedCheckpoint` requires only the base install.
+GGUF checkpoint with `CheckpointManifest` requires only the base install.
 `piper-kernels>=0.9.0rc1,<0.10` is a core dependency, so all
 `piper_kernels.weights.QuantizedWeight` weight classes (`PiperNVFP4Tensor`,
 `ConvRotInt8Tensor`, `ConvRotNVFP4Tensor`, `ConvRotTrellisTensor`, and future
@@ -111,31 +111,33 @@ handles every `piper_kernels.weights.QuantizedWeight` subclass uniformly via the
 
 ## Load a GGUF checkpoint
 
-`MappedCheckpoint` reads little-endian GGUF versions 2 and 3. Use `keys()` to
-list names, including entries whose encoding Offload cannot load. Request only
-the names your model needs: requesting an unsupported descriptor or tensor
-raises `CheckpointError`. GGUF `metadata()` returns `None`.
+`CheckpointManifest.open()` reads little-endian GGUF versions 2 and 3 without
+creating memory mappings or retaining open file descriptors. Iterate or call
+`keys()` to list names, including entries whose encoding Offload cannot load.
+Request only the names your model needs: accessing an unsupported entry raises
+`CheckpointError`. GGUF `metadata()` returns `None`.
 
-To inspect a supported weight without loading it into a model:
+To inspect a supported weight without loading its bytes into RAM:
 
 ```python
-from piper_offload import MappedCheckpoint
+from piper_offload import CheckpointManifest
 
-with MappedCheckpoint("model.gguf") as checkpoint:
-    weight = checkpoint.get_slice("weight")
-    print(weight.get_shape(), weight.get_dtype(), weight.get_nbytes())
+manifest = CheckpointManifest.open("model.gguf")
+weight = manifest["weight"]
+print(weight.shape, weight.nbytes)
 ```
 
-The shape and dtype describe the logical tensor. The byte count measures its
-checkpoint storage. For a quantized entry, `get_tensor()` returns a
-`GgufParameter` with BF16 compute dtype and `as_tensor()` exposes its packed
-bytes. F32, F16, and BF16 entries return ordinary tensors.
-
-Load those entries with `model.load_state_dict(state, assign=True)` and freeze
-the model before capture. Encoded rows must remain intact when splitting or
-regrouping weights. Contiguous row splits keep their file provenance; copying
-operations create independent storage. See [memory](memory.md) for the mapped
-checkpoint loading pattern.
+For a quantized entry, `manifest[name]` returns a `GgufEntry` whose `shape`
+(`logical_shape`) describes the logical weight, `nbytes` measures its packed
+checkpoint storage, and `data` is the handle-free `FileTensor` of packed bytes.
+Plain F32, F16, and BF16 entries return `FileTensor` descriptors. Pass entries
+directly to `ModelStore.from_entries()` to keep weights handle-free and lazy
+on disk, or call `entry.read_cpu()` / `manifest.read_tensor(name, max_bytes=...)`
+when you need an explicit CPU `GgufParameter` or tensor (for example, to split
+or regroup rows before `ModelStore.from_module()`). Encoded rows must remain
+intact when splitting or regrouping weights; `GgufEntry.slice_rows(start, end)`
+slices contiguous rows in metadata without reading disk. See [memory](memory.md)
+for handle-free checkpoint loading and transfer controls.
 
 Packed GGUF parameters require Offload activation to execute;
 `requires_activation(parameter)` lets loaders detect this. Host backing stays
@@ -226,7 +228,7 @@ and rank-1 `Shard(1)` LoRA `A` `FileTensor` localization), keeping file-backed
 resting shell parameters on `meta`; non-contiguous `FileTensor` `Shard(dim > 0)`
 placements (and `GgufEntry` / `TrellisEntry` DTensor projections) are rejected
 cleanly with `layout mismatch` during bind preflight without reading weight
-payloads. For RAM-backed (and `MappedCheckpoint`) non-canonical projected
+payloads. For RAM-backed non-canonical projected
 quantized shards (such as `Shard(1)` or non-contiguous swizzled 512-byte
 tile-grid slices), host storage keeps zero-copy host views under the single
 store allocation (with variable-row `ConvRotTrellisTensor` `Shard(1)` repacking

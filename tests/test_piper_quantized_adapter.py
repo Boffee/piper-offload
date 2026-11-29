@@ -22,14 +22,15 @@ from tests.test_checkpoint import _write as _write_safetensors
 
 from piper_offload import (
     Adapter,
-    MappedCheckpoint,
+    CheckpointManifest,
+    FileTensor,
     ModelCache,
     ModelOffloader,
     ModelSpec,
     ModelStore,
     OffloadConfig,
     ParameterDelta,
-    file_slice,
+    QuantizedEntry,
     host_pin_manager,
     merge_adapter,
     requires_activation,
@@ -909,7 +910,7 @@ class TestConvRotTrellisDTensorProjection:
             with ParallelExecutor(["cpu", "cpu"]) as ex:
                 ex.run(verify_active_shard1_merge_rejected)
 
-    def test_mapped_checkpoint_variable_row_trellis_shard_projection(self, tmp_path: Path) -> None:
+    def test_checkpoint_variable_row_trellis_shard_projection(self, tmp_path: Path) -> None:
         torch.manual_seed(197)
         rw = torch.tensor([4, 6, 8, 10, 12] * 6 + [6, 10], dtype=torch.uint8)
         v_w = _make_trellis_weight(32, 128, block_size=16, group_size=64, row_widths=rw, seed=197)
@@ -927,34 +928,39 @@ class TestConvRotTrellisDTensorProjection:
         )
         original_file = ckpt_path.read_bytes()
         host_pin_manager.clear()
-        ckpt = MappedCheckpoint(ckpt_path)
+        manifest = CheckpointManifest.open(ckpt_path)
         try:
-            mapped_w = ConvRotTrellisTensor.from_quantized(
-                ckpt.get_tensor("bitstreams"),
-                ckpt.get_tensor("block_scales"),
-                ckpt.get_tensor("scale"),
-                block_size=v_w.block_size,
-                group_size=v_w.group_size,
-                logical_dtype=v_w.dtype,
-                row_widths=ckpt.get_tensor("row_widths"),
+            q_entry = QuantizedEntry(
+                ConvRotTrellisTensor,
+                storage={
+                    "bitstreams": manifest["bitstreams"],
+                    "block_scales": manifest["block_scales"],
+                    "scale": manifest["scale"],
+                    "row_widths": manifest["row_widths"],
+                },
+                metadata={
+                    "block_size": v_w.block_size,
+                    "group_size": v_w.group_size,
+                    "dtype": v_w.dtype,
+                },
             )
-            host_state = PiperQuantizedAdapter.capture_host(mapped_w)
-            assert file_slice(cast(torch.Tensor, host_state.storage[0])) is not None
-            host_bit_ptr = cast(torch.Tensor, host_state.storage[0]).untyped_storage().data_ptr()
+            host_state, _sig, _dtype = PiperQuantizedAdapter.capture_entry(q_entry)
+            host_bits = host_state.storage[0]
+            assert isinstance(host_bits, FileTensor)
 
             s0, _ = PiperQuantizedAdapter.project_shard(
                 host_state, offsets=(8, 0), local_shape=(12, 128)
             )
-            s0_bits = cast(torch.Tensor, s0.storage[0])
+            s0_bits = s0.storage[0]
             expected_range = trellis_row_shard_byte_range(
                 rw, blocks_per_row=128 // 16, start=8, length=12, block_size=16
             )
-            assert file_slice(s0_bits) is not None
-            assert s0_bits.untyped_storage().data_ptr() == host_bit_ptr
-            assert s0_bits.storage_offset() == expected_range.offset
-            assert s0_bits.numel() == expected_range.length
+            assert isinstance(s0_bits, FileTensor)
+            assert s0_bits.file_ref == host_bits.file_ref
+            assert s0_bits.slice.offset == host_bits.slice.offset + expected_range.offset
+            assert s0_bits.nbytes == expected_range.length
             torch.testing.assert_close(
-                cast(ConvRotTrellisTensor, _reconstruct_cpu(s0)).dequantize(),
+                cast(ConvRotTrellisTensor, PiperQuantizedAdapter.materialize_cpu_param(s0).data).dequantize(),
                 v_ref[8:20, :],
                 rtol=0,
                 atol=0,
@@ -972,11 +978,19 @@ class TestConvRotTrellisDTensorProjection:
                     rebuilt_gpu.dequantize().cpu(), v_ref[8:20, :], rtol=2e-2, atol=2e-2
                 )
 
+            ram_w = ConvRotTrellisTensor.from_quantized(
+                manifest["bitstreams"].read_cpu(),
+                manifest["block_scales"].read_cpu(),
+                manifest["scale"].read_cpu(),
+                block_size=v_w.block_size,
+                group_size=v_w.group_size,
+                logical_dtype=v_w.dtype,
+                row_widths=manifest["row_widths"].read_cpu(),
+            )
             s1, _ = PiperQuantizedAdapter.project_shard(
-                host_state, offsets=(0, 64), local_shape=(32, 64)
+                PiperQuantizedAdapter.capture_host(ram_w), offsets=(0, 64), local_shape=(32, 64)
             )
             s1_bits = cast(torch.Tensor, s1.storage[0])
-            assert file_slice(s1_bits) is None
             assert s1_bits.untyped_storage().resizable()
             torch.testing.assert_close(
                 cast(ConvRotTrellisTensor, _reconstruct_cpu(s1)).dequantize(),
@@ -987,7 +1001,6 @@ class TestConvRotTrellisDTensorProjection:
             assert ckpt_path.read_bytes() == original_file
         finally:
             host_pin_manager.clear()
-            ckpt.close()
 
 
 def _assert_custom_subclass_cuda_lifecycle(

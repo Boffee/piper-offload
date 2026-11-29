@@ -1,13 +1,10 @@
-"""Read-only checkpoint mapping: safe_open surface, validation, lifetime, and provenance."""
+"""Handle-free checkpoint manifests: header validation, safetensors/sharded indices, and reads."""
 
 import ctypes
-import errno
-import gc
 import json
 import os
 import struct
 import sys
-import weakref
 from collections.abc import Mapping
 from pathlib import Path
 
@@ -24,9 +21,6 @@ from piper_offload import (
     FileSlice,
     FileTensor,
     GgufEntry,
-    MappedCheckpoint,
-    _mapped_file,
-    file_slice,
 )
 
 _TAGS = {dtype: tag for tag, dtype in checkpoint_module._DTYPES.items()}
@@ -78,135 +72,25 @@ def sample(tmp_path: Path) -> tuple[Path, dict[str, torch.Tensor]]:
     return path, tensors
 
 
-def test_reading_surface_matches_the_written_tensors(sample) -> None:
-    path, tensors = sample
-    with MappedCheckpoint(path) as reader:
-        assert reader.keys() == sorted(tensors)
-        assert reader.metadata() == {"format": "pt", "note": "hand-written"}
-        for name, expected in tensors.items():
-            piece = reader.get_slice(name)
-            assert piece.get_dtype() == _TAGS[expected.dtype]
-            assert piece.get_shape() == list(expected.shape)
-            actual = reader.get_tensor(name)
-            assert actual.dtype == expected.dtype
-            assert actual.shape == expected.shape
-            torch.testing.assert_close(actual, expected)
-        with pytest.raises(KeyError, match="no tensor 'missing'"):
-            reader.get_tensor("missing")
-
-
 def test_matches_safetensors_reader(sample) -> None:
     safetensors = pytest.importorskip("safetensors")
     path, tensors = sample
-    with safetensors.safe_open(str(path), framework="pt", device="cpu") as reference, MappedCheckpoint(path) as reader:
-        assert reader.keys() == list(reference.keys())
-        assert reader.metadata() == reference.metadata()
+    with safetensors.safe_open(str(path), framework="pt", device="cpu") as reference:
+        manifest = CheckpointManifest.open(path)
+        assert list(manifest.keys()) == list(reference.keys())
+        assert manifest.metadata() == reference.metadata()
         for name in tensors:
-            torch.testing.assert_close(reader.get_tensor(name), reference.get_tensor(name))
-            assert reader.get_slice(name).get_dtype() == reference.get_slice(name).get_dtype()
-            assert reader.get_slice(name).get_shape() == reference.get_slice(name).get_shape()
-        torch.testing.assert_close(
-            reader.get_slice("block.0.weight")[1:3, 2:5], reference.get_slice("block.0.weight")[1:3, 2:5],
-        )
-
-
-def test_indexing_a_slice_views_the_mapped_tensor(sample) -> None:
-    path, tensors = sample
-    with MappedCheckpoint(path) as reader:
-        weight = tensors["block.0.weight"]
-        piece = reader.get_slice("block.0.weight")
-        torch.testing.assert_close(piece[1:3], weight[1:3])
-        torch.testing.assert_close(piece[..., 2], weight[..., 2])
-        torch.testing.assert_close(piece[0], weight[0])
-        assert file_slice(piece[1:3]) == file_slice(reader.get_tensor("block.0.weight"))
-
-
-@pytest.mark.skipif(not hasattr(os, "posix_fadvise"), reason="POSIX readahead advice")
-def test_reader_advises_sequential_readahead_like_torch_from_file(sample, monkeypatch) -> None:
-    path, _tensors = sample
-    calls: list[tuple[int, int, int]] = []
-    monkeypatch.setattr(os, "posix_fadvise", lambda fd, offset, length, advice: calls.append((offset, length, advice)))
-    MappedCheckpoint(path)
-    assert calls == [(0, path.stat().st_size, os.POSIX_FADV_SEQUENTIAL)]
-
-
-@pytest.mark.skipif(not hasattr(os, "posix_fadvise"), reason="POSIX readahead advice")
-def test_reader_ignores_rejected_readahead_advice(sample, monkeypatch) -> None:
-    path, tensors = sample
-
-    def refuse(fd: int, offset: int, length: int, advice: int) -> None:
-        raise OSError(errno.EINVAL, "advice not supported here")
-
-    monkeypatch.setattr(os, "posix_fadvise", refuse)
-    with MappedCheckpoint(path) as reader:
-        torch.testing.assert_close(reader.get_tensor("block.0.weight"), tensors["block.0.weight"])
+            entry = manifest[name]
+            assert isinstance(entry, FileTensor)
+            torch.testing.assert_close(entry.read_cpu(), reference.get_tensor(name))
+            assert _TAGS[entry.dtype] == reference.get_slice(name).get_dtype()
+            assert list(entry.shape) == reference.get_slice(name).get_shape()
 
 
 def test_no_metadata_reads_as_none(tmp_path: Path) -> None:
     path = tmp_path / "bare.safetensors"
     _write(path, {"w": torch.ones(2)})
-    assert MappedCheckpoint(path).metadata() is None
-
-
-def test_tensors_are_views_into_a_read_only_mapping_with_their_own_storage(sample) -> None:
-    path, tensors = sample
-    reader = MappedCheckpoint(path)
-    weight = reader.get_tensor("block.0.weight")
-    bias = reader.get_tensor("block.0.bias")
-    assert not weight.untyped_storage().resizable()
-    assert weight.untyped_storage().nbytes() == weight.numel() * weight.element_size()
-    assert bias.untyped_storage().data_ptr() != weight.untyped_storage().data_ptr()
-    # Two reads of one tensor map the same bytes.
-    assert reader.get_tensor("block.0.weight").data_ptr() == weight.data_ptr()
-
-
-def test_provenance_names_the_open_file_and_exact_byte_range(sample) -> None:
-    path, tensors = sample
-    data = path.read_bytes()
-    reader = MappedCheckpoint(path)
-    weight = reader.get_tensor("block.0.weight")
-    piece = file_slice(weight)
-    assert piece is not None
-    assert piece.length == weight.numel() * weight.element_size()
-    assert data[piece.offset:piece.offset + piece.length] == _raw_bytes(weight)
-    piece.file.seek(piece.offset)
-    assert piece.file.read(piece.length) == data[piece.offset:piece.offset + piece.length]
-    # A view shares its base's storage and so its slice; other storage has none.
-    assert file_slice(weight[1:3]) is piece
-    assert file_slice(torch.ones(4)) is None
-    assert file_slice(reader.get_tensor("block.1.empty")) is None
-
-
-def test_tensors_and_provenance_outlive_the_reader_and_die_with_the_last_tensor(sample) -> None:
-    path, tensors = sample
-    with MappedCheckpoint(path) as reader:
-        weight = reader.get_tensor("block.0.weight")
-        mapping_ref = weakref.ref(reader._mapping)
-        file_ref = weakref.ref(mapping_ref().file)
-    del reader
-    gc.collect()
-    assert mapping_ref() is not None
-    assert file_ref() is not None and not file_ref().closed
-    torch.testing.assert_close(weight, tensors["block.0.weight"])
-    assert file_slice(weight) is not None
-    pointer = weight.untyped_storage().data_ptr()
-    del weight
-    gc.collect()
-    assert mapping_ref() is None
-    assert file_ref() is None
-    assert pointer not in _mapped_file._provenance
-
-
-def test_closed_reader_refuses_new_tensors_but_keeps_existing_ones(sample) -> None:
-    path, tensors = sample
-    reader = MappedCheckpoint(path)
-    bias = reader.get_tensor("block.0.bias")
-    reader.close()
-    for name in ("block.0.weight", "block.1.empty"):
-        with pytest.raises(RuntimeError, match="is closed"):
-            reader.get_tensor(name)
-    torch.testing.assert_close(bias, tensors["block.0.bias"])
-    assert reader.get_slice("block.0.weight").get_shape() == [4, 6]
+    assert CheckpointManifest.open(path).metadata() is None
 
 
 _ENTRY = {"dtype": "F32", "shape": [2], "data_offsets": [0, 8]}
@@ -243,7 +127,7 @@ def test_malformed_headers_are_rejected_before_any_tensor_exists(tmp_path: Path,
     path = tmp_path / "bad.safetensors"
     _write_raw(path, header, data)
     with pytest.raises(CheckpointError, match=message):
-        MappedCheckpoint(path)
+        CheckpointManifest.open(path)
 
 
 def test_duplicate_keys_truncation_and_bad_length_are_rejected(tmp_path: Path) -> None:
@@ -252,16 +136,16 @@ def test_duplicate_keys_truncation_and_bad_length_are_rejected(tmp_path: Path) -
     encoded = b"{" + entry + b", " + entry + b"}"
     path.write_bytes(struct.pack("<Q", len(encoded)) + encoded + b"\0" * 4)
     with pytest.raises(CheckpointError, match="duplicate header key 'w'"):
-        MappedCheckpoint(path)
+        CheckpointManifest.open(path)
     path.write_bytes(b"\0\0\0")
     with pytest.raises(CheckpointError, match="shorter than its 8-byte header length"):
-        MappedCheckpoint(path)
+        CheckpointManifest.open(path)
     path.write_bytes(struct.pack("<Q", 1 << 40) + b"{}")
     with pytest.raises(CheckpointError, match="exceeds the file"):
-        MappedCheckpoint(path)
+        CheckpointManifest.open(path)
     path.write_bytes(struct.pack("<Q", 2) + b"{]")
     with pytest.raises(CheckpointError, match="not valid JSON"):
-        MappedCheckpoint(path)
+        CheckpointManifest.open(path)
 
 
 def test_empty_tensor_at_a_shared_offset_is_valid_in_either_header_order(tmp_path: Path) -> None:
@@ -272,9 +156,9 @@ def test_empty_tensor_at_a_shared_offset_is_valid_in_either_header_order(tmp_pat
         }
         path = tmp_path / f"{'-'.join(order)}.safetensors"
         _write_raw(path, {name: entries[name] for name in order}, b"\0" * 8)
-        reader = MappedCheckpoint(path)
-        assert reader.get_tensor("e").shape == (0,)
-        assert reader.get_tensor("w").shape == (2,)
+        manifest = CheckpointManifest.open(path)
+        assert manifest["e"].shape == (0,)
+        assert manifest["w"].shape == (2,)
 
 
 def test_header_must_be_strict_utf8_starting_at_the_brace(tmp_path: Path) -> None:
@@ -289,7 +173,7 @@ def test_header_must_be_strict_utf8_starting_at_the_brace(tmp_path: Path) -> Non
     ):
         path.write_bytes(struct.pack("<Q", len(raw)) + raw)
         with pytest.raises(CheckpointError, match=message):
-            MappedCheckpoint(path)
+            CheckpointManifest.open(path)
     assert checkpoint_module._HEADER_LIMIT == 100_000_000
 
 
@@ -297,13 +181,13 @@ def test_scalars_and_empty_tensors(tmp_path: Path) -> None:
     path = tmp_path / "edge.safetensors"
     tensors = {"scalar": torch.tensor(3.0, dtype=torch.float64), "empty": torch.empty(0, dtype=torch.int64)}
     _write(path, tensors)
-    reader = MappedCheckpoint(path)
-    scalar = reader.get_tensor("scalar")
-    assert scalar.shape == () and scalar.item() == 3.0
-    assert file_slice(scalar) is not None and file_slice(scalar).length == 8
-    empty = reader.get_tensor("empty")
-    assert empty.shape == (0,) and empty.dtype == torch.int64
-    assert reader.get_slice("empty").get_shape() == [0]
+    manifest = CheckpointManifest.open(path)
+    scalar = manifest["scalar"]
+    assert isinstance(scalar, FileTensor)
+    assert scalar.shape == () and scalar.nbytes == 8 and scalar.read_cpu().item() == 3.0
+    empty = manifest["empty"]
+    assert isinstance(empty, FileTensor)
+    assert empty.shape == (0,) and empty.dtype == torch.int64 and empty.nbytes == 0
 
 
 def test_every_supported_dtype_round_trips(tmp_path: Path) -> None:
@@ -319,41 +203,15 @@ def test_every_supported_dtype_round_trips(tmp_path: Path) -> None:
             tensors[tag] = base.to(dtype)
     assert "F8_E8M0" in tensors
     _write(path, tensors)
-    reader = MappedCheckpoint(path)
+    manifest = CheckpointManifest.open(path)
     for tag, expected in tensors.items():
-        actual = reader.get_tensor(tag)
+        actual = manifest[tag].read_cpu()
         assert actual.dtype == expected.dtype
         assert _raw_bytes(actual) == _raw_bytes(expected)
 
 
-def test_collecting_a_mapping_inside_the_lock_does_not_deadlock(tmp_path: Path) -> None:
-    """A finalizer runs wherever the collector fires, including under the provenance lock.
-
-    ``get_tensor`` allocates while holding that lock, and any such allocation can
-    trigger a cycle collection that drops the last reference to another mapping.
-    A non-reentrant lock deadlocks the collecting thread against itself.
-    """
-    path = tmp_path / "collected.safetensors"
-    _write(path, {"t": torch.arange(8, dtype=torch.float32)})
-
-    def strand_a_mapping() -> None:
-        reader = MappedCheckpoint(path)
-        reader.get_tensor("t")
-        cycle: dict[str, object] = {}
-        cycle["self"] = cycle  # reachable only as a cycle, so only gc.collect() frees it
-        cycle["reader"] = reader
-
-    gc.disable()
-    try:
-        strand_a_mapping()
-        with _mapped_file._lock:
-            gc.collect()
-    finally:
-        gc.enable()
-
-
 # ---------------------------------------------------------------------------
-# CheckpointManifest (PR 1 handle-free raw manifest)
+# CheckpointManifest (handle-free raw manifest)
 # ---------------------------------------------------------------------------
 
 
@@ -364,7 +222,7 @@ def _write_index(path: Path, weight_map: dict[str, str], *, extra: dict[str, obj
     path.write_text(json.dumps(payload), encoding="utf-8")
 
 
-def test_pr1_public_exports_include_manifest_and_legacy_symbols() -> None:
+def test_public_exports_include_manifest_and_exclude_legacy_mmap_symbols() -> None:
     top_all = set(piper_offload.__all__)
     assert {
         "CheckpointError",
@@ -373,16 +231,19 @@ def test_pr1_public_exports_include_manifest_and_legacy_symbols() -> None:
         "FileSlice",
         "FileTensor",
         "GgufEntry",
-        "MappedCheckpoint",
-        "file_slice",
     } <= top_all
+    assert "MappedCheckpoint" not in top_all
+    assert "file_slice" not in top_all
+    assert not hasattr(piper_offload, "MappedCheckpoint")
+    assert not hasattr(piper_offload, "file_slice")
+    assert "MappedCheckpoint" not in checkpoint_module.__all__
+    assert "TensorSlice" not in checkpoint_module.__all__
+    assert "file_slice" not in checkpoint_module.__all__
     assert piper_offload.CheckpointManifest is CheckpointManifest
     assert piper_offload.FileRef is FileRef
     assert piper_offload.FileSlice is FileSlice
     assert piper_offload.FileTensor is FileTensor
     assert piper_offload.GgufEntry is GgufEntry
-    assert piper_offload.MappedCheckpoint is MappedCheckpoint
-    assert "TensorSlice" in checkpoint_module.__all__
 
 
 def test_manifest_single_safetensors_mapping_metadata_and_reads(sample) -> None:

@@ -13,12 +13,12 @@ import piper_offload._parameter_update as parameter_update_impl
 from piper_offload import (
     Adapter,
     BlockCompileConfig,
-    MappedCheckpoint,
-    ModelOffloader,
+    CheckpointManifest,
+    FileTensor,
+    ModelStore,
     OffloadConfig,
     ParameterDelta,
     ParameterValue,
-    file_slice,
     host_pin_manager,
     merge_adapter,
 )
@@ -247,7 +247,7 @@ def test_quantized_broadcast_requires_explicit_capability(kind):
 
 
 @CUDA
-def test_prepared_local_sources_reuse_mapped_views(tmp_path, monkeypatch):
+def test_prepared_local_sources_reuse_host_views(tmp_path, monkeypatch):
     # A local region with both a row offset and noncontiguous column slices.
     class LocalAdapter(RegularAdapter):
         @staticmethod
@@ -267,9 +267,9 @@ def test_prepared_local_sources_reuse_mapped_views(tmp_path, monkeypatch):
     }
     path = tmp_path / "delta.safetensors"
     _write_safetensors(Path(path), sources)
-    with MappedCheckpoint(path) as checkpoint:
-        mapped = {name: checkpoint.get_tensor(name) for name in sources}
-    delta = ParameterDelta.from_tensors(**mapped)
+    manifest = CheckpointManifest.open(path)
+    loaded = {name: manifest[name].read_cpu() for name in sources}
+    delta = ParameterDelta.from_tensors(**loaded)
     transform = build_parameter_transform(
         [delta.scaled(0.25)],
         source_scale=1.0,
@@ -288,8 +288,7 @@ def test_prepared_local_sources_reuse_mapped_views(tmp_path, monkeypatch):
         (plan.factors[0].a, "a"),
         (plan.factors[0].b, "b"),
     ):
-        assert view.untyped_storage().data_ptr() == mapped[name].untyped_storage().data_ptr()
-        assert file_slice(view) is not None
+        assert view.untyped_storage().data_ptr() == loaded[name].untyped_storage().data_ptr()
 
     def unexpected_localization(*_args, **_kwargs):
         raise AssertionError("application repeated source localization")
@@ -304,7 +303,7 @@ def test_prepared_local_sources_reuse_mapped_views(tmp_path, monkeypatch):
                 torch.testing.assert_close(target.cpu(), merge_count * expected_update)
         finally:
             torch.cuda.synchronize()
-    for name, source in mapped.items():
+    for name, source in loaded.items():
         torch.testing.assert_close(source, sources[name], rtol=0, atol=0)
 
 
@@ -331,17 +330,17 @@ class _StackedModel(nn.Module):
         return x
 
 
-def _assert_mapped_delta_sources(adapter, sources):
-    pointers = {tensor.data_ptr() for tensor in sources.values()}
+def _assert_file_delta_sources(adapter, sources):
+    expected_slices = {ft.slice for ft in sources.values()}
     for delta in adapter.targets.values():
         assert isinstance(delta, ParameterDelta)
         backings = [] if delta.lora is None else [delta.lora.a, delta.lora.b]
         if delta.dense is not None:
             backings.append(delta.dense)
         for backing in backings:
-            tensor = backing.make_cpu_param()
-            assert file_slice(tensor) is not None
-            assert tensor.data_ptr() in pointers
+            (ft,) = backing.storage_tensors()
+            assert isinstance(ft, FileTensor)
+            assert ft.slice in expected_slices
 
 
 @CUDA
@@ -353,11 +352,11 @@ def _assert_mapped_delta_sources(adapter, sources):
         (None, True),
     ],
 )
-def test_broadcast_activation_restores_mapped_model_and_sources(
+def test_broadcast_activation_restores_file_model_and_sources(
     tmp_path, vram_budget_bytes, compiled
 ):
-    model = _StackedModel()
-    base = {name: tensor.clone() for name, tensor in model.state_dict().items()}
+    ref = _StackedModel()
+    base = {name: tensor.clone() for name, tensor in ref.state_dict().items()}
     prefixes = ["head", "blocks.0", "blocks.1", "blocks.2"]
     lora_prefixes = prefixes[:-1]
     dense_prefixes = ["head", "blocks.1", "blocks.2"]
@@ -371,31 +370,34 @@ def test_broadcast_activation_restores_mapped_model_and_sources(
     }
     path = tmp_path / "model-and-adapter.safetensors"
     _write_safetensors(Path(path), base | sources)
-    with MappedCheckpoint(path) as checkpoint:
-        mapped = {name: checkpoint.get_tensor(name) for name in base | sources}
-    model.load_state_dict({name: mapped[name] for name in base}, assign=True)
-    first = Adapter.from_state_dict({
+    original_bytes = path.read_bytes()
+    manifest = CheckpointManifest.open(path)
+    entries = {name: manifest[name] for name in base | sources}
+    with torch.device("meta"):
+        model = _StackedModel()
+    store = ModelStore.from_entries({name: entries[name] for name in base})
+    first = Adapter.from_entries({
         key: value
         for prefix in lora_prefixes
         for key, value in (
-            (f"{prefix}.lora_A.weight", mapped["a"]),
-            (f"{prefix}.lora_B.weight", mapped["b"]),
+            (f"{prefix}.lora_A.weight", entries["a"]),
+            (f"{prefix}.lora_B.weight", entries["b"]),
         )
     })
-    second = Adapter.from_state_dict({
+    second = Adapter.from_entries({
         key: value
         for prefix in dense_prefixes
         for key, value in (
-            (f"{prefix}.delta.weight", mapped["weight_delta"]),
-            (f"{prefix}.delta.bias", mapped["bias_delta"]),
+            (f"{prefix}.delta.weight", entries["weight_delta"]),
+            (f"{prefix}.delta.bias", entries["bias_delta"]),
         )
     } | {
-        "blocks.0.lora_A.weight": mapped["second_a"],
-        "blocks.0.lora_B.weight": mapped["second_b"],
+        "blocks.0.lora_A.weight": entries["second_a"],
+        "blocks.0.lora_B.weight": entries["second_b"],
     })
-    _assert_mapped_delta_sources(first, {name: mapped[name] for name in sources})
-    _assert_mapped_delta_sources(second, {name: mapped[name] for name in sources})
-    offloader = ModelOffloader.from_module(
+    _assert_file_delta_sources(first, {name: entries[name] for name in sources})
+    _assert_file_delta_sources(second, {name: entries[name] for name in sources})
+    offloader = store.bind(
         model,
         OffloadConfig(
             offload_paths=("blocks",),
@@ -429,9 +431,9 @@ def test_broadcast_activation_restores_mapped_model_and_sources(
             for _ in range(2):
                 torch.testing.assert_close(model(x.cuda()).cpu(), expected, rtol=2e-5, atol=2e-5)
 
-        for name, tensor in model.state_dict().items():
-            torch.testing.assert_close(tensor, base[name], rtol=0, atol=0)
-            assert tensor.data_ptr() == mapped[name].data_ptr()
-        for name, tensor in mapped.items():
-            assert file_slice(tensor) is not None
-            torch.testing.assert_close(tensor, (base | sources)[name], rtol=0, atol=0)
+        for name, param in model.named_parameters():
+            assert param.is_meta
+        for name, ft in entries.items():
+            assert isinstance(ft, FileTensor)
+            torch.testing.assert_close(ft.read_cpu(), (base | sources)[name], rtol=0, atol=0)
+    assert path.read_bytes() == original_bytes

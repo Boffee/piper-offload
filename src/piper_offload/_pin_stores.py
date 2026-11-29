@@ -24,8 +24,8 @@ from .file_tensor import FileRef, FileSlice, FileTensor
 from .host_arena import ArenaAllocation, HostSlabArena
 
 type HostSource = torch.Tensor | FileTensor
-type FileKey = int | tuple[FileRef, int, int]
-type EntryKey = FileKey
+type FileKey = tuple[FileRef, int, int]
+type EntryKey = int | FileKey
 
 logger = logging.getLogger(__name__)
 
@@ -97,12 +97,10 @@ def _file_range_key(tensor: FileTensor) -> tuple[FileRef, int, int]:
     return (tensor.file_ref, tensor.slice.offset, tensor.slice.length)
 
 
-def _alloc_view_for_source(alloc: ArenaAllocation, source: HostSource) -> torch.Tensor:
-    if isinstance(source, FileTensor):
-        with torch.inference_mode(False):
-            template = torch.empty(source.shape, dtype=source.dtype, device="meta")
-        return alloc.tensor_view(template)
-    return alloc.tensor_view(source)
+def _alloc_view_for_source(alloc: ArenaAllocation, source: FileTensor) -> torch.Tensor:
+    with torch.inference_mode(False):
+        template = torch.empty(source.shape, dtype=source.dtype, device="meta")
+    return alloc.tensor_view(template)
 
 
 class Tier(Enum):
@@ -141,7 +139,6 @@ class _FileEntry:
     size: int
     tier: Tier
     alloc: ArenaAllocation
-    storage: torch.UntypedStorage | None = None
     leases: int = 0
     pin_leases: int = 0
     drop_on_idle: bool = False
@@ -159,7 +156,6 @@ class _PreparedFileCopy:
 
     key: FileKey
     size: int
-    storage: torch.UntypedStorage | None
     source: FileSlice
     alloc: ArenaAllocation
     tensors: list[HostSource]
@@ -271,17 +267,11 @@ class _FileCache:
             slab_bytes=slab_bytes,
         )
 
-    def validate_size(self, key: FileKey, size: int) -> None:
-        entry = self.entries.get(key)
-        if entry is not None and entry.size != size:
-            raise ValueError("Overlapping host storage ranges must use views of one storage")
-
     def commit_entry_locked(
         self,
         key: FileKey,
         size: int,
         alloc: ArenaAllocation,
-        storage: torch.UntypedStorage | None,
         *,
         tier: Tier = Tier.PINNED,
     ) -> _FileEntry:
@@ -290,7 +280,6 @@ class _FileCache:
             size=size,
             tier=tier,
             alloc=alloc,
-            storage=storage,
         )
         self.entries[key] = entry
         if tier is Tier.PINNED:
@@ -318,7 +307,6 @@ class _FileCache:
             self.pinned_count -= 1
         else:
             self.private_count -= 1
-        entry.storage = None
         return entry.alloc
 
     def demote_to_private_alloc(

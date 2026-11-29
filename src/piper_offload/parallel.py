@@ -115,7 +115,6 @@ from ._parallel_collectives import (
     validate_reduction_tensors,
     validate_single_collective_shape,
     validate_tensors,
-    validate_writable,
 )
 from ._sequential_runtime import (
     StartupGate,
@@ -574,8 +573,6 @@ class _ParallelProcessGroup(dist.ProcessGroup):
         options = opts if opts is not None else dist.AllreduceOptions()
         tensor = single_tensor(tensors)
         validate_reduction_tensors([tensor], self._device, options.reduceOp)
-        if self.size() > 1:
-            validate_writable([tensor])
         return self._submit(
             CollectiveCall(op="allreduce", rank=self.rank(), tensors=(tensor,)),
             [tensor],
@@ -592,8 +589,6 @@ class _ParallelProcessGroup(dist.ProcessGroup):
             raise ValueError("piper_parallel allreduce_coalesced requires a non-empty tensor list")
         validate_reduction_tensors(tensors, self._device, options.reduceOp)
         validate_disjoint(tensors, "piper_parallel allreduce_coalesced tensors must not overlap")
-        if self.size() > 1:
-            validate_writable(tensors)
         items = list(tensors)
         return self._submit(
             CollectiveCall(op="allreduce", rank=self.rank(), tensors=tuple(items)),
@@ -612,8 +607,6 @@ class _ParallelProcessGroup(dist.ProcessGroup):
         self._validate_rank_arg(options.rootRank, "root")
         if options.rootTensor != 0:
             raise ValueError("piper_parallel broadcast requires rootTensor=0")
-        if self.rank() != options.rootRank:
-            validate_writable([tensor])
         return self._submit(
             CollectiveCall(op="broadcast", rank=self.rank(), tensors=(tensor,), root=options.rootRank),
             [tensor],
@@ -646,10 +639,6 @@ class _ParallelProcessGroup(dist.ProcessGroup):
                 sources,
                 "piper_parallel scatter output must not overlap inputs except its exact root slice",
             )
-            if output.data_ptr() != sources[options.rootRank].data_ptr():
-                validate_writable([output])
-        else:
-            validate_writable([output])
         grouped = (tuple(sources),) if sources else ()
         return self._submit(
             CollectiveCall(
@@ -684,13 +673,6 @@ class _ParallelProcessGroup(dist.ProcessGroup):
             source,
             destinations,
             "piper_parallel all-gather input may overlap only its exact local output slice",
-        )
-        validate_writable(
-            [
-                out
-                for r, out in enumerate(destinations)
-                if not (r == self.rank() and out.data_ptr() == source.data_ptr())
-            ],
         )
         return self._submit(
             CollectiveCall(
@@ -732,7 +714,6 @@ class _ParallelProcessGroup(dist.ProcessGroup):
         validate_tensors([*input_list, *output_lists], self._device)
         validate_batched_outputs(output_lists, input_list)
         destinations: list[tuple[torch.Tensor, ...]] = []
-        writable: list[torch.Tensor] = []
         for output, source in zip(output_lists, input_list, strict=True):
             validate_single_collective_shape(output, source, self.size())
             views = tuple(_flat_1d(output).view(self.size(), *source.shape).unbind(0))
@@ -742,11 +723,7 @@ class _ParallelProcessGroup(dist.ProcessGroup):
                 views,
                 "piper_parallel all-gather input may overlap only its exact local output slice",
             )
-            writable.extend(
-                v for r, v in enumerate(views) if not (r == self.rank() and v.data_ptr() == source.data_ptr())
-            )
             destinations.append(views)
-        validate_writable(writable)
         return self._submit(
             CollectiveCall(
                 op="allgather",
@@ -786,8 +763,6 @@ class _ParallelProcessGroup(dist.ProcessGroup):
             sources,
             "piper_parallel reduce-scatter output may overlap only its exact local input slice",
         )
-        if not (self.size() == 1 and output.data_ptr() == sources[0].data_ptr()):
-            validate_writable([output])
         return self._submit(
             CollectiveCall(
                 op="reduce_scatter",
@@ -827,7 +802,6 @@ class _ParallelProcessGroup(dist.ProcessGroup):
         validate_reduction_tensors([*output_tensors, *input_tensors], self._device, options.reduceOp)
         validate_batched_outputs(output_tensors, input_tensors)
         sources_list: list[tuple[torch.Tensor, ...]] = []
-        writable: list[torch.Tensor] = []
         for output, source in zip(output_tensors, input_tensors, strict=True):
             validate_single_collective_shape(source, output, self.size())
             views = tuple(_flat_1d(source).view(self.size(), *output.shape).unbind(0))
@@ -837,10 +811,7 @@ class _ParallelProcessGroup(dist.ProcessGroup):
                 views,
                 "piper_parallel reduce-scatter output may overlap only its exact local input slice",
             )
-            if not (self.size() == 1 and output.data_ptr() == views[0].data_ptr()):
-                writable.append(output)
             sources_list.append(views)
-        validate_writable(writable)
         return self._submit(
             CollectiveCall(
                 op="reduce_scatter",
@@ -877,13 +848,6 @@ class _ParallelProcessGroup(dist.ProcessGroup):
             raise ValueError("piper_parallel all-to-all requires one dtype across all input and output tensors")
         validate_disjoint(outputs, "piper_parallel all-to-all outputs must not overlap")
         validate_alltoall_aliases(self.rank(), outputs, sources)
-        validate_writable(
-            [
-                out
-                for r, out in enumerate(outputs)
-                if not (r == self.rank() and out.data_ptr() == sources[r].data_ptr())
-            ],
-        )
         return self._submit(
             CollectiveCall(
                 op="alltoall",
@@ -916,13 +880,6 @@ class _ParallelProcessGroup(dist.ProcessGroup):
         out_views = tuple(output.split(out_splits, dim=0))
         in_views = tuple(input.split(in_splits, dim=0))
         validate_alltoall_aliases(self.rank(), out_views, in_views)
-        validate_writable(
-            [
-                out
-                for r, out in enumerate(out_views)
-                if not (r == self.rank() and out.data_ptr() == in_views[r].data_ptr())
-            ],
-        )
         return self._submit(
             CollectiveCall(
                 op="alltoall_single",

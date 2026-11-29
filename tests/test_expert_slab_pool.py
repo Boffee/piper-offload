@@ -22,11 +22,11 @@ import piper_offload.checkpoint as checkpoint_module
 import piper_offload.file_tensor as file_tensor_module
 from piper_offload import (
     ArenaCapacityError,
+    CheckpointManifest,
     DeviceTransferContext,
     ExpertPoolStats,
     ExpertSlabPool,
     ExpertWave,
-    MappedCheckpoint,
     PinManager,
     SlotSchema,
     Uint8DualArena,
@@ -816,7 +816,7 @@ def test_concurrent_close_serialization() -> None:
         assert close_errors == []
 
 
-def test_mapped_checkpoint_host_inputs_cpu_and_cleanup(tmp_path: Path) -> None:
+def test_file_tensor_host_inputs_cpu_and_cleanup(tmp_path: Path) -> None:
     ckpt_path = tmp_path / "experts.safetensors"
     up0 = torch.randint(0, 256, (192,), dtype=torch.uint8)
     down0 = torch.randint(0, 256, (128,), dtype=torch.uint8)
@@ -824,20 +824,19 @@ def test_mapped_checkpoint_host_inputs_cpu_and_cleanup(tmp_path: Path) -> None:
     _write_safetensors(ckpt_path, {"e0.up": up0, "e0.down": down0, "e0.scale": scale0})
 
     schema = SlotSchema({"up": 256, "down": 128}, {"scale": (torch.float32, (4,))})
-    with MappedCheckpoint(ckpt_path) as ckpt:
-        e0_mapped = {
-            "up": ckpt.get_tensor("e0.up"),
-            "down": ckpt.get_tensor("e0.down"),
-            "scale": ckpt.get_tensor("e0.scale"),
-        }
-        assert not e0_mapped["up"].untyped_storage().resizable()
-        with (
-            Uint8DualArena(2048, device="cpu", alignment=256) as arena,
-            ExpertSlabPool(arena, schema, max_slots=2) as pool,
-        ):
-            pool.register_group("mapped", [e0_mapped])
-            with pool.waves("mapped", [0]) as waves:
-                _assert_wave_contents(next(waves), [{"up": up0, "down": down0, "scale": scale0}])
+    manifest = CheckpointManifest.open(ckpt_path)
+    e0_file = {
+        "up": manifest["e0.up"],
+        "down": manifest["e0.down"],
+        "scale": manifest["e0.scale"],
+    }
+    with (
+        Uint8DualArena(2048, device="cpu", alignment=256) as arena,
+        ExpertSlabPool(arena, schema, max_slots=2) as pool,
+    ):
+        pool.register_group("file", [e0_file])
+        with pool.waves("file", [0]) as waves:
+            _assert_wave_contents(next(waves), [{"up": up0, "down": down0, "scale": scale0}])
 
 
 @CUDA
@@ -859,7 +858,7 @@ def test_cuda_rejects_device_mismatch_on_cpu_pool() -> None:
 
 
 @CUDA
-def test_cuda_mapped_checkpoint_bypass_and_decode_pinning(tmp_path: Path) -> None:
+def test_cuda_file_tensor_bypass_and_decode_pinning(tmp_path: Path) -> None:
     ckpt_path = tmp_path / "cuda_experts.safetensors"
     t0 = _make_synthetic_expert(0, up_bytes=200, down_bytes=128, scale_len=4)
     t1 = _make_synthetic_expert(1, up_bytes=256, down_bytes=128, scale_len=4)
@@ -873,39 +872,39 @@ def test_cuda_mapped_checkpoint_bypass_and_decode_pinning(tmp_path: Path) -> Non
     schema = SlotSchema({"up": 256, "down": 128}, {"scale": (torch.float32, (4,))})
     pin_mgr = PinManager(max_pinned_bytes=64 * 1024 * 1024, max_private_bytes=0)
     try:
-        with MappedCheckpoint(ckpt_path) as ckpt:
-            experts = [
-                {
-                    "up": ckpt.get_tensor("e0.up"),
-                    "down": ckpt.get_tensor("e0.down"),
-                    "scale": ckpt.get_tensor("e0.scale"),
-                },
-                {
-                    "up": ckpt.get_tensor("e1.up"),
-                    "down": ckpt.get_tensor("e1.down"),
-                    "scale": ckpt.get_tensor("e1.scale"),
-                },
-            ]
-            with (
-                DeviceTransferContext("cuda") as ctx,
-                Uint8DualArena(4096, device="cuda", alignment=256) as arena,
-                ExpertSlabPool(arena, schema, max_slots=2, transfer_context=ctx, pin_manager=pin_mgr) as pool,
-            ):
-                pool.register_group("mapped", experts)
-                out_scale = torch.empty((2, 4), dtype=torch.float32, device="cuda")
-                work_stream = torch.cuda.Stream()
-                with torch.cuda.stream(work_stream), pool.waves("mapped", [0], bypass=True) as waves:
-                    w = next(waves)
-                    out_scale[0].copy_(w.side_views["scale"].index_select(0, w.expert_to_slot[0:1])[0])
-                assert pin_mgr.stats.registrations == 0
-                with torch.cuda.stream(work_stream), pool.waves("mapped", [1], bypass=False) as waves:
-                    w = next(waves)
-                    out_scale[1].copy_(w.side_views["scale"].index_select(0, w.expert_to_slot[1:2])[0])
-                assert pin_mgr.stats.registrations > 0
-                work_stream.synchronize()
-                torch.testing.assert_close(out_scale[0].cpu(), t0["scale"])
-                torch.testing.assert_close(out_scale[1].cpu(), t1["scale"])
-            assert pin_mgr.stats.active_leases == 0
+        manifest = CheckpointManifest.open(ckpt_path)
+        experts = [
+            {
+                "up": manifest["e0.up"],
+                "down": manifest["e0.down"],
+                "scale": manifest["e0.scale"],
+            },
+            {
+                "up": manifest["e1.up"],
+                "down": manifest["e1.down"],
+                "scale": manifest["e1.scale"],
+            },
+        ]
+        with (
+            DeviceTransferContext("cuda") as ctx,
+            Uint8DualArena(4096, device="cuda", alignment=256) as arena,
+            ExpertSlabPool(arena, schema, max_slots=2, transfer_context=ctx, pin_manager=pin_mgr) as pool,
+        ):
+            pool.register_group("file", experts)
+            out_scale = torch.empty((2, 4), dtype=torch.float32, device="cuda")
+            work_stream = torch.cuda.Stream()
+            with torch.cuda.stream(work_stream), pool.waves("file", [0], bypass=True) as waves:
+                w = next(waves)
+                out_scale[0].copy_(w.side_views["scale"].index_select(0, w.expert_to_slot[0:1])[0])
+            assert pin_mgr.stats.registrations == 0
+            with torch.cuda.stream(work_stream), pool.waves("file", [1], bypass=False) as waves:
+                w = next(waves)
+                out_scale[1].copy_(w.side_views["scale"].index_select(0, w.expert_to_slot[1:2])[0])
+            assert pin_mgr.stats.registrations > 0
+            work_stream.synchronize()
+            torch.testing.assert_close(out_scale[0].cpu(), t0["scale"])
+            torch.testing.assert_close(out_scale[1].cpu(), t1["scale"])
+        assert pin_mgr.stats.active_leases == 0
     finally:
         pin_mgr.clear()
 

@@ -77,7 +77,7 @@ Keep latency and throughput measurements in [benchmarks](../benchmarks).
 |---|---|---|
 | Resource cache | Specs, stores, accounting, resource leases, eviction | [resource_cache.py](../src/piper_offload/resource_cache.py), [resource_specs.py](../src/piper_offload/resource_specs.py) |
 | Handle-free file tensors | Immutable `FileRef` fingerprints, `FileSlice` byte spans, contiguous `FileTensor` descriptors, and exact positional buffered reads | [file_tensor.py](../src/piper_offload/file_tensor.py) |
-| Checkpoint reader | Handle-free raw `CheckpointManifest` (single `.safetensors`, sharded `.json`, non-mmap `.gguf`), `GgufEntry`, and legacy read-only `MappedCheckpoint` | [checkpoint.py](../src/piper_offload/checkpoint.py) |
+| Checkpoint reader | Handle-free raw `CheckpointManifest` (single `.safetensors`, sharded `.json`, non-mmap `.gguf`) and `GgufEntry` | [checkpoint.py](../src/piper_offload/checkpoint.py) |
 | Model cache | Lease adapters and a model, then activate the model for a use | [model_cache.py](../src/piper_offload/model_cache.py) |
 | Model store and offload config | Capture flat frozen host backing once (`from_module` or handle-free `from_entries`), report `EntrySchema`, and configure/bind offload topologies | [model_store.py](../src/piper_offload/model_store.py), [entries.py](../src/piper_offload/entries.py), [offload_config.py](../src/piper_offload/offload_config.py) |
 | Model offloader | Coordinate shell ownership, activation, and dynamic VRAM controls | [model_offloader.py](../src/piper_offload/model_offloader.py) |

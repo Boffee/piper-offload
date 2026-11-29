@@ -3,13 +3,13 @@
 Reads raw checkpoint byte spans directly into aligned host destinations using
 ``O_DIRECT`` on Linux/POSIX and ``FILE_FLAG_NO_BUFFERING`` with Win32 handles
 on Windows, avoiding OS page-cache double caching and per-page faults.
-Filesystems or open-file topologies that refuse Direct I/O (such as ``tmpfs``,
-FUSE mounts, or unlinked/replaced files) fall back cleanly to buffered reads.
+Filesystems or open-file topologies that refuse Direct I/O (such as ``tmpfs``
+or FUSE mounts) fall back cleanly to buffered reads.
 
-For handle-free :class:`FileRef` sources, :class:`DirectFileReader` maintains
-a bounded idle-handle LRU (default 32 idle handles) keyed by :class:`FileRef`,
-bounding total open handles to ``max_idle_handles + active_reads`` and verifying
-``FileRef.verify_fd()`` on every open or reopen.
+:class:`DirectFileReader` maintains a bounded idle-handle LRU (default 32 idle
+handles) keyed by :class:`FileRef`, bounding total open handles to
+``max_idle_handles + active_reads`` and verifying ``FileRef.verify_fd()`` on
+every open or reopen.
 """
 
 from __future__ import annotations
@@ -23,7 +23,6 @@ import mmap
 import os
 import sys
 import threading
-import weakref
 from collections import OrderedDict
 from collections.abc import Callable, Iterator, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -31,7 +30,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import cache
 from pathlib import Path
-from typing import Any, Protocol, Self, cast
+from typing import Protocol, Self, cast
 
 from . import _host_memory as host_memory
 from ._host_region import _shutdown_executor, _validate_int, _validate_power_of_two
@@ -39,8 +38,6 @@ from .file_tensor import FileRef, FileSlice, _normalize_byte_view, read_file_sli
 
 if sys.platform == "win32":
     import msvcrt
-
-type FileSource = io.BufferedReader | FileRef
 
 DEFAULT_SECTOR_SIZE = 4096
 DEFAULT_CHUNK_BYTES = 16 * 1024 * 1024
@@ -126,22 +123,6 @@ def _buffer_pointer(view: memoryview) -> int:
     return ctypes.addressof(ctypes.c_char.from_buffer(view))
 
 
-def _same_open_file(
-    file: io.BufferedReader,
-    other_fd_or_path: int | str | bytes | os.PathLike[str] | os.PathLike[bytes],
-) -> bool:
-    orig_stat = os.fstat(file.fileno())
-    target_stat = (
-        os.fstat(other_fd_or_path)
-        if isinstance(other_fd_or_path, int)
-        else Path(os.fsdecode(other_fd_or_path)).stat()
-    )
-    if orig_stat.st_ino == 0 and target_stat.st_ino == 0:
-        # Filesystems/platforms without inode identifiers rely on the caller's open reader path.
-        return True
-    return (target_stat.st_dev, target_stat.st_ino) == (orig_stat.st_dev, orig_stat.st_ino)
-
-
 class _CloseGate:
     """One-way closing gate tracking active operations and draining before teardown."""
 
@@ -188,21 +169,15 @@ class _CloseGate:
         return True, interrupt
 
 
-class _PoolClosedError(RuntimeError):
-    """Raised when checking out from a drained/closed resource pool."""
-
-
 class _ResourcePool[T]:
     """Bounded checkout/return pool closing idle items on drain and active items on checkin."""
 
     def __init__(
         self,
-        factory: Callable[[], T] | None,
         destroy: Callable[[T], None],
         *,
         max_idle: int = 8,
     ) -> None:
-        self._factory = factory
         self._destroy = destroy
         self._max_idle = max_idle
         self._lock = threading.Lock()
@@ -213,48 +188,37 @@ class _ResourcePool[T]:
         with contextlib.suppress(OSError, BufferError):
             self._destroy(item)
 
-    def seed(self, item: T) -> None:
-        destroy_now = False
-        with self._lock:
-            if self._closed or len(self._idle) >= self._max_idle:
-                destroy_now = True
-            else:
-                self._idle.append(item)
-        if destroy_now:
-            self._safe_destroy(item)
-
     def checkout(
         self,
-        accept: Callable[[T], bool] | None = None,
-        create: Callable[[], T] | None = None,
+        *,
+        accept: Callable[[T], bool],
+        create: Callable[[], T],
     ) -> T:
         evict: T | None = None
         with self._lock:
             if self._closed:
-                raise _PoolClosedError("Resource pool is closed.")
+                raise RuntimeError("Resource pool is closed.")
             for idx in range(len(self._idle) - 1, -1, -1):
                 candidate = self._idle[idx]
-                if accept is None or accept(candidate):
+                if accept(candidate):
                     return self._idle.pop(idx)
-            if self._idle and (accept is not None or len(self._idle) >= self._max_idle):
+            if self._idle:
                 evict = self._idle.pop(0)
         if evict is not None:
             self._safe_destroy(evict)
 
-        maker = self._factory if create is None else create
-        assert maker is not None
-        item = maker()
+        item = create()
         with self._lock:
             closed = self._closed
         if closed:
             self._safe_destroy(item)
-            raise _PoolClosedError("Resource pool is closed.")
+            raise RuntimeError("Resource pool is closed.")
         return item
 
-    def checkin(self, item: T, *, retire: bool = False) -> None:
+    def checkin(self, item: T) -> None:
         destroy_now = False
         with self._lock:
-            if retire or self._closed or len(self._idle) >= self._max_idle:
+            if self._closed or len(self._idle) >= self._max_idle:
                 destroy_now = True
             else:
                 self._idle.append(item)
@@ -400,111 +364,6 @@ class _ManagedFileHandle:
         self._backend.close()
 
 
-class _PosixBackend:
-    """POSIX positional ``preadv`` backend preferring ``O_DIRECT`` with buffered fallback."""
-
-    def __init__(self, file: io.BufferedReader, *, direct_io: bool) -> None:
-        self._file_ref = weakref.ref(file)
-        self._sector_size = DEFAULT_SECTOR_SIZE
-        self._lock = threading.Lock()
-        self._direct_fd: int | None = None
-        self._retired_fds: list[int] = []
-        self._closed = False
-
-        raw_name = getattr(file, "name", None)
-        if direct_io and _O_DIRECT and isinstance(raw_name, (str, bytes, os.PathLike)):
-            try:
-                opened = os.open(raw_name, os.O_RDONLY | _O_DIRECT | _O_NONBLOCK | _O_CLOEXEC)
-            except OSError:
-                opened = None
-            if opened is not None:
-                try:
-                    if _same_open_file(file, opened):
-                        self._direct_fd = opened
-                    else:
-                        os.close(opened)
-                except BaseException:
-                    with contextlib.suppress(OSError):
-                        os.close(opened)
-                    raise
-
-    def _require_file(self) -> io.BufferedReader:
-        file = self._file_ref()
-        if file is None:
-            raise RuntimeError("Backing file has been closed or garbage-collected.")
-        return file
-
-    @property
-    def is_direct(self) -> bool:
-        with self._lock:
-            return self._direct_fd is not None
-
-    @property
-    def sector_size(self) -> int:
-        return self._sector_size
-
-    def disable_direct(self) -> None:
-        with self._lock:
-            if self._direct_fd is not None:
-                self._retired_fds.append(self._direct_fd)
-                self._direct_fd = None
-
-    def file_size(self) -> int | None:
-        file = self._file_ref()
-        if file is None:
-            return None
-        try:
-            return os.fstat(file.fileno()).st_size
-        except (OSError, ValueError):
-            return None
-
-    def read_direct_chunk(self, target: memoryview, offset: int) -> int:
-        with self._lock:
-            if self._closed:
-                raise RuntimeError("DirectFileReader handle is closed.")
-            fd = self._direct_fd
-        if fd is None:
-            raise _DowngradeDirectError
-        try:
-            return os.preadv(fd, [target], offset)  # type: ignore[attr-defined]
-        except OSError as exc:
-            if exc.errno == errno.EINVAL:
-                raise _DowngradeDirectError from exc
-            raise
-
-    def read_buffered_chunk(self, target: memoryview, offset: int) -> int:
-        with self._lock:
-            if self._closed:
-                raise RuntimeError("DirectFileReader handle is closed.")
-        file = self._require_file()
-        return os.preadv(file.fileno(), [target], offset)  # type: ignore[attr-defined]
-
-    def after_buffered_read(self, aligned_offset: int, aligned_length: int) -> None:
-        if aligned_length <= 0:
-            return
-        file = self._file_ref()
-        if file is None:
-            return
-        posix_fadvise = cast(Callable[[int, int, int, int], None] | None, getattr(os, "posix_fadvise", None))
-        if posix_fadvise is not None:
-            with contextlib.suppress(OSError, ValueError):
-                posix_fadvise(file.fileno(), aligned_offset, aligned_length, _POSIX_FADV_DONTNEED)
-
-    def reap_retired(self) -> None:
-        return None
-
-    def close(self) -> None:
-        with self._lock:
-            self._closed = True
-            if self._direct_fd is not None:
-                self._retired_fds.append(self._direct_fd)
-                self._direct_fd = None
-            to_close, self._retired_fds = self._retired_fds, []
-        for fd in to_close:
-            with contextlib.suppress(OSError):
-                os.close(fd)
-
-
 def _open_verified_posix_fd(ref: FileRef, *, direct: bool) -> tuple[int, bool]:
     """Open ``ref.path`` non-blockingly and verify regular-file and ``FileRef`` identity."""
     base_flags = os.O_RDONLY | _O_NONBLOCK | _O_CLOEXEC
@@ -593,13 +452,25 @@ class _PosixFileRefBackend:
         with self._lock:
             if self._closed:
                 return None
-            fd = self._direct_fd if self._direct_fd is not None else self._buffered_fd
+            if self._direct_fd is not None:
+                fd = self._direct_fd
+                self._active_direct += 1
+                track_direct = True
+            else:
+                fd = self._buffered_fd
+                track_direct = False
         if fd is None:
             return self._ref.size
         try:
             return os.fstat(fd).st_size
         except OSError:
             return None
+        finally:
+            if track_direct:
+                with self._lock:
+                    self._active_direct -= 1
+                    if self._active_direct == 0:
+                        self._direct_drained.notify_all()
 
     def read_direct_chunk(self, target: memoryview, offset: int) -> int:
         with self._lock:
@@ -698,28 +569,6 @@ class _Overlapped(ctypes.Structure):
     )
 
 
-class _FileTime(ctypes.Structure):
-    _fields_ = (
-        ("dwLowDateTime", ctypes.c_uint32),
-        ("dwHighDateTime", ctypes.c_uint32),
-    )
-
-
-class _ByHandleFileInfo(ctypes.Structure):
-    _fields_ = (
-        ("dwFileAttributes", ctypes.c_uint32),
-        ("ftCreationTime", _FileTime),
-        ("ftLastAccessTime", _FileTime),
-        ("ftLastWriteTime", _FileTime),
-        ("dwVolumeSerialNumber", ctypes.c_uint32),
-        ("nFileSizeHigh", ctypes.c_uint32),
-        ("nFileSizeLow", ctypes.c_uint32),
-        ("nNumberOfLinks", ctypes.c_uint32),
-        ("nFileIndexHigh", ctypes.c_uint32),
-        ("nFileIndexLow", ctypes.c_uint32),
-    )
-
-
 @dataclass(slots=True)
 class _WinDirectHandle:
     """Win32 direct handle with optional sole-owner CRT fd from ``msvcrt.open_osfhandle``."""
@@ -765,11 +614,9 @@ def _open_win32_direct_ref_with_osfhandle(
 
 @dataclass(frozen=True, slots=True)
 class _Win32IO:
-    open_direct: Callable[[str], int]
     read_at: Callable[[int, memoryview, int], int]
     close_handle: Callable[[int], None]
     sector_size: Callable[[str], int]
-    same_handle_file: Callable[[int, io.BufferedReader], bool] | None = None
     open_direct_ref: Callable[[FileRef], _WinDirectHandle | None] | None = None
 
 
@@ -806,10 +653,6 @@ def _configure_kernel32() -> object:
     windll.GetDiskFreeSpaceW.restype = ctypes.c_int
     windll.GetVolumePathNameW.argtypes = (ctypes.c_wchar_p, ctypes.c_wchar_p, ctypes.c_uint32)
     windll.GetVolumePathNameW.restype = ctypes.c_int
-    windll.GetFileInformationByHandle.argtypes = (ctypes.c_void_p, ctypes.POINTER(_ByHandleFileInfo))
-    windll.GetFileInformationByHandle.restype = ctypes.c_int
-    windll.GetFinalPathNameByHandleW.argtypes = (ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_uint32, ctypes.c_uint32)
-    windll.GetFinalPathNameByHandleW.restype = ctypes.c_uint32
     return windll
 
 
@@ -892,24 +735,6 @@ def _default_win32_io() -> _Win32IO:
             return DEFAULT_SECTOR_SIZE
         return max(DEFAULT_SECTOR_SIZE, value)
 
-    def same_handle_file(direct_handle: int, file: io.BufferedReader) -> bool:
-        try:
-            orig_handle = msvcrt.get_osfhandle(file.fileno())
-        except (OSError, ValueError):
-            return False
-        info_a = _ByHandleFileInfo()
-        info_b = _ByHandleFileInfo()
-        fn = windll.GetFileInformationByHandle  # type: ignore[attr-defined]
-        if not fn(ctypes.c_void_p(direct_handle), ctypes.byref(info_a)):
-            return False
-        if not fn(ctypes.c_void_p(orig_handle), ctypes.byref(info_b)):
-            return False
-        return (info_a.dwVolumeSerialNumber, info_a.nFileIndexHigh, info_a.nFileIndexLow) == (
-            info_b.dwVolumeSerialNumber,
-            info_b.nFileIndexHigh,
-            info_b.nFileIndexLow,
-        )
-
     def open_direct_ref(ref: FileRef) -> _WinDirectHandle | None:
         return _open_win32_direct_ref_with_osfhandle(
             open_direct,
@@ -919,221 +744,16 @@ def _default_win32_io() -> _Win32IO:
         )
 
     return _Win32IO(
-        open_direct=open_direct,
         read_at=read_at,
         close_handle=close_handle,
         sector_size=sector_size,
-        same_handle_file=same_handle_file,
         open_direct_ref=open_direct_ref,
     )
-
-
-def _resolve_open_path(file: io.BufferedReader) -> str:
-    if getattr(file, "closed", False):
-        return ""
-    if sys.platform == "win32":
-        windll = _configure_kernel32()
-        try:
-            os_handle = msvcrt.get_osfhandle(file.fileno())
-            size = windll.GetFinalPathNameByHandleW(ctypes.c_void_p(os_handle), None, 0, 0)  # type: ignore[attr-defined]
-            if size > 0:
-                buf = ctypes.create_unicode_buffer(size + 1)
-                written = windll.GetFinalPathNameByHandleW(  # type: ignore[attr-defined]
-                    ctypes.c_void_p(os_handle), buf, len(buf), 0
-                )
-                if 0 < written < len(buf):
-                    return buf.value
-        except (OSError, ValueError):
-            pass
-    raw_name = getattr(file, "name", None)
-    if isinstance(raw_name, (str, bytes, os.PathLike)):
-        return str(Path(os.fsdecode(raw_name)).absolute())
-    return ""
 
 
 def _is_win_downgrade_error(exc: OSError) -> bool:
     winerror = getattr(exc, "winerror", None)
     return winerror in _WIN_DOWNGRADE_ERRORS
-
-
-class _FallbackToCallerFileError(Exception):
-    """Signals that the path could not be verified and buffered reads must use caller's file."""
-
-
-class _WindowsBackend:
-    """Windows ``FILE_FLAG_NO_BUFFERING`` backend with pooled handles and identity verification."""
-
-    def __init__(
-        self,
-        file: io.BufferedReader,
-        *,
-        direct_io: bool,
-        max_pool_handles: int,
-        win32: _Win32IO | None = None,
-    ) -> None:
-        self._file_ref = weakref.ref(file)
-        self._path = _resolve_open_path(file)
-        self._win32 = _default_win32_io() if win32 is None else win32
-        raw_sector = self._win32.sector_size(self._path) if self._path else DEFAULT_SECTOR_SIZE
-        self._sector_size = max(DEFAULT_SECTOR_SIZE, raw_sector)
-        _validate_power_of_two(self._sector_size, "sector_size")
-
-        self._lock = threading.Lock()
-        self._caller_file_lock = threading.Lock()
-        self._direct_active = False
-        self._use_caller_file = not self._path
-        self._closed = False
-
-        self._direct_pool = _ResourcePool(
-            self._open_verified_direct,
-            self._win32.close_handle,
-            max_idle=max_pool_handles,
-        )
-        self._buffered_pool = _ResourcePool(
-            self._open_verified_buffered,
-            lambda f: f.close(),
-            max_idle=max_pool_handles,
-        )
-
-        if direct_io and self._path:
-            try:
-                handle = self._open_verified_direct()
-            except OSError:
-                self._direct_pool.drain_and_close()
-            else:
-                self._direct_active = True
-                self._direct_pool.seed(handle)
-        else:
-            self._direct_pool.drain_and_close()
-
-    def _require_file(self) -> io.BufferedReader:
-        file = self._file_ref()
-        if file is None:
-            raise RuntimeError("Backing file has been closed or garbage-collected.")
-        return file
-
-    @property
-    def is_direct(self) -> bool:
-        with self._lock:
-            return self._direct_active
-
-    @property
-    def sector_size(self) -> int:
-        return self._sector_size
-
-    def _verify_direct_handle(self, handle: int) -> bool:
-        file = self._file_ref()
-        if file is None:
-            return False
-        if self._win32.same_handle_file is not None:
-            return self._win32.same_handle_file(handle, file)
-        try:
-            return _same_open_file(file, self._path)
-        except OSError:
-            return False
-
-    def _open_verified_direct(self) -> int:
-        if not self._path:
-            raise OSError("Cannot open direct handle without filesystem path.")
-        opened = self._win32.open_direct(self._path)
-        try:
-            if not self._verify_direct_handle(opened):
-                raise OSError("Opened direct path no longer matches original file.")
-        except BaseException:
-            with contextlib.suppress(OSError):
-                self._win32.close_handle(opened)
-            raise
-        return opened
-
-    def _open_verified_buffered(self) -> io.FileIO:
-        if not self._path:
-            raise _FallbackToCallerFileError
-        file = self._require_file()
-        try:
-            opened = open(self._path, "rb", buffering=0)  # noqa: SIM115 - owned by _buffered_pool
-        except OSError as exc:
-            raise _FallbackToCallerFileError from exc
-        try:
-            if not _same_open_file(file, opened.fileno()):
-                raise _FallbackToCallerFileError
-        except BaseException:
-            with contextlib.suppress(OSError):
-                opened.close()
-            raise
-        return opened
-
-    def disable_direct(self) -> None:
-        with self._lock:
-            self._direct_active = False
-        self._direct_pool.drain_and_close()
-
-    def file_size(self) -> int | None:
-        file = self._file_ref()
-        if file is None:
-            return None
-        try:
-            return os.fstat(file.fileno()).st_size
-        except (OSError, ValueError):
-            return None
-
-    def read_direct_chunk(self, target: memoryview, offset: int) -> int:
-        with self._lock:
-            if self._closed:
-                raise RuntimeError("DirectFileReader handle is closed.")
-            if not self._direct_active:
-                raise _DowngradeDirectError
-        try:
-            handle = self._direct_pool.checkout()
-        except (_PoolClosedError, OSError) as exc:
-            raise _DowngradeDirectError from exc
-
-        retire = False
-        try:
-            return self._win32.read_at(handle, target, offset)
-        except OSError as exc:
-            if _is_win_downgrade_error(exc):
-                retire = True
-                raise _DowngradeDirectError from exc
-            raise
-        finally:
-            self._direct_pool.checkin(handle, retire=retire)
-
-    def read_buffered_chunk(self, target: memoryview, offset: int) -> int:
-        with self._lock:
-            if self._closed:
-                raise RuntimeError("DirectFileReader handle is closed.")
-            use_caller = self._use_caller_file
-        if not use_caller:
-            try:
-                buffered = self._buffered_pool.checkout()
-            except (_PoolClosedError, _FallbackToCallerFileError):
-                with self._lock:
-                    self._use_caller_file = True
-                self._buffered_pool.drain_and_close()
-            else:
-                try:
-                    buffered.seek(offset)
-                    return buffered.readinto(target) or 0
-                finally:
-                    self._buffered_pool.checkin(buffered)
-
-        file = self._require_file()
-        with self._caller_file_lock:
-            file.seek(offset)
-            return file.readinto(target) or 0
-
-    def after_buffered_read(self, _aligned_offset: int, _aligned_length: int) -> None:
-        return None
-
-    def reap_retired(self) -> None:
-        return None
-
-    def close(self) -> None:
-        with self._lock:
-            self._closed = True
-            self._direct_active = False
-        self._direct_pool.drain_and_close()
-        self._buffered_pool.drain_and_close()
 
 
 class _WindowsFileRefBackend:
@@ -1211,19 +831,20 @@ class _WindowsFileRefBackend:
                 self._close_direct_handle(dh)
 
     def file_size(self) -> int | None:
-        with self._lock:
-            if self._closed:
+        with self._io_lock:
+            with self._lock:
+                if self._closed:
+                    return None
+                dh = self._direct_handle
+                buffered = self._buffered_file
+            try:
+                if dh is not None and dh.fd is not None:
+                    return os.fstat(dh.fd).st_size
+                if buffered is not None:
+                    return os.fstat(buffered.fileno()).st_size
+                return self._ref.path.stat().st_size
+            except (OSError, ValueError):
                 return None
-            dh = self._direct_handle
-            buffered = self._buffered_file
-        try:
-            if dh is not None and dh.fd is not None:
-                return os.fstat(dh.fd).st_size
-            if buffered is not None:
-                return os.fstat(buffered.fileno()).st_size
-            return self._ref.path.stat().st_size
-        except (OSError, ValueError):
-            return None
 
     def read_direct_chunk(self, target: memoryview, offset: int) -> int:
         with self._io_lock:
@@ -1389,19 +1010,16 @@ class _PreparedItem:
 
 @dataclass(slots=True)
 class _FileGroup:
-    source: FileSource
+    source: FileRef
     sector: int
-    handle: _ManagedFileHandle | None
     items: list[_PreparedItem]
 
 
 class DirectFileReader:
     """Reusable parallel Direct I/O reader for ``FileSlice`` checkpoint spans.
 
-    Legacy ``io.BufferedReader`` sources keep weak-referenced handles tied to
-    the caller's open reader. Handle-free :class:`FileRef` sources use a
-    bounded idle-handle LRU (default ``max_idle_handles=32``) keyed by
-    :class:`FileRef`, bounding total open handles to
+    Maintains a bounded idle-handle LRU (default ``max_idle_handles=32``) keyed
+    by :class:`FileRef`, bounding total open handles to
     ``max_idle_handles + active_reads`` and verifying ``FileRef.verify_fd()``
     on every newly opened descriptor.
     """
@@ -1445,16 +1063,12 @@ class DirectFileReader:
         self._close_lock = threading.Lock()
         self._gate = _CloseGate()
         self._active_task = threading.local()
-        self._handles: weakref.WeakKeyDictionary[
-            io.BufferedReader, tuple[_ManagedFileHandle, weakref.finalize[[], Any]]
-        ] = weakref.WeakKeyDictionary()
         self._ref_handles = _FileRefHandleCache(
             self._create_ref_handle,
             max_idle=max_idle_handles,
         )
         self._pool: ThreadPoolExecutor | None = None
         self._scratch_pool: _ResourcePool[_Scratch] = _ResourcePool(
-            None,
             lambda scratch: scratch.close(),
             max_idle=max(self._max_workers, 4),
         )
@@ -1533,60 +1147,19 @@ class DirectFileReader:
         finally:
             self._ref_handles.release(ref, handle, retire=retire)
 
-    def _create_handle(self, file: io.BufferedReader) -> _ManagedFileHandle:
-        if self._win32_io is not None or sys.platform == "win32":
-            backend: _IOBackend = _WindowsBackend(
-                file,
-                direct_io=self._direct_io,
-                max_pool_handles=max(self._max_workers, 4),
-                win32=self._win32_io,
-            )
-        else:
-            backend = _PosixBackend(file, direct_io=self._direct_io)
-        return _ManagedFileHandle(backend)
-
-    def _handle_for(self, file: io.BufferedReader) -> _ManagedFileHandle:
-        if getattr(file, "closed", False):
-            raise ValueError("I/O operation on closed file.")
-        with self._lock:
-            entry = self._handles.get(file)
-            if entry is not None:
-                return entry[0]
-
-        new_handle = self._create_handle(file)
-        chosen = new_handle
-        duplicate: _ManagedFileHandle | None = None
-        with self._lock:
-            existing = self._handles.get(file)
-            if existing is not None:
-                duplicate = new_handle
-                chosen = existing[0]
-            else:
-                fin: weakref.finalize[[], Any] = weakref.finalize(file, new_handle.close)
-                fin.atexit = False
-                self._handles[file] = (new_handle, fin)
-        if duplicate is not None:
-            duplicate.close()
-        return chosen
-
-    def is_direct(self, file: FileSource) -> bool:
+    def is_direct(self, file: FileRef) -> bool:
         """Return whether Direct I/O is currently active for ``file``."""
-        with self._enter_gate():
-            if isinstance(file, FileRef):
-                with self._checkout_ref_handle(file) as handle:
-                    return handle.is_direct
-            return self._handle_for(file).is_direct
+        with self._enter_gate(), self._checkout_ref_handle(file) as handle:
+            return handle.is_direct
 
-    def sector_size(self, file: FileSource) -> int:
+    def sector_size(self, file: FileRef) -> int:
         """Return the required alignment sector size in bytes for ``file``."""
         with self._enter_gate():
-            if isinstance(file, FileRef):
-                return self._ref_sector_size(file)
-            return self._handle_for(file).sector_size
+            return self._ref_sector_size(file)
 
     def read_aligned(
         self,
-        file: FileSource,
+        file: FileRef,
         aligned_offset: int,
         aligned_length: int,
         min_required_bytes: int,
@@ -1600,20 +1173,13 @@ class DirectFileReader:
         with self._enter_gate():
             byte_view, temp_view = _normalize_byte_view(destination)
             try:
-                if isinstance(file, FileRef):
-                    with self._checkout_ref_handle(file) as handle:
-                        return handle.read_aligned(
-                            aligned_offset,
-                            aligned_length,
-                            min_required_bytes,
-                            byte_view,
-                        )
-                return self._handle_for(file).read_aligned(
-                    aligned_offset,
-                    aligned_length,
-                    min_required_bytes,
-                    byte_view,
-                )
+                with self._checkout_ref_handle(file) as handle:
+                    return handle.read_aligned(
+                        aligned_offset,
+                        aligned_length,
+                        min_required_bytes,
+                        byte_view,
+                    )
             finally:
                 if temp_view is not None:
                     temp_view.release()
@@ -1698,8 +1264,8 @@ class DirectFileReader:
         self,
         requests: Sequence[DirectReadRequest],
         owned_cast_views: list[memoryview],
-    ) -> dict[tuple[str, object], _FileGroup]:
-        grouped: dict[tuple[str, object], _FileGroup] = {}
+    ) -> dict[FileRef, _FileGroup]:
+        grouped: dict[FileRef, _FileGroup] = {}
         for request in requests:
             source = request.source
             _validate_int(source.offset, "FileSlice.offset", minimum=0)
@@ -1716,29 +1282,15 @@ class DirectFileReader:
             if temp_cast is not None:
                 owned_cast_views.append(temp_cast)
 
-            if isinstance(source.file, FileRef):
-                key: tuple[str, object] = ("ref", source.file)
-                group = grouped.get(key)
-                if group is None:
-                    group = _FileGroup(
-                        source=source.file,
-                        sector=self._ref_sector_size(source.file),
-                        handle=None,
-                        items=[],
-                    )
-                    grouped[key] = group
-            else:
-                key = ("file", id(source.file))
-                group = grouped.get(key)
-                if group is None:
-                    handle = self._handle_for(source.file)
-                    group = _FileGroup(
-                        source=source.file,
-                        sector=handle.sector_size,
-                        handle=handle,
-                        items=[],
-                    )
-                    grouped[key] = group
+            ref = source.file
+            group = grouped.get(ref)
+            if group is None:
+                group = _FileGroup(
+                    source=ref,
+                    sector=self._ref_sector_size(ref),
+                    items=[],
+                )
+                grouped[ref] = group
 
             span = align_span(source.offset, source.length, sector_size=group.sector)
             self._validate_target_view(request, span, byte_view, group.sector)
@@ -1797,9 +1349,9 @@ class DirectFileReader:
     def read_into(self, requests: Sequence[DirectReadRequest]) -> None:
         """Execute all ``requests`` using coalesced scratch or zero-copy direct reads.
 
-        For :class:`FileRef` sources, handles are acquired from the idle LRU
-        inside each executing per-file task (never upfront across all shards)
-        and released immediately once that file's I/O finishes.
+        Handles are acquired from the idle :class:`FileRef` LRU inside each
+        executing per-file task (never upfront across all shards) and released
+        immediately once that file's I/O finishes.
         """
         with self._enter_gate():
             if not requests:
@@ -1812,30 +1364,20 @@ class DirectFileReader:
                 if len(grouped) == 1:
                     group = next(iter(grouped.values()))
                     group.items.sort(key=lambda item: (item.span.aligned_offset, item.span.aligned_length))
-                    if isinstance(group.source, FileRef):
-                        self._execute_ref_group(group.source, group.items, allow_parallel_subtasks=True)
-                        return
-                    assert group.handle is not None
-                    tasks: list[Callable[[], object]] = []
-                    self._plan_file_tasks(group.handle, group.items, tasks, owned_views)
-                    self._submit_or_inline(tasks)
+                    self._execute_ref_group(group.source, group.items, allow_parallel_subtasks=True)
                     return
 
-                tasks = []
+                tasks: list[Callable[[], object]] = []
                 for group in grouped.values():
                     group.items.sort(key=lambda item: (item.span.aligned_offset, item.span.aligned_length))
-                    if isinstance(group.source, FileRef):
-                        tasks.append(
-                            functools.partial(
-                                self._execute_ref_group,
-                                group.source,
-                                group.items,
-                                allow_parallel_subtasks=False,
-                            )
+                    tasks.append(
+                        functools.partial(
+                            self._execute_ref_group,
+                            group.source,
+                            group.items,
+                            allow_parallel_subtasks=False,
                         )
-                    else:
-                        assert group.handle is not None
-                        self._plan_file_tasks(group.handle, group.items, tasks, owned_views)
+                    )
                 self._submit_or_inline(tasks)
             finally:
                 for view in owned_views:
@@ -1988,20 +1530,11 @@ class DirectFileReader:
                 return
             with self._lock:
                 pool, self._pool = self._pool, None
-                entries = list(self._handles.values())
-                self._handles.clear()
 
             pool_err = _shutdown_executor(pool)
             if interrupt is None and pool_err is not None:
                 interrupt = pool_err
 
-            for handle, fin in entries:
-                try:
-                    fin.detach()
-                    handle.close()
-                except BaseException as exc:
-                    if interrupt is None:
-                        interrupt = exc
             try:
                 self._ref_handles.drain_and_close()
             except BaseException as exc:
@@ -2048,7 +1581,6 @@ __all__ = [
     "AlignedSpan",
     "DirectFileReader",
     "DirectReadRequest",
-    "FileSource",
     "align_span",
     "read_file_slice",
     "read_file_slice_buffered",

@@ -1382,10 +1382,10 @@ class TestPackedAndSwizzledShardProjection:
             dense,
         )
 
-    def test_mapped_checkpoint_swizzled_pin_manager_cuda_copy(self, tmp_path: Any) -> None:
+    def test_checkpoint_swizzled_pin_manager_cuda_copy(self, tmp_path: Any) -> None:
         from piper_kernels.weights.nvfp4 import PiperNVFP4Tensor
 
-        from piper_offload import MappedCheckpoint, host_pin_manager
+        from piper_offload import CheckpointManifest, host_pin_manager
         from piper_offload.piper_quantized_adapter import PiperQuantizedAdapter
         from tests.test_model_store import _write_safetensors
 
@@ -1405,11 +1405,11 @@ class TestPackedAndSwizzledShardProjection:
                 "nv_s": nv_w.scale,
             },
         )
-        ckpt = MappedCheckpoint(ckpt_path)
+        manifest = CheckpointManifest.open(ckpt_path)
         try:
-            nv_mapped = PiperNVFP4Tensor(
-                ckpt.get_tensor("nv_q"),
-                ckpt.get_tensor("nv_s"),
+            nv_loaded = PiperNVFP4Tensor(
+                manifest["nv_q"].read_cpu(),
+                manifest["nv_s"].read_cpu(),
                 nv_w.block_size,
                 nv_w.dtype,
                 torch.tensor(0.5, dtype=torch.float32),
@@ -1419,7 +1419,7 @@ class TestPackedAndSwizzledShardProjection:
                 high_first=nv_w.high_first,
             )
             nv_proj, _ = PiperQuantizedAdapter.project_shard(
-                PiperQuantizedAdapter.capture_host(nv_mapped), offsets=(0, 64), local_shape=(256, 64)
+                PiperQuantizedAdapter.capture_host(nv_loaded), offsets=(0, 64), local_shape=(256, 64)
             )
             assert nv_proj.storage[1].storage_offset() == 512 and tuple(nv_proj.storage[1].shape) == (2, 1, 512)
             nv_gpu = PiperQuantizedAdapter.alloc_gpu(nv_proj, torch.device("cuda"))
@@ -1430,4 +1430,3 @@ class TestPackedAndSwizzledShardProjection:
             torch.testing.assert_close(nv_rec.dequantize().cpu(), nv_w.dequantize()[:, 64:128], rtol=0, atol=0)
         finally:
             host_pin_manager.clear()
-            ckpt.close()

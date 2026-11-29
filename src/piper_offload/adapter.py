@@ -127,8 +127,8 @@ class Adapter:
         alpha out of band, such as in safetensors metadata, states it per
         factor here, the same way it states the factors themselves. Carrying
         the magnitude means a caller need not fold it into the factors: folding
-        is host arithmetic that replaces a mapped checkpoint tensor with an
-        anonymous one, which cannot then be pinned through an owned copy.
+        requires eager host arithmetic that forces reading a file-backed
+        checkpoint tensor into RAM instead of streaming directly from disk.
 
         Keys ending in ``.delta.weight`` or ``.delta.bias`` are
         full-rank additive updates targeting the corresponding model weight or

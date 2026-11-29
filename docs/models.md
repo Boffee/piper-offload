@@ -217,7 +217,7 @@ shells produced by `torch.distributed.tensor.parallel.parallelize_module` under
 over the single shared host backing (all-`Replicate` and contiguous `Shard(0)`
 for `FileTensor` and `QuantizedEntry` sources, and full `Replicate` /
 `Shard(dim)` including variable-row `ConvRotTrellisTensor` `Shard(1)` for RAM
-and `MappedCheckpoint` sources) and reports per-rank local shard bytes on
+sources) and reports per-rank local shard bytes on
 `ModelOffloader.cache_bytes`. See
 [formats](formats.md#dtensor-and-custom-formats) for supported placement and
 representation combinations. PyTorch's `SequenceParallel` resets

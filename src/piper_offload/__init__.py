@@ -17,8 +17,8 @@
   them permanently.
 - :class:`CheckpointManifest`, :class:`FileRef`, :class:`FileSlice`,
   :class:`FileTensor`, :class:`GgufEntry`, :class:`QuantizedEntry`,
-  :class:`TrellisEntry`, :class:`MappedCheckpoint`, and
-  :data:`host_pin_manager` provide checkpoint backing and host transfer controls.
+  :class:`TrellisEntry`, and :data:`host_pin_manager` provide handle-free
+  checkpoint backing and host transfer controls.
 - :class:`TensorAdapter` and :func:`register_adapter` integrate tensor formats.
 - :class:`MpsWeights` materializes frozen CPU models on Apple MPS.
 
@@ -37,8 +37,6 @@ from .checkpoint import (
     CheckpointError,
     CheckpointManifest,
     GgufEntry,
-    MappedCheckpoint,
-    file_slice,
 )
 from .device_transfer import DeviceTransferContext
 from .dual_arena import (
@@ -129,7 +127,6 @@ __all__ = [
     "KvPoolStats",
     "LRUEvictionPolicy",
     "LoRAFactor",
-    "MappedCheckpoint",
     "ModelCache",
     "ModelOffloader",
     "ModelRuntimeFailedError",
@@ -168,7 +165,6 @@ __all__ = [
     "VramReservation",
     "auto_offload_paths",
     "derive_seed",
-    "file_slice",
     "host_pin_manager",
     "merge_adapter",
     "register_adapter",
