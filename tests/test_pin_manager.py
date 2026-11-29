@@ -10,6 +10,7 @@ import threading
 import time
 import weakref
 from collections import deque
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
@@ -4258,3 +4259,190 @@ def test_concurrent_fast_acquire_during_tier2a_demotion_aborts_demote_cleanly(
         monkeypatch.undo()
         manager.clear()
     assert backend.registered == {}
+
+
+class _PausingUnregisterBackend(FakeBackend):
+    """Fake backend that rejects double-registration and can pause or interrupt unregisters."""
+
+    def __init__(
+        self, target_ptr: int, *, error_factory: Callable[[], BaseException] | None = None
+    ) -> None:
+        super().__init__()
+        self.target_ptr = target_ptr
+        self.pause_unregister = False
+        self._error_factory = error_factory
+        self.entered = threading.Event()
+        self.release = threading.Event()
+
+    def register(self, pointer: int, size: int) -> bool:
+        if pointer in self.registered:
+            raise HostRegistrationError("already registered", 700)
+        return super().register(pointer, size)
+
+    def unregister(self, pointer: int) -> None:
+        if pointer == self.target_ptr:
+            if self.pause_unregister:
+                self.pause_unregister = False
+                self.entered.set()
+                assert self.release.wait(5)
+            if self._error_factory is not None:
+                factory = self._error_factory
+                self._error_factory = None
+                raise factory()
+        super().unregister(pointer)
+
+
+def _run_paused_unregister_race(
+    manager: PinManager,
+    backend: _PausingUnregisterBackend,
+    tensor: torch.Tensor,
+    trigger_fn,
+    *,
+    expect_interrupt: bool = False,
+) -> tuple[list[tuple[int, int]], list[str]]:
+    backend.pause_unregister = True
+    caught: list[str] = []
+    errors: list[BaseException] = []
+    reacquired: list[tuple[int, int]] = []
+
+    def run_trigger() -> None:
+        try:
+            trigger_fn()
+        except KeyboardInterrupt as exc:
+            if expect_interrupt:
+                caught.append("KeyboardInterrupt")
+            else:
+                errors.append(exc)
+        except BaseException as exc:
+            errors.append(exc)
+
+    def run_reacquire() -> None:
+        try:
+            with manager.acquire([tensor]) as lease:
+                reacquired.append((lease.registered_bytes, lease.pageable_bytes))
+                torch.testing.assert_close(_transferred(manager, tensor), tensor)
+        except BaseException as exc:
+            errors.append(exc)
+
+    t_drop = threading.Thread(target=run_trigger)
+    t_drop.start()
+    assert backend.entered.wait(5)
+
+    t_acq = threading.Thread(target=run_reacquire)
+    t_acq.start()
+    time.sleep(0.03)
+    assert t_acq.is_alive()
+
+    backend.release.set()
+    t_drop.join(5)
+    t_acq.join(5)
+    assert not t_drop.is_alive() and not t_acq.is_alive()
+    assert not errors
+    return reacquired, caught
+
+
+@pytest.mark.parametrize("trigger", ["forget", "clear", "eviction"])
+def test_reacquire_waits_for_concurrent_unregister_in_forget_clear_and_eviction(trigger: str) -> None:
+    (tensor,) = _tensors((0, PAGE))
+    (filler,) = _tensors((0, PAGE))
+    (other,) = _tensors((0, PAGE))
+    tensor.fill_(7)
+    filler.fill_(8)
+    other.fill_(9)
+    target_ptr = tensor.untyped_storage().data_ptr()
+    backend = _PausingUnregisterBackend(target_ptr)
+    manager = PinManager(2 * PAGE, max_private_bytes=0, backend=backend)
+
+    def trigger_eviction() -> None:
+        with manager.acquire([other]) as lease:
+            assert lease.registered_bytes == PAGE
+
+    triggers = {
+        "forget": lambda: manager.forget([tensor]),
+        "clear": manager.clear,
+        "eviction": trigger_eviction,
+    }
+    try:
+        with manager.acquire([tensor]) as lease:
+            assert lease.registered_bytes == PAGE
+        if trigger == "eviction":
+            # Filler is newer in LRU, so acquiring other evicts tensor while leaving filler evictable.
+            with manager.acquire([filler]) as lease:
+                assert lease.registered_bytes == PAGE
+        assert target_ptr in backend.registered
+
+        reacquired, _ = _run_paused_unregister_race(manager, backend, tensor, triggers[trigger])
+        assert reacquired == [(PAGE, 0)]
+        assert target_ptr in backend.registered
+    finally:
+        backend.release.set()
+        manager.clear()
+    assert backend.registered == {}
+
+
+def test_interrupted_unregister_wakes_waiter_and_drains_before_reacquire() -> None:
+    (tensor,) = _tensors((0, PAGE))
+    tensor.fill_(5)
+    target_ptr = tensor.untyped_storage().data_ptr()
+    backend = _PausingUnregisterBackend(target_ptr, error_factory=KeyboardInterrupt)
+    manager = PinManager(2 * PAGE, max_private_bytes=0, backend=backend)
+    try:
+        with manager.acquire([tensor]) as lease:
+            assert lease.registered_bytes == PAGE
+
+        reacquired, caught = _run_paused_unregister_race(
+            manager, backend, tensor, manager.clear, expect_interrupt=True
+        )
+        assert caught == ["KeyboardInterrupt"]
+        assert reacquired == [(PAGE, 0)]
+        assert target_ptr in backend.registered
+        assert len(manager._cleanup.pending_unregisters) == 0
+    finally:
+        backend.release.set()
+        manager.clear()
+    assert backend.registered == {}
+
+
+def test_interrupted_unregister_retained_in_cleanup_state_and_finalized_on_gc() -> None:
+    def run_isolated(fail_on_gc: bool) -> tuple[weakref.ref[PinManager], FakeBackend, int, int]:
+        (tensor,) = _tensors((0, PAGE))
+        storage = tensor.untyped_storage()
+        target_ptr = storage.data_ptr()
+        storage_id = id(storage)
+        del storage
+        backend = _PausingUnregisterBackend(target_ptr, error_factory=KeyboardInterrupt)
+        if fail_on_gc:
+            backend.unregister_errors.add(target_ptr)
+        mgr = PinManager(2 * PAGE, max_private_bytes=0, backend=backend)
+        with mgr.acquire([tensor]) as lease:
+            assert lease.registered_bytes == PAGE
+        interrupted = False
+        try:
+            mgr.clear()
+        except KeyboardInterrupt:
+            interrupted = True
+        assert interrupted
+        assert len(mgr._cleanup.pending_unregisters) == 1
+        assert target_ptr in backend.registered
+        return weakref.ref(mgr), backend, target_ptr, storage_id
+
+    mgr_ref, ok_backend, ok_ptr, _ = run_isolated(fail_on_gc=False)
+    gc.collect()
+    assert mgr_ref() is None
+    assert ok_ptr not in ok_backend.registered
+    assert ok_backend.registered == {}
+
+    retained_id: int | None = None
+    try:
+        mgr2_ref, err_backend, err_ptr, retained_id = run_isolated(fail_on_gc=True)
+        gc.collect()
+        assert mgr2_ref() is None
+        assert err_ptr in err_backend.registered
+        with pin_stores_mod._RETAINED_STORAGES_LOCK:
+            retained = pin_stores_mod._RETAINED_STORAGES.get(retained_id)
+        assert retained is not None
+        assert retained.data_ptr() == err_ptr
+    finally:
+        if retained_id is not None:
+            with pin_stores_mod._RETAINED_STORAGES_LOCK:
+                pin_stores_mod._RETAINED_STORAGES.pop(retained_id, None)

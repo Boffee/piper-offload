@@ -177,16 +177,23 @@ class _CleanupState:
     file_cache: _FileCache
     bounce_ring: PinnedBounceRing | None = None
     pending_staging: deque[tuple[torch.cuda.Event, torch.Tensor]] = field(default_factory=deque)
+    pending_unregisters: deque[_InPlaceEntry] = field(default_factory=deque)
+
+
+def _unregister_or_retain(backend: HostRegistrationBackend, entry: _InPlaceEntry) -> None:
+    try:
+        backend.unregister(entry.pointer)
+    except Exception:
+        _retain_storage(entry.storage)
 
 
 def _finalize_cleanup_state(state: _CleanupState) -> None:
     with contextlib.suppress(Exception):
         _drain_pending_staging(state.pending_staging)
+    while state.pending_unregisters:
+        _unregister_or_retain(state.backend, state.pending_unregisters.popleft())
     for entry in list(state.in_place_entries.values()):
-        try:
-            state.backend.unregister(entry.pointer)
-        except Exception:
-            _retain_storage(entry.storage)
+        _unregister_or_retain(state.backend, entry)
     state.in_place_entries.clear()
     with contextlib.suppress(Exception):
         state.file_cache.reader.close()
@@ -361,7 +368,7 @@ class PinManager:
         self._pageable: dict[EntryKey, tuple[int, int]] = {}
         self._in_flight: dict[EntryKey, threading.Event] = {}
         self._pending_in_place_bytes = 0
-        self._pending_unregisters: deque[_InPlaceEntry] = deque()
+        self._pending_unregisters = self._cleanup.pending_unregisters
         self._abandoned_leases: deque[int] = deque()
         self._clear_gen = 0
 
@@ -389,13 +396,13 @@ class PinManager:
     def max_pinned_bytes(self, value: int | None) -> None:
         """Set the pin budget, or ``None`` to register up to the runtime's capacity."""
         _validate_int(value, "max_pinned_bytes", allow_none=True)
-        self._drain_pending_unregisters()
         reaped_states: list[_LeaseState] = []
         drop_ip: list[_InPlaceEntry] = []
         drop_2a: list[ArenaAllocation] = []
         drop_2b: list[ArenaAllocation] = []
         ring_to_close: PinnedBounceRing | None = None
         with self._lock:
+            self._take_pending_unregisters_locked(drop_ip)
             self._reap_abandoned_leases_locked(reaped_states, drop_ip, drop_2a, drop_2b)
             self._max_pinned_bytes = value
             if value == 0:
@@ -419,12 +426,12 @@ class PinManager:
     def max_private_bytes(self, value: int | None) -> None:
         """Set the Tier 2b private overflow budget, ``0`` to disable, or ``None`` for unbounded."""
         _validate_int(value, "max_private_bytes", allow_none=True)
-        self._drain_pending_unregisters()
         reaped_states: list[_LeaseState] = []
         drop_ip: list[_InPlaceEntry] = []
         drop_2a: list[ArenaAllocation] = []
         drop_2b: list[ArenaAllocation] = []
         with self._lock:
+            self._take_pending_unregisters_locked(drop_ip)
             self._reap_abandoned_leases_locked(reaped_states, drop_ip, drop_2a, drop_2b)
             self._max_private_bytes = value
         self._clear_state_tensors(reaped_states)
@@ -438,9 +445,8 @@ class PinManager:
         drop_ip: list[_InPlaceEntry] = []
         drop_2a: list[ArenaAllocation] = []
         drop_2b: list[ArenaAllocation] = []
-        if self._pending_unregisters:
-            self._drain_pending_unregisters()
         with self._lock:
+            self._take_pending_unregisters_locked(drop_ip)
             self._reap_abandoned_leases_locked(reaped_states, drop_ip, drop_2a, drop_2b)
         self._clear_state_tensors(reaped_states)
         if drop_ip or drop_2a or drop_2b:
@@ -615,6 +621,15 @@ class PinManager:
                 self._private_lru.pop(key, None)
                 held_private[key] = entry
 
+    def _mark_unregistering_locked(self, entry: _InPlaceEntry, drop_ip: list[_InPlaceEntry]) -> None:
+        assert entry.pointer not in self._in_flight
+        self._in_flight[entry.pointer] = threading.Event()
+        drop_ip.append(entry)
+
+    def _take_pending_unregisters_locked(self, drop_ip: list[_InPlaceEntry]) -> None:
+        while self._pending_unregisters:
+            self._mark_unregistering_locked(self._pending_unregisters.popleft(), drop_ip)
+
     def _detach_idle_entry_locked(
         self,
         entry: _InPlaceEntry | _FileEntry,
@@ -625,7 +640,7 @@ class PinManager:
         if isinstance(entry, _InPlaceEntry):
             self._pinned_lru.pop(entry.pointer, None)
             if self._in_place.detach_locked(entry):
-                drop_ip.append(entry)
+                self._mark_unregistering_locked(entry, drop_ip)
             return
         self._pinned_lru.pop(entry.key, None)
         self._private_lru.pop(entry.key, None)
@@ -697,6 +712,36 @@ class PinManager:
             if released is not None:
                 reaped_states.append(released)
 
+    def _finish_dropped_in_place(self, drop_ip: list[_InPlaceEntry]) -> int:
+        failed = 0
+        unregistered: list[int] = []
+        pending_events: list[threading.Event] = []
+        try:
+            while drop_ip:
+                entry = drop_ip[0]
+                failed += int(not self._in_place.unregister_detached(self._backend, entry))
+                drop_ip.pop(0)
+                unregistered.append(entry.pointer)
+                with self._lock:
+                    pending_events.extend(self._clear_in_flight_locked(unregistered))
+                    unregistered.clear()
+                self._signal_events(pending_events)
+                pending_events.clear()
+        finally:
+            if unregistered or drop_ip or pending_events:
+                with self._lock:
+                    clear_keys = [*unregistered, *(entry.pointer for entry in drop_ip)]
+                    if clear_keys:
+                        pending_events.extend(self._clear_in_flight_locked(clear_keys))
+                    unregistered.clear()
+                    if drop_ip:
+                        self._pending_unregisters.extendleft(reversed(drop_ip))
+                try:
+                    self._signal_events(pending_events)
+                finally:
+                    pending_events.clear()
+        return failed
+
     def _finish_dropped(
         self,
         drop_ip: list[_InPlaceEntry],
@@ -707,13 +752,8 @@ class PinManager:
         had_2a = bool(drop_2a)
         had_2b = bool(drop_2b)
         try:
-            while drop_ip:
-                failed += int(not self._in_place.unregister_detached(self._backend, drop_ip[0]))
-                drop_ip.pop(0)
+            failed += self._finish_dropped_in_place(drop_ip)
         finally:
-            if drop_ip:
-                with self._lock:
-                    self._pending_unregisters.extendleft(reversed(drop_ip))
             try:
                 while drop_2a:
                     drop_2a.pop().release()
@@ -729,17 +769,6 @@ class PinManager:
                         if had_2b:
                             self._tier2b.trim_empty(0)
         return failed
-
-    def _drain_pending_unregisters(self) -> int:
-        if not self._pending_unregisters:
-            return 0
-        pending: list[_InPlaceEntry] = []
-        with self._lock:
-            while self._pending_unregisters:
-                pending.append(self._pending_unregisters.popleft())
-        if not pending:
-            return 0
-        return self._finish_dropped(pending, [], [])
 
     # ------------------------------------------------------------------
     # Lease view construction, commit, and close
@@ -828,12 +857,12 @@ class PinManager:
             built_views.clear()
 
     def _close_lease(self, key: int) -> None:
-        self._drain_pending_unregisters()
         reaped_states: list[_LeaseState] = []
         drop_ip: list[_InPlaceEntry] = []
         drop_2a: list[ArenaAllocation] = []
         drop_2b: list[ArenaAllocation] = []
         with self._lock:
+            self._take_pending_unregisters_locked(drop_ip)
             self._reap_abandoned_leases_locked(reaped_states, drop_ip, drop_2a, drop_2b)
             released = self._detach_lease_locked(key, drop_ip, drop_2a, drop_2b)
             if released is not None:
@@ -886,6 +915,8 @@ class PinManager:
             assert entry.leases == 0
             if isinstance(entry, _InPlaceEntry):
                 if self._in_place.detach_locked(entry):
+                    assert entry.pointer not in self._in_flight
+                    self._in_flight[entry.pointer] = threading.Event()
                     return entry, None, None
                 continue
             should_demote = (
@@ -963,14 +994,7 @@ class PinManager:
             priv_budget = self._max_private_bytes
             in_place_entry, drop_2a, demote_entry = self._pop_one_pinned_idle_locked(protected, priv_budget)
         if in_place_entry is not None:
-            completed = False
-            try:
-                self._in_place.unregister_detached(self._backend, in_place_entry)
-                completed = True
-            finally:
-                if not completed:
-                    with self._lock:
-                        self._pending_unregisters.append(in_place_entry)
+            self._finish_dropped([in_place_entry], [], [])
             return True
         if drop_2a is not None:
             drop_2a.release()
@@ -1430,8 +1454,10 @@ class PinManager:
                     if entry.leases == 0:
                         self._detach_idle_entry_locked(entry, drop_ip, drop_2a, drop_2b)
         finally:
-            self._signal_events(events)
-            self._finish_dropped(drop_ip, drop_2a, drop_2b)
+            try:
+                self._signal_events(events)
+            finally:
+                self._finish_dropped(drop_ip, drop_2a, drop_2b)
 
     def _run_slow_acquire(self, state: _AcquireState) -> PinLease:
         drop_ip: list[_InPlaceEntry] = []
@@ -1466,6 +1492,28 @@ class PinManager:
             raise
         return lease
 
+    def _rollback_fast_acquire(self, state: _AcquireState, requests: dict[EntryKey, _Request]) -> None:
+        drop_ip: list[_InPlaceEntry] = []
+        drop_2a: list[ArenaAllocation] = []
+        drop_2b: list[ArenaAllocation] = []
+        with self._lock:
+            self._release_entries_locked(
+                deque(state.held_private.values()),
+                from_pin_lease=False,
+                drop_ip=drop_ip,
+                drop_2a=drop_2a,
+                drop_2b=drop_2b,
+            )
+            self._release_entries_locked(
+                deque(state.held_pinned.values()),
+                from_pin_lease=True,
+                drop_ip=drop_ip,
+                drop_2a=drop_2a,
+                drop_2b=drop_2b,
+            )
+            self._release_pageable_locked(k for k in requests if k not in state.held_pinned)
+        self._finish_dropped(drop_ip, drop_2a, drop_2b)
+
     def _finish_fast_acquire(self, state: _AcquireState, requests: dict[EntryKey, _Request]) -> PinLease:
         lease: PinLease | None = None
         try:
@@ -1476,26 +1524,7 @@ class PinManager:
             if lease is not None:
                 lease.close()
             else:
-                drop_ip: list[_InPlaceEntry] = []
-                drop_2a: list[ArenaAllocation] = []
-                drop_2b: list[ArenaAllocation] = []
-                with self._lock:
-                    self._release_entries_locked(
-                        deque(state.held_private.values()),
-                        from_pin_lease=False,
-                        drop_ip=drop_ip,
-                        drop_2a=drop_2a,
-                        drop_2b=drop_2b,
-                    )
-                    self._release_entries_locked(
-                        deque(state.held_pinned.values()),
-                        from_pin_lease=True,
-                        drop_ip=drop_ip,
-                        drop_2a=drop_2a,
-                        drop_2b=drop_2b,
-                    )
-                    self._release_pageable_locked(k for k in requests if k not in state.held_pinned)
-                self._finish_dropped(drop_ip, drop_2a, drop_2b)
+                self._rollback_fast_acquire(state, requests)
                 self._enforce_budgets()
             raise
 
@@ -1505,7 +1534,6 @@ class PinManager:
         if not requests:
             return self._finish_lease_off_lock(_AcquireState(requests=requests))
 
-        self._drain_pending_unregisters()
         while True:
             reaped_states: list[_LeaseState] = []
             drop_ip: list[_InPlaceEntry] = []
@@ -1514,16 +1542,26 @@ class PinManager:
             wait_ev: threading.Event | None = None
             fast_state: _AcquireState | None = None
             slow_state: _AcquireState | None = None
-            with self._lock:
-                self._reap_abandoned_leases_locked(reaped_states, drop_ip, drop_2a, drop_2b)
-                self._validate_sizes_locked(requests)
-                wait_ev = self._first_in_flight_locked(requests)
-                if wait_ev is None:
-                    fast_state = self._try_fast_acquire_locked(requests, pin=pin)
-                    if fast_state is None:
-                        slow_state = self._claim_slow_acquire_locked(requests)
-            self._clear_state_tensors(reaped_states)
-            self._finish_dropped(drop_ip, drop_2a, drop_2b)
+            try:
+                with self._lock:
+                    self._take_pending_unregisters_locked(drop_ip)
+                    self._reap_abandoned_leases_locked(reaped_states, drop_ip, drop_2a, drop_2b)
+                    self._validate_sizes_locked(requests)
+                    wait_ev = self._first_in_flight_locked(requests)
+                    if wait_ev is None:
+                        fast_state = self._try_fast_acquire_locked(requests, pin=pin)
+                        if fast_state is None:
+                            slow_state = self._claim_slow_acquire_locked(requests)
+            finally:
+                try:
+                    self._clear_state_tensors(reaped_states)
+                    self._finish_dropped(drop_ip, drop_2a, drop_2b)
+                except BaseException:
+                    if slow_state is not None:
+                        self._rollback_slow_acquire(slow_state)
+                    elif fast_state is not None:
+                        self._rollback_fast_acquire(fast_state, requests)
+                    raise
             if wait_ev is not None:
                 wait_ev.wait()
                 continue
@@ -1537,7 +1575,6 @@ class PinManager:
         requests = self._requests(tensors)
         if not requests:
             return
-        self._drain_pending_unregisters()
         while True:
             reaped_states: list[_LeaseState] = []
             drop_ip: list[_InPlaceEntry] = []
@@ -1545,6 +1582,7 @@ class PinManager:
             drop_2b: list[ArenaAllocation] = []
             wait_ev: threading.Event | None = None
             with self._lock:
+                self._take_pending_unregisters_locked(drop_ip)
                 self._reap_abandoned_leases_locked(reaped_states, drop_ip, drop_2a, drop_2b)
                 wait_ev = self._first_in_flight_locked(requests)
                 if wait_ev is None:
@@ -1950,9 +1988,8 @@ class PinManager:
         to_drain: deque[tuple[torch.cuda.Event, torch.Tensor]] = deque()
         with self._lock:
             self._clear_gen += 1
+            self._take_pending_unregisters_locked(drop_ip)
             self._reap_abandoned_leases_locked(reaped_states, drop_ip, drop_2a, drop_2b)
-            while self._pending_unregisters:
-                drop_ip.append(self._pending_unregisters.popleft())
             to_drain.extend(self._cleanup.pending_staging)
             self._cleanup.pending_staging.clear()
             while self._pinned_lru:
