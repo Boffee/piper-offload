@@ -1036,16 +1036,25 @@ def test_empty_shard_file_localization_zero_disk_reads(
     zero_b = FileTensor(FileSlice(ft_b.file_ref, 0, 0), torch.bfloat16, (32, 0))
     zero_dense = FileTensor(FileSlice(ft_dense.file_ref, 0, 0), torch.bfloat16, (0, 64))
 
-    # Non-singleton sharded FileTensors reject even on empty trailing uneven ranks to avoid rank divergence.
+    # Non-contiguous Shard(1) FileTensors reject even on empty trailing uneven ranks to avoid rank divergence.
     with _spy_disk_reads(monkeypatch) as (buf_reads, dir_reads):
         with pytest.raises(NotImplementedError, match="not yet supported"):
             _localize_factor_a(ft_a, 64, 0)
         with pytest.raises(NotImplementedError, match="not yet supported"):
-            _localize_factor_b(ft_b, 32, 0)
-        with pytest.raises(NotImplementedError, match="not yet supported"):
-            _localize_dense_source(ft_dense, full_shape=(32, 64), offsets=(32, 0), local_shape=(0, 64))
+            _localize_dense_source(
+                ft_dense,
+                full_shape=(32, 64),
+                offsets=(0, 64),
+                local_shape=(32, 0),
+                reference_offsets=(0, 0),
+                reference_local_shape=(32, 32),
+            )
 
-        # Globally empty and singleton-broadcast FileTensors localize cleanly with zero disk reads.
+        # Contiguous Shard(0) empty trailing shards, globally empty, and broadcast FileTensors localize cleanly.
+        s0_empty_b, s0_empty_b_shape = _localize_factor_b(ft_b, 32, 0)
+        s0_empty_dense = _localize_dense_source(
+            ft_dense, full_shape=(32, 64), offsets=(32, 0), local_shape=(0, 64)
+        )
         empty_a, empty_a_shape = _localize_factor_a(zero_a, 0, 0)
         empty_b, empty_b_shape = _localize_factor_b(zero_b, 0, 0)
         empty_dense = _localize_dense_source(
@@ -1062,6 +1071,8 @@ def test_empty_shard_file_localization_zero_disk_reads(
             cast(FileTensor, am["bcast.dense"]), full_shape=(32, 64), offsets=(0, 0), local_shape=(16, 64)
         )
     assert not buf_reads and not dir_reads
+    assert isinstance(s0_empty_b, FileTensor) and s0_empty_b.nbytes == 0 and s0_empty_b_shape == (0, 2)
+    assert isinstance(s0_empty_dense, FileTensor) and s0_empty_dense.nbytes == 0 and s0_empty_dense.shape == (0, 64)
     assert isinstance(empty_a, FileTensor) and empty_a.nbytes == 0 and empty_a_shape == (0, 0)
     assert isinstance(empty_b, FileTensor) and empty_b.nbytes == 0 and empty_b_shape == (0, 0)
     assert isinstance(empty_dense, FileTensor) and empty_dense.nbytes == 0 and empty_dense.shape == (0, 64)
@@ -1136,36 +1147,56 @@ def test_file_adapter_dtensor_replicate_and_sharded_guard(tmp_path: Path) -> Non
     ad_s0_mixed = Adapter.from_entries({"w.lora_A.weight": ft_a, "w.lora_B.weight": fix.lora1_b})
     ad_s1_mixed = Adapter.from_entries({"w.lora_A.weight": fix.lora1_a, "w.lora_B.weight": ft_b})
     ad_s0_ram = Adapter.from_state_dict({"w.lora_A.weight": fix.lora1_a, "w.lora_B.weight": fix.lora1_b})
+    ad_dense_ram = Adapter.from_state_dict({"w.delta.weight": fix.dense1})
     ad_sharded_lora = Adapter.from_entries({"w.lora_A.weight": ft_a, "w.lora_B.weight": ft_b})
     ad_sharded_dense = Adapter.from_entries({"w.delta.weight": ft_dense})
 
+    r1_a = torch.randn(1, 64, dtype=torch.bfloat16) * 0.05
+    r1_b = torch.randn(32, 1, dtype=torch.bfloat16) * 0.05
+    r1_path = tmp_path / "rank1.safetensors"
+    _write_safetensors(r1_path, {"a": r1_a, "b": r1_b})
+    r1_m = CheckpointManifest.open(r1_path)
+    ad_s1_r1_file = Adapter.from_entries({
+        "w.lora_A.weight": cast(FileTensor, r1_m["a"]),
+        "w.lora_B.weight": cast(FileTensor, r1_m["b"]),
+    })
+    ad_s1_r1_ram = Adapter.from_state_dict({"w.lora_A.weight": r1_a, "w.lora_B.weight": r1_b})
+
+    def _check_shell(
+        mesh: Any,
+        local_shape: tuple[int, int],
+        placement: Any,
+        pairs: list[tuple[Adapter, Adapter]],
+        bad: list[Adapter],
+    ) -> None:
+        off = store.bind(_make_bf16_dtensor_shell(mesh, local_shape, placement), OffloadConfig())
+        try:
+            for ad_f, ad_r in pairs:
+                _assert_dtensor_adapter_parity(off, ad_f, ad_r)
+            for bad_ad in bad:
+                with pytest.raises(NotImplementedError, match="not yet supported"):
+                    off.activate("cuda:0", adapters=[bad_ad])
+        finally:
+            off.deactivate()
+
     def check_rank(rank: int) -> None:
-        if rank != 0:
-            return
+        del rank
         mesh = init_device_mesh("cuda", (2,))
-        off_rep = store.bind(_make_bf16_dtensor_shell(mesh, (32, 64), Replicate()), OffloadConfig())
-        try:
-            _assert_dtensor_adapter_parity(off_rep, ad_rep, ad_rep_ram)
-        finally:
-            off_rep.deactivate()
-
-        off_s0 = store.bind(_make_bf16_dtensor_shell(mesh, (16, 64), Shard(0)), OffloadConfig())
-        try:
-            _assert_dtensor_adapter_parity(off_s0, ad_s0_mixed, ad_s0_ram)
-            for bad_ad in (ad_sharded_lora, ad_sharded_dense):
-                with pytest.raises(NotImplementedError, match="not yet supported"):
-                    off_s0.activate("cuda:0", adapters=[bad_ad])
-        finally:
-            off_s0.deactivate()
-
-        off_s1 = store.bind(_make_bf16_dtensor_shell(mesh, (32, 32), Shard(1)), OffloadConfig())
-        try:
-            _assert_dtensor_adapter_parity(off_s1, ad_s1_mixed, ad_s0_ram)
-            for bad_ad in (ad_sharded_lora, ad_sharded_dense):
-                with pytest.raises(NotImplementedError, match="not yet supported"):
-                    off_s1.activate("cuda:0", adapters=[bad_ad])
-        finally:
-            off_s1.deactivate()
+        _check_shell(mesh, (32, 64), Replicate(), [(ad_rep, ad_rep_ram)], [])
+        _check_shell(
+            mesh,
+            (16, 64),
+            Shard(0),
+            [(ad_s0_mixed, ad_s0_ram), (ad_sharded_lora, ad_s0_ram), (ad_sharded_dense, ad_dense_ram)],
+            [],
+        )
+        _check_shell(
+            mesh,
+            (32, 32),
+            Shard(1),
+            [(ad_s1_mixed, ad_s0_ram), (ad_s1_r1_file, ad_s1_r1_ram)],
+            [ad_sharded_lora, ad_sharded_dense],
+        )
 
     with SequentialExecutor("cuda:0") as ex:
         ex.run(check_rank)

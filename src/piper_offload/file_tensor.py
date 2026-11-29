@@ -471,4 +471,84 @@ class FileTensor:
             return torch.frombuffer(buf, dtype=self.dtype).reshape(self.shape)
 
 
-__all__ = ["FileRef", "FileSlice", "FileTensor"]
+def _validate_box_bounds(
+    base_shape: tuple[int, ...],
+    offsets: tuple[int, ...],
+    local_shape: tuple[int, ...],
+) -> None:
+    if len(offsets) != len(base_shape) or len(local_shape) != len(base_shape):
+        raise ValueError(
+            f"File slice dimensions must match source {base_shape}: "
+            f"offsets={offsets}, local_shape={local_shape}."
+        )
+    for dim_idx, (dim_size, off, size) in enumerate(zip(base_shape, offsets, local_shape, strict=True)):
+        _validate_exact_int(off, "offset", minimum=0)
+        _validate_exact_int(size, "local_shape", minimum=0)
+        if off + size > dim_size:
+            raise ValueError(
+                f"File slice range exceeds source dimensions: "
+                f"source={base_shape}, dim={dim_idx}, offset={off}, size={size}."
+            )
+
+
+def _is_contiguous_box(
+    base_shape: tuple[int, ...],
+    offsets: tuple[int, ...],
+    local_shape: tuple[int, ...],
+) -> bool:
+    seen_multi = False
+    for dim_size, off, size in zip(base_shape, offsets, local_shape, strict=True):
+        if seen_multi and (off != 0 or size != dim_size):
+            return False
+        if size > 1:
+            seen_multi = True
+    return True
+
+
+def narrow_file_tensor_contiguous(
+    source: FileTensor,
+    *,
+    offsets: tuple[int, ...],
+    local_shape: tuple[int, ...],
+    logical_shape: tuple[int, ...] | None = None,
+) -> FileTensor | None:
+    """Narrow ``source`` when the requested box forms a contiguous byte range, else ``None``."""
+    if not isinstance(source, FileTensor):
+        raise TypeError(f"Expected FileTensor, got {type(source).__name__}.")
+    base_shape = source.shape if logical_shape is None else tuple(logical_shape)
+    for dim in base_shape:
+        _validate_exact_int(dim, "logical_shape", minimum=0)
+    if logical_shape is not None and math.prod(base_shape) != source.numel:
+        raise ValueError(
+            f"Cannot interpret FileTensor of shape {source.shape} ({source.numel} elements) "
+            f"as logical shape {base_shape}."
+        )
+    _validate_box_bounds(base_shape, offsets, local_shape)
+    if logical_shape is None and tuple(local_shape) == source.shape and all(off == 0 for off in offsets):
+        return source
+    if any(size == 0 for size in local_shape):
+        return FileTensor(
+            FileSlice(source.file_ref, source.slice.offset, 0),
+            source.dtype,
+            tuple(local_shape),
+        )
+    if not _is_contiguous_box(base_shape, offsets, local_shape):
+        return None
+    elem_offset = 0
+    stride = 1
+    for dim_size, off in reversed(list(zip(base_shape, offsets, strict=True))):
+        elem_offset += off * stride
+        stride *= dim_size
+    elem_bytes = source.dtype.itemsize
+    return FileTensor(
+        FileSlice(
+            source.file_ref,
+            source.slice.offset + elem_offset * elem_bytes,
+            math.prod(local_shape) * elem_bytes,
+        ),
+        source.dtype,
+        tuple(local_shape),
+    )
+
+
+__all__ = ["FileRef", "FileSlice", "FileTensor", "narrow_file_tensor_contiguous"]

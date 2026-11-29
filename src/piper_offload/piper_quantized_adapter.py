@@ -26,10 +26,16 @@ from piper_kernels.weights.convrot.trellis import ConvRotTrellisTensor
 from piper_kernels.weights.nvfp4 import PiperNVFP4Tensor
 from piper_kernels.weights.sharding import shard_quantized_weight, trellis_row_shard_byte_range
 
-from ._nvfp4_projection import project_nvfp4_storage
+from ._nvfp4_projection import _narrow_axes, project_nvfp4_storage
 from .entries import QuantizedEntry
-from .file_tensor import FileTensor
-from .structured_adapter import StructuredHost, StructuredSlot, StructuredSnapshot, _KernelMergeStructuredAdapter
+from .file_tensor import FileTensor, narrow_file_tensor_contiguous
+from .structured_adapter import (
+    StructuredHost,
+    StructuredSlot,
+    StructuredSnapshot,
+    _KernelMergeStructuredAdapter,
+    _slot_numel,
+)
 from .tensor_adapters import capture_host_tensor, metadata_key
 
 __all__ = ["PiperQuantizedAdapter", "_PiperQuantizedMeta"]
@@ -89,21 +95,38 @@ def _require_positive_int(value: object, what: str) -> int:
 
 
 def _require_slot(
-    storage_map: Mapping[str, torch.Tensor | None],
+    storage_map: Mapping[str, StructuredSlot | None],
     name: str,
     label: str,
-) -> torch.Tensor:
+) -> StructuredSlot:
     tensor = storage_map.get(name)
     if tensor is None:
         raise RuntimeError(f"{label} host state is missing {name}.")
     return tensor
 
 
+def _slice_slot(
+    slot: StructuredSlot,
+    *,
+    offsets: tuple[int, ...],
+    local_shape: tuple[int, ...],
+) -> StructuredSlot:
+    if isinstance(slot, torch.Tensor):
+        axis_slices = tuple(zip(tuple(slot.shape), offsets, local_shape, strict=True))
+        return _narrow_axes(slot, axis_slices)
+    projected = narrow_file_tensor_contiguous(slot, offsets=offsets, local_shape=local_shape)
+    if projected is None:
+        raise NotImplementedError(
+            "Non-contiguous FileTensor shard projection is not yet supported."
+        )
+    return projected
+
+
 def _pack_projected_slots(
     state: StructuredHost[_PiperQuantizedMeta],
-    projected: Mapping[str, torch.Tensor | None],
+    projected: Mapping[str, StructuredSlot | None],
     target_shapes: Mapping[str, tuple[int, ...] | None] | None = None,
-) -> tuple[tuple[torch.Tensor | None, ...], tuple[tuple[int, ...] | None, ...] | None]:
+) -> tuple[tuple[StructuredSlot | None, ...], tuple[tuple[int, ...] | None, ...] | None]:
     storage = tuple(projected[name] for name in state.meta.storage_names)
     if target_shapes is None:
         return storage, None
@@ -130,11 +153,11 @@ def _require_2d_mergeable_nvfp4(weight: PiperNVFP4Tensor, label: str) -> PiperNV
 
 def _project_convrot_int8(
     state: StructuredHost[_PiperQuantizedMeta],
-    storage_map: dict[str, torch.Tensor | None],
+    storage_map: dict[str, StructuredSlot | None],
     meta_map: dict[str, Any],
     offsets: tuple[int, ...],
     local_shape: tuple[int, ...],
-) -> tuple[tuple[torch.Tensor | None, ...], tuple[tuple[int, ...] | None, ...] | None]:
+) -> tuple[tuple[StructuredSlot | None, ...], tuple[tuple[int, ...] | None, ...] | None]:
     qdata = _require_slot(storage_map, "qdata", "ConvRot INT8")
     scale = _require_slot(storage_map, "scale", "ConvRot INT8")
     if len(state.logical_shape) != 2 or qdata.ndim != 2:
@@ -145,9 +168,11 @@ def _project_convrot_int8(
     (global_rows, global_cols), (row_offset, col_offset), (local_rows, local_cols) = (
         _validate_matrix_shard("ConvRot INT8", state.logical_shape, offsets, local_shape)
     )
+    q_contig = qdata.is_contiguous() if isinstance(qdata, torch.Tensor) else True
+    s_contig = scale.is_contiguous() if isinstance(scale, torch.Tensor) else True
     if (
-        not qdata.is_contiguous()
-        or not scale.is_contiguous()
+        not q_contig
+        or not s_contig
         or tuple(qdata.shape) != (global_rows, global_cols)
         or tuple(scale.shape) != (global_rows, 1)
     ):
@@ -166,13 +191,16 @@ def _project_convrot_int8(
             f"(offset={col_offset}, size={local_cols}) must align to "
             f"rotation group_size {group_size}."
         )
-    qdata_local = qdata
-    scale_local = scale
-    if row_offset != 0 or local_rows != global_rows:
-        qdata_local = qdata_local.narrow(0, row_offset, local_rows)
-        scale_local = scale_local.narrow(0, row_offset, local_rows)
-    if col_offset != 0 or local_cols != global_cols:
-        qdata_local = qdata_local.narrow(1, col_offset, local_cols)
+    qdata_local = _slice_slot(
+        qdata,
+        offsets=(row_offset, col_offset),
+        local_shape=(local_rows, local_cols),
+    )
+    scale_local = _slice_slot(
+        scale,
+        offsets=(row_offset, 0),
+        local_shape=(local_rows, 1),
+    )
     return _pack_projected_slots(
         state,
         {
@@ -186,13 +214,12 @@ def _project_convrot_int8(
 def _project_nvfp4(
     cls_name: str,
     state: StructuredHost[_PiperQuantizedMeta],
-    storage_map: dict[str, torch.Tensor | None],
+    storage_map: dict[str, StructuredSlot | None],
     meta_map: dict[str, Any],
     offsets: tuple[int, ...],
     local_shape: tuple[int, ...],
-) -> tuple[tuple[torch.Tensor | None, ...], tuple[tuple[int, ...] | None, ...] | None]:
+) -> tuple[tuple[StructuredSlot | None, ...], tuple[tuple[int, ...] | None, ...] | None]:
     is_convrot = state.meta.wrapper_type is ConvRotNVFP4Tensor
-    group_size = 0
     if is_convrot:
         if len(state.logical_shape) != 2:
             raise ValueError(
@@ -202,6 +229,15 @@ def _project_nvfp4(
         group_size = _require_positive_int(
             meta_map.get("group_size"), f"{cls_name} rotation group_size"
         )
+        if len(offsets) == 2 and len(local_shape) == 2:
+            col_off, local_cols = offsets[1], local_shape[1]
+            if (col_off != 0 or local_cols != state.logical_shape[1]) and (
+                col_off % group_size != 0 or local_cols % group_size != 0
+            ):
+                raise ValueError(
+                    f"{cls_name} Shard(1) offset/width ({col_off}, {local_cols}) "
+                    f"must align to rotation group_size {group_size}."
+                )
     block_size = _require_positive_int(meta_map.get("block_size"), f"{cls_name} block_size")
     nvfp4_storage = tuple(storage_map.get(name) for name in _NVFP4_SLOTS)
     proj_storage, target_shapes = project_nvfp4_storage(
@@ -213,15 +249,6 @@ def _project_nvfp4(
         block_size=block_size,
         is_swizzled_scales=bool(meta_map["is_swizzled_scales"]),
     )
-    if is_convrot:
-        col_off, local_cols = offsets[1], local_shape[1]
-        if (col_off != 0 or local_cols != state.logical_shape[1]) and (
-            col_off % group_size != 0 or local_cols % group_size != 0
-        ):
-            raise ValueError(
-                f"{cls_name} Shard(1) offset/width ({col_off}, {local_cols}) "
-                f"must align to rotation group_size {group_size}."
-            )
     return _pack_projected_slots(
         state,
         dict(zip(_NVFP4_SLOTS, proj_storage, strict=True)),
@@ -229,13 +256,106 @@ def _project_nvfp4(
     )
 
 
-def _project_convrot_trellis(
+def _project_trellis_variable_row(
     state: StructuredHost[_PiperQuantizedMeta],
-    storage_map: dict[str, torch.Tensor | None],
+    storage_map: Mapping[str, StructuredSlot | None],
     meta_map: dict[str, Any],
     offsets: tuple[int, ...],
     local_shape: tuple[int, ...],
-) -> tuple[tuple[torch.Tensor | None, ...], tuple[tuple[int, ...] | None, ...] | None]:
+    *,
+    block_size: int,
+) -> tuple[tuple[StructuredSlot | None, ...], tuple[tuple[int, ...] | None, ...] | None]:
+    bitstreams = _require_slot(storage_map, "bitstreams", "ConvRot Trellis")
+    block_scales = _require_slot(storage_map, "block_scales", "ConvRot Trellis")
+    scale = _require_slot(storage_map, "scale", "ConvRot Trellis")
+    row_widths = _require_slot(storage_map, "row_widths", "ConvRot Trellis")
+    global_rows, global_cols = state.logical_shape[0], state.logical_shape[1]
+    row_offset, col_offset = offsets[0], offsets[1]
+    local_rows, local_cols = local_shape[0], local_shape[1]
+    blocks_per_row = global_cols // block_size
+    col_sharded = col_offset != 0 or local_cols != global_cols
+
+    if bitstreams.ndim != 1 or tuple(row_widths.shape) != (global_rows,):
+        raise ValueError(
+            "ConvRot Trellis variable-row shard projection requires 1-D bitstreams and "
+            f"row_widths ({global_rows},), got bitstreams={tuple(bitstreams.shape)}, "
+            f"row_widths={tuple(row_widths.shape)}."
+        )
+    has_file_slot = any(
+        isinstance(slot, FileTensor) for slot in (bitstreams, block_scales, scale, row_widths)
+    )
+    if col_sharded and has_file_slot:
+        raise NotImplementedError(
+            "Variable-row ConvRotTrellisTensor Shard(1) on FileTensor entries is not yet supported."
+        )
+    row_widths_cpu = row_widths if isinstance(row_widths, torch.Tensor) else row_widths.read_cpu()
+    bitstreams_numel = _slot_numel(bitstreams)
+    byte_range = trellis_row_shard_byte_range(
+        row_widths_cpu,
+        blocks_per_row=blocks_per_row,
+        start=row_offset,
+        length=local_rows,
+        block_size=block_size,
+    )
+    total_bytes = int(row_widths_cpu.sum(dtype=torch.int64).item()) * blocks_per_row
+    if total_bytes > bitstreams_numel:
+        raise ValueError(
+            "ConvRot Trellis variable-row bitstreams is shorter than row_widths requires: "
+            f"need {total_bytes} bytes, got {bitstreams_numel}."
+        )
+    if not col_sharded:
+        return _pack_projected_slots(
+            state,
+            {
+                "bitstreams": _slice_slot(
+                    bitstreams,
+                    offsets=(byte_range.offset,),
+                    local_shape=(byte_range.length,),
+                ),
+                "block_scales": _slice_slot(
+                    block_scales,
+                    offsets=(row_offset, 0),
+                    local_shape=(local_rows, blocks_per_row),
+                ),
+                "scale": _slice_slot(
+                    scale,
+                    offsets=(row_offset, 0),
+                    local_shape=(local_rows, 1),
+                ),
+                "row_widths": _slice_slot(
+                    row_widths,
+                    offsets=(row_offset,),
+                    local_shape=(local_rows,),
+                ),
+            },
+        )
+
+    if not (
+        isinstance(bitstreams, torch.Tensor)
+        and isinstance(block_scales, torch.Tensor)
+        and isinstance(scale, torch.Tensor)
+        and isinstance(row_widths, torch.Tensor)
+    ):
+        raise TypeError("Expected CPU torch.Tensor slots for variable-row Shard(1) projection.")
+    row_tensors = {
+        "bitstreams": bitstreams.narrow(0, byte_range.offset, byte_range.length),
+        "block_scales": block_scales.narrow(0, row_offset, local_rows),
+        "scale": scale.narrow(0, row_offset, local_rows),
+        "row_widths": row_widths.narrow(0, row_offset, local_rows),
+    }
+    row_weight = state.meta.wrapper_type.from_storage(row_tensors, meta_map)
+    col_weight = shard_quantized_weight(row_weight, dim=1, start=col_offset, length=local_cols)
+    sharded_tensors, _ = col_weight.as_storage()
+    return _pack_projected_slots(state, sharded_tensors)
+
+
+def _project_convrot_trellis(
+    state: StructuredHost[_PiperQuantizedMeta],
+    storage_map: dict[str, StructuredSlot | None],
+    meta_map: dict[str, Any],
+    offsets: tuple[int, ...],
+    local_shape: tuple[int, ...],
+) -> tuple[tuple[StructuredSlot | None, ...], tuple[tuple[int, ...] | None, ...] | None]:
     bitstreams = _require_slot(storage_map, "bitstreams", "ConvRot Trellis")
     block_scales = _require_slot(storage_map, "block_scales", "ConvRot Trellis")
     scale = _require_slot(storage_map, "scale", "ConvRot Trellis")
@@ -253,7 +373,7 @@ def _project_convrot_trellis(
             f"ConvRot Trellis width {global_cols} must divide by block_size {block_size}."
         )
     if any(
-        t is not None and not t.is_contiguous()
+        isinstance(t, torch.Tensor) and not t.is_contiguous()
         for t in (bitstreams, block_scales, scale, row_widths)
     ):
         raise ValueError("ConvRot Trellis shard projection requires contiguous storage.")
@@ -284,56 +404,42 @@ def _project_convrot_trellis(
                 f"block_size {block_size}."
             )
 
-    if row_widths is None:
-        if bitstreams.ndim != 3 or tuple(bitstreams.shape[:2]) != (global_rows, blocks_per_row):
-            raise ValueError(
-                "ConvRot Trellis uniform shard projection requires 3-D bitstreams "
-                f"[out, blocks, bytes], got shape {tuple(bitstreams.shape)}."
-            )
-        bit_local = bitstreams.narrow(0, row_offset, local_rows) if row_sharded else bitstreams
-        bscale_local = block_scales.narrow(0, row_offset, local_rows) if row_sharded else block_scales
-        scale_local = scale.narrow(0, row_offset, local_rows) if row_sharded else scale
-        if col_sharded:
-            b_start = col_offset // block_size
-            b_len = local_cols // block_size
-            bit_local = bit_local.narrow(1, b_start, b_len)
-            bscale_local = bscale_local.narrow(1, b_start, b_len)
-        return _pack_projected_slots(
+    if row_widths is not None:
+        return _project_trellis_variable_row(
             state,
-            {"bitstreams": bit_local, "block_scales": bscale_local, "scale": scale_local},
+            storage_map,
+            meta_map,
+            offsets,
+            local_shape,
+            block_size=block_size,
         )
 
-    if bitstreams.ndim != 1 or tuple(row_widths.shape) != (global_rows,):
+    b_start = col_offset // block_size
+    b_len = local_cols // block_size
+    if bitstreams.ndim != 3 or tuple(bitstreams.shape[:2]) != (global_rows, blocks_per_row):
         raise ValueError(
-            "ConvRot Trellis variable-row shard projection requires 1-D bitstreams and "
-            f"row_widths ({global_rows},), got bitstreams={tuple(bitstreams.shape)}, "
-            f"row_widths={tuple(row_widths.shape)}."
+            "ConvRot Trellis uniform shard projection requires 3-D bitstreams "
+            f"[out, blocks, bytes], got shape {tuple(bitstreams.shape)}."
         )
-    byte_range = trellis_row_shard_byte_range(
-        row_widths,
-        blocks_per_row=blocks_per_row,
-        start=row_offset,
-        length=local_rows,
-        block_size=block_size,
+    bit_local = _slice_slot(
+        bitstreams,
+        offsets=(row_offset, b_start, 0),
+        local_shape=(local_rows, b_len, bitstreams.shape[2]),
     )
-    if byte_range.offset + byte_range.length > bitstreams.numel():
-        raise ValueError(
-            "ConvRot Trellis variable-row bitstreams is shorter than row_widths requires: "
-            f"need {byte_range.offset + byte_range.length} bytes, got {bitstreams.numel()}."
-        )
-    row_tensors = {
-        "bitstreams": bitstreams.narrow(0, byte_range.offset, byte_range.length),
-        "block_scales": block_scales.narrow(0, row_offset, local_rows),
-        "scale": scale.narrow(0, row_offset, local_rows),
-        "row_widths": row_widths.narrow(0, row_offset, local_rows),
-    }
-    if not col_sharded:
-        return _pack_projected_slots(state, row_tensors)
-
-    row_weight = state.meta.wrapper_type.from_storage(row_tensors, meta_map)
-    col_weight = shard_quantized_weight(row_weight, dim=1, start=col_offset, length=local_cols)
-    sharded_tensors, _ = col_weight.as_storage()
-    return _pack_projected_slots(state, sharded_tensors)
+    bscale_local = _slice_slot(
+        block_scales,
+        offsets=(row_offset, b_start),
+        local_shape=(local_rows, b_len),
+    )
+    scale_local = (
+        _slice_slot(scale, offsets=(row_offset, 0), local_shape=(local_rows, 1))
+        if row_sharded
+        else scale
+    )
+    return _pack_projected_slots(
+        state,
+        {"bitstreams": bit_local, "block_scales": bscale_local, "scale": scale_local},
+    )
 
 
 class PiperQuantizedAdapter(_KernelMergeStructuredAdapter[_PiperQuantizedMeta]):
@@ -452,14 +558,7 @@ class PiperQuantizedAdapter(_KernelMergeStructuredAdapter[_PiperQuantizedMeta]):
         local_shape: tuple[int, ...],
     ) -> tuple[StructuredHost[_PiperQuantizedMeta], tuple[object, ...]]:
         """Project a host shard across supported ``QuantizedWeight`` subclasses."""
-        if any(isinstance(slot, FileTensor) for slot in state.storage):
-            raise NotImplementedError(
-                "DTensor shard projection for file-backed QuantizedWeight is not yet supported."
-            )
-        storage_map = cast(
-            dict[str, torch.Tensor | None],
-            dict(zip(state.meta.storage_names, state.storage, strict=True)),
-        )
+        storage_map = dict(zip(state.meta.storage_names, state.storage, strict=True))
         meta_map = dict(state.meta.metadata)
         weight_type = state.meta.wrapper_type
 

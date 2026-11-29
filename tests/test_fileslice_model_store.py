@@ -850,7 +850,7 @@ def test_trellis_entry_corrupt_file_row_widths_rejected_before_gpu_kernel(
 # ---------------------------------------------------------------------------
 
 
-def test_dtensor_file_backed_bind_rejected_interim(
+def test_dtensor_file_backed_noncontiguous_and_source_bind_rejected(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -861,15 +861,17 @@ def test_dtensor_file_backed_bind_rejected_interim(
 
     fix = _create_all_formats_fixture(tmp_path)
     st = CheckpointManifest.open(fix.safetensors_path)
+    gg = CheckpointManifest.open(fix.gguf_path)
     store_dense = ModelStore.from_entries({"w": st["dense"]})
     store_nv = ModelStore.from_entries({"w": _build_quant_entry_from_manifest(st, *fix.key_maps["nv_swiz"])})
+    store_gg = ModelStore.from_entries({"w": gg["weight"]})
 
     def check_rank(_rank: int) -> None:
         mesh = DeviceMesh("cpu", [0, 1])
         for store, gshape, lshape, placement in (
-            (store_dense, (64, 64), (64, 64), Replicate()),
-            (store_dense, (64, 64), (32, 64), Shard(0)),
-            (store_nv, (128, 128), (128, 128), Replicate()),
+            (store_dense, (64, 64), (64, 32), Shard(1)),
+            (store_nv, (128, 128), (128, 64), Shard(1)),
+            (store_gg, (64, 64), (64, 64), Replicate()),
         ):
             sh = nn.Module()
             sh.w = _make_meta_shard_dtensor(mesh, gshape, lshape, [placement])

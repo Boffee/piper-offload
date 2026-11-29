@@ -143,18 +143,17 @@ class HostParam:
 
         Projection supports ``Replicate`` and contiguous ``Shard(dim)``
         placements across CPU and CUDA/HIP meshes for plain tensors and
-        supported non-``nn.Parameter``-subclass quantized tensors. Where the
-        format's layout permits, host backing stays a zero-copy view or alias
-        of the full source allocation without allocating a rank-local copy;
-        variable-width layouts (such as variable-row ``ConvRotTrellisTensor``
-        under ``Shard(1)``) re-pack rank-local storage.
+        supported non-``nn.Parameter``-subclass quantized tensors (and
+        all-``Replicate`` or contiguous ``Shard(0)`` placements for
+        handle-free :class:`FileTensor` and :class:`QuantizedEntry` sources).
+        Where the format's layout permits, host backing stays a zero-copy view
+        or alias of the full source allocation (or narrowed file slice) without
+        allocating a rank-local copy; variable-width layouts (such as RAM
+        variable-row ``ConvRotTrellisTensor`` under ``Shard(1)``) re-pack
+        rank-local storage.
         """
         if source.is_meta:
             raise ValueError("DTensor projection source must own physical host storage.")
-        if source.is_file_backed:
-            raise NotImplementedError(
-                "DTensor projection for file-backed HostParam entries is not yet supported."
-            )
         if target.requires_grad:
             raise ValueError(
                 "DTensor projection supports frozen inference parameters only (requires_grad=False)."
@@ -172,6 +171,11 @@ class HostParam:
                 source.adapter,
                 source.host_state,
                 representation,
+                source_shape=source.logical_shape,
+                source_layout_signature=cast(
+                    tuple[object, ...],
+                    source.target_layout[1],
+                ),
             )
         projected = cls.__new__(cls)
         projected._init_from_host_state(

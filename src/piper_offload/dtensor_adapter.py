@@ -33,9 +33,12 @@ non-``nn.Parameter``-subclass quantized host parameter (such as Piper
 :class:`~piper_offload.tensor_adapters.ShardProjectionTensorAdapter`). The
 target DTensor supplies only its distributed layout and may use a meta local
 tensor; host storage remains a zero-copy view or alias of the original host
-allocation (including mmap-backed checkpoint storage) where the format's layout
-permits, or re-packs rank-local streams when required by variable-width layouts
-such as variable-row ``ConvRotTrellisTensor`` ``Shard(1)``. Non-canonical
+allocation (including mmap-backed checkpoint storage and narrowed handle-free
+:class:`~piper_offload.FileTensor` / :class:`~piper_offload.QuantizedEntry`
+slices for all-``Replicate`` and contiguous ``Shard(0)`` placements, whose
+resting local shards stay on ``meta``) where the format's layout permits, or
+re-packs rank-local streams when required by variable-width layouts such as
+RAM variable-row ``ConvRotTrellisTensor`` ``Shard(1)``. Non-canonical
 projected shards (such as column-sharded quantized matrices) rest on CPU in a
 minimal zero-allocation placeholder until CUDA activation materializes contiguous
 ``1/P`` device shards.
@@ -68,6 +71,7 @@ from typing import Any, cast
 import torch
 from torch import nn
 
+from ._convrot_int8_source import ConvRotInt8SourceAdapter
 from ._dtensor import (
     Replicate,
     Shard,
@@ -79,6 +83,7 @@ from ._dtensor import (
     rebuild_dtensor,
     require_dtensor,
 )
+from .file_tensor import FileTensor
 from .pin_manager import HostSource
 from .seeding import derive_seed
 from .structured_adapter import _ProjectedStructuredShard
@@ -88,10 +93,13 @@ from .tensor_adapters import (
     LogicalShapeTensorAdapter,
     LoRAMergeTensorAdapter,
     LoRAMergeValidationTensorAdapter,
+    MaterializeCpuTensorAdapter,
     ShardProjectionTensorAdapter,
     TensorAdapter,
+    ValidationRepresentationTensorAdapter,
     accepts_bind_target,
     adapter_name,
+    clone_host_state,
 )
 from .tensor_adapters import (
     gpu_target_bytes as _gpu_target_bytes,
@@ -393,6 +401,11 @@ def _source_tensor_data(
     *,
     mode: str,
 ) -> torch.Tensor:
+    if isinstance(source_adapter, ConvRotInt8SourceAdapter):
+        raise NotImplementedError(
+            f"DTensor {mode} projection supports adapters whose local shard "
+            "reconstructs without an nn.Parameter subclass wrapper."
+        )
     source_cpu = source_adapter.cpu_param(source_state)
     if (
         issubclass(type(source_cpu), nn.Parameter)
@@ -405,6 +418,15 @@ def _source_tensor_data(
     return source_cpu.data
 
 
+def _inner_validation_representation(
+    inner_adapter: TensorAdapter[Any, Any],
+    inner_state: object,
+) -> torch.Tensor:
+    if isinstance(inner_adapter, ValidationRepresentationTensorAdapter):
+        return inner_adapter.validation_representation(inner_state)
+    return inner_adapter.cpu_param(inner_state).data
+
+
 def _validate_dtensor_wrapping(
     local: torch.Tensor,
     cpu_mesh: Any,  # noqa: ANN401
@@ -413,34 +435,29 @@ def _validate_dtensor_wrapping(
     stride: tuple[int, ...],
     *,
     mode: str,
+    active_probe: torch.Tensor | None = None,
 ) -> None:
     """Preflight DTensor and Parameter wrapping before model mutation."""
+    candidates: list[torch.Tensor] = []
     if type(local) is not torch.Tensor:
+        candidates.append(local)
+    probe = local._meta_tensor if isinstance(local, _ProjectedStructuredShard) else active_probe
+    if probe is not None and type(probe) is not torch.Tensor and probe is not local:
+        candidates.append(probe)
+    for cand in candidates:
         try:
             # Validate during preflight that DTensor wrapping and Parameter
             # wrapping succeed for this tensor subclass (some subclasses lack
             # aten.view and would otherwise fail late during install_host after
             # earlier components mutated the shell).
             nn.Parameter(
-                rebuild_dtensor(local, cpu_mesh, placements, shape, stride),
+                rebuild_dtensor(cand, cpu_mesh, placements, shape, stride),
                 requires_grad=False,
             )
         except (AssertionError, NotImplementedError, RuntimeError, IndexError) as exc:
             raise NotImplementedError(
                 f"DTensor {mode} projection requires a local tensor representation "
-                f"compatible with DTensor wrapping ({type(local).__name__}): {exc}"
-            ) from exc
-    if isinstance(local, _ProjectedStructuredShard):
-        meta_tensor = local._meta_tensor
-        try:
-            nn.Parameter(
-                rebuild_dtensor(meta_tensor, cpu_mesh, placements, shape, stride),
-                requires_grad=False,
-            )
-        except (AssertionError, NotImplementedError, RuntimeError, IndexError) as exc:
-            raise NotImplementedError(
-                f"DTensor {mode} projection requires an active local tensor "
-                f"representation compatible with DTensor wrapping ({type(meta_tensor).__name__}): {exc}"
+                f"compatible with DTensor wrapping ({type(cand).__name__}): {exc}"
             ) from exc
 
 
@@ -449,6 +466,9 @@ def _project_replicated_host(
     source_state: object,
     dt: Any,  # noqa: ANN401
     placements: tuple[object, ...],
+    *,
+    source_shape: tuple[int, ...] | None = None,
+    source_layout_signature: tuple[object, ...] | None = None,
 ) -> _DTensorHost:
     """Project an unsharded host backing onto an all-``Replicate`` DTensor."""
     source_data = _source_tensor_data(
@@ -456,10 +476,16 @@ def _project_replicated_host(
         source_state,
         mode="Replicate",
     )
-    if tuple(source_data.shape) != tuple(dt.shape):
+    resolved_shape = tuple(source_data.shape) if source_shape is None else source_shape
+    if resolved_shape != tuple(dt.shape):
         raise ValueError("DTensor projection source and target shapes must match.")
     target_local = local_shard(dt)
-    inner_layout_signature = source_adapter.layout_signature(source_data)
+    active_source = _inner_validation_representation(source_adapter, source_state)
+    inner_layout_signature = (
+        source_adapter.layout_signature(active_source)
+        if source_layout_signature is None
+        else source_layout_signature
+    )
     if not accepts_bind_target(
         source_adapter,
         source_state,
@@ -470,7 +496,7 @@ def _project_replicated_host(
             "DTensor projection local target does not match the replicated source layout."
         )
     cpu_mesh = cpu_mesh_for(dt.device_mesh)
-    stride = source_data.stride()
+    stride = active_source.stride()
     _validate_dtensor_wrapping(
         source_data,
         cpu_mesh,
@@ -478,6 +504,7 @@ def _project_replicated_host(
         dt.shape,
         stride,
         mode="Replicate",
+        active_probe=active_source,
     )
     return _DTensorHost(
         inner=source_adapter,
@@ -498,6 +525,10 @@ def _project_sharded_host(
     placements: tuple[object, ...],
     local_shape: tuple[int, ...],
     offsets: tuple[int, ...],
+    *,
+    source_shape: tuple[int, ...] | None = None,
+    rank0_shape: tuple[int, ...] | None = None,
+    rank0_offsets: tuple[int, ...] | None = None,
 ) -> _DTensorHost:
     """Project a zero-copy view of a host parameter onto a sharded DTensor."""
     if not isinstance(source_adapter, ShardProjectionTensorAdapter):
@@ -509,8 +540,23 @@ def _project_sharded_host(
         source_state,
         mode="Shard",
     )
-    if tuple(source_data.shape) != tuple(dt.shape):
+    resolved_shape = tuple(source_data.shape) if source_shape is None else source_shape
+    if resolved_shape != tuple(dt.shape):
         raise ValueError("DTensor projection source and target shapes must match.")
+    # On uneven multi-rank shards, validate worst-case rank-0 contiguity so
+    # trailing smaller/empty ranks never accept a FileTensor placement that
+    # rank 0 rejects.
+    if (
+        rank0_shape is not None
+        and rank0_offsets is not None
+        and rank0_shape != local_shape
+        and any(isinstance(src, FileTensor) for src in source_adapter.storage_tensors(source_state))
+    ):
+        source_adapter.project_shard(
+            source_state,
+            offsets=rank0_offsets,
+            local_shape=rank0_shape,
+        )
     inner_state, inner_layout_signature = source_adapter.project_shard(
         source_state,
         offsets=offsets,
@@ -527,7 +573,8 @@ def _project_sharded_host(
             "DTensor projection local target does not match the projected shard layout."
         )
     cpu_mesh = cpu_mesh_for(dt.device_mesh)
-    stride = source_data.stride()
+    active_source = _inner_validation_representation(source_adapter, source_state)
+    stride = active_source.stride()
     local_cpu = source_adapter.cpu_param(inner_state).data
     _validate_dtensor_wrapping(
         local_cpu,
@@ -536,6 +583,7 @@ def _project_sharded_host(
         dt.shape,
         stride,
         mode="Shard",
+        active_probe=_inner_validation_representation(source_adapter, inner_state),
     )
     return _DTensorHost(
         inner=source_adapter,
@@ -667,6 +715,9 @@ class DTensorAdapter:
         source_adapter: TensorAdapter[Any, Any],
         source_state: object,
         target: torch.Tensor,
+        *,
+        source_shape: tuple[int, ...] | None = None,
+        source_layout_signature: tuple[object, ...] | None = None,
     ) -> _DTensorHost:
         """Project a full host parameter into a zero-copy ``DTensor`` view."""
         dt = require_dtensor(target)
@@ -693,7 +744,15 @@ class DTensorAdapter:
                 source_state,
                 dt,
                 placements,
+                source_shape=source_shape,
+                source_layout_signature=source_layout_signature,
             )
+        rank0_shape, rank0_offsets = _local_shape_and_offsets(
+            tuple(dt.shape),
+            tuple(dt.device_mesh.shape),
+            (0,) * len(dt.device_mesh.shape),
+            placements,
+        )
         return _project_sharded_host(
             source_adapter,
             source_state,
@@ -701,6 +760,9 @@ class DTensorAdapter:
             placements,
             local_shape,
             offsets,
+            source_shape=source_shape,
+            rank0_shape=rank0_shape,
+            rank0_offsets=rank0_offsets,
         )
 
     @staticmethod
@@ -713,11 +775,56 @@ class DTensorAdapter:
         # store and a deactivated block is still a DTensor), using the cached
         # CPU mesh captured at construction so deactivation neither allocates
         # GPU memory nor requires an active distributed context. The local
-        # aliases the inner adapter's host storage.
+        # aliases the inner adapter's host storage (or resting meta for FileTensor).
         with torch.inference_mode(False):
             local = state.inner.cpu_param(state.inner_state).data
             dt = rebuild_dtensor(
                 local,
+                state.cpu_mesh,
+                state.placements,
+                state.shape,
+                state.stride,
+            )
+            return nn.Parameter(dt, requires_grad=False)
+
+    @staticmethod
+    def validation_representation(state: _DTensorHost) -> torch.Tensor:
+        """Return a CPU or ``meta`` DTensor representation for merge validation."""
+        with torch.inference_mode(False):
+            local = _inner_validation_representation(state.inner, state.inner_state)
+            return rebuild_dtensor(
+                local,
+                state.cpu_mesh,
+                state.placements,
+                state.shape,
+                state.stride,
+            )
+
+    @staticmethod
+    def materialize_cpu_param(
+        state: _DTensorHost,
+        *,
+        clone: bool = False,
+    ) -> nn.Parameter:
+        """Materialize the local shard on CPU and replay the ``DTensor`` wrapper."""
+        with torch.inference_mode(False):
+            if isinstance(state.inner, MaterializeCpuTensorAdapter):
+                local_param = state.inner.materialize_cpu_param(
+                    state.inner_state,
+                    clone=clone,
+                )
+            elif clone:
+                local_cpu = state.inner.cpu_param(state.inner_state)
+                cloned_inner = clone_host_state(
+                    state.inner,
+                    local_cpu.data,
+                    state.inner_state,
+                )
+                local_param = state.inner.cpu_param(cloned_inner)
+            else:
+                local_param = state.inner.cpu_param(state.inner_state)
+            dt = rebuild_dtensor(
+                local_param.data,
                 state.cpu_mesh,
                 state.placements,
                 state.shape,
@@ -760,6 +867,20 @@ class DTensorAdapter:
         """Return this rank's local merge shape and global offsets."""
         context = _layout_context(target)
         return context.local_shape, context.offsets
+
+    @staticmethod
+    def merge_rank0_local_shape_and_offsets(
+        target: torch.Tensor,
+    ) -> tuple[tuple[int, ...], tuple[int, ...]]:
+        """Return rank-0's worst-case local merge shape and offsets for uniform validation."""
+        dt = require_dtensor(target)
+        mesh_shape = tuple(dt.device_mesh.shape)
+        return _local_shape_and_offsets(
+            tuple(dt.shape),
+            mesh_shape,
+            (0,) * len(mesh_shape),
+            tuple(dt.placements),
+        )
 
     @staticmethod
     def validate_lora_merge(

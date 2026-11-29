@@ -34,7 +34,7 @@ import torch
 from torch import nn
 
 from ._devices import canonical_device
-from .file_tensor import FileTensor
+from .file_tensor import FileTensor, narrow_file_tensor_contiguous
 from .pin_manager import HostSource, transfer_
 
 __all__ = [
@@ -82,10 +82,11 @@ def host_state_is_owned[HostStateT](
 ) -> bool:
     """Whether every physical tensor of ``state`` lives in storage this process allocated.
 
-    A view into a file mapping, or into a buffer the process did not
-    allocate, is not owned. Piper never writes into a file mapping: file-backed
-    checkpoint storage stays read-only while owned copies or direct I/O serve
-    transfers, so merge targets modified in place must be owned first.
+    A view into a file mapping, a :class:`FileTensor`, or into a buffer the
+    process did not allocate is not owned. Piper never writes into a file
+    mapping: file-backed checkpoint storage stays read-only while owned copies
+    or direct I/O serve transfers, so merge targets modified in place must be
+    owned first.
     """
     return all(
         isinstance(tensor, torch.Tensor) and tensor.untyped_storage().resizable()
@@ -979,8 +980,21 @@ class RegularAdapter:
     ) -> tuple[_RegularHost, tuple[object, ...]]:
         """Project a zero-copy host view for a contiguous ``DTensor`` shard."""
         source = state.data
-        if not isinstance(source, torch.Tensor):
-            raise NotImplementedError("DTensor shard projection for FileTensor is not yet supported.")
+        if isinstance(source, FileTensor):
+            projected = narrow_file_tensor_contiguous(
+                source,
+                offsets=offsets,
+                local_shape=local_shape,
+            )
+            if projected is None:
+                raise NotImplementedError(
+                    "Non-contiguous FileTensor shard projection is not yet supported; "
+                    "use Replicate, Shard(0), or CPU tensor backing."
+                )
+            return (
+                _RegularHost(data=projected),
+                (tuple(projected.shape), projected.dtype, torch.strided),
+            )
         if len(offsets) != source.ndim or len(local_shape) != source.ndim:
             raise ValueError(
                 "Shard projection dimensions must match the source tensor: "
@@ -1221,11 +1235,12 @@ class RegularAdapter:
             return RegularAdapter.capture_host_view(state.data.select(dim, index))
         resolved_dim = dim if dim >= 0 else dim + state.data.ndim
         resolved_idx = index if index >= 0 else index + dim_size
+        offsets = tuple(resolved_idx if d == resolved_dim else 0 for d in range(state.data.ndim))
+        box_shape = tuple(1 if d == resolved_dim else s for d, s in enumerate(state.data.shape))
+        sliced = narrow_file_tensor_contiguous(state.data, offsets=offsets, local_shape=box_shape)
         target_shape = tuple(s for d, s in enumerate(state.data.shape) if d != resolved_dim)
-        if all(s == 1 for d, s in enumerate(state.data.shape) if d < resolved_dim):
-            flat_rows = state.data.reshape((dim_size, -1))
-            sliced = flat_rows.slice_dim0(resolved_idx, resolved_idx + 1).reshape(target_shape)
-            return _RegularHost(data=sliced)
+        if sliced is not None:
+            return _RegularHost(data=sliced.reshape(target_shape))
         raise NotImplementedError(
             "RegularAdapter.slice_host on a FileTensor only supports contiguous outer slices (such as dim=0)."
         )
