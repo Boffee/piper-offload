@@ -6,6 +6,7 @@ import gc
 import mmap
 import os
 import random
+import stat
 import sys
 import weakref
 from pathlib import Path
@@ -75,6 +76,7 @@ class TestFileRef:
         path.write_bytes(b"abcd")
 
         fake_stat = SimpleNamespace(
+            st_mode=stat.S_IFREG | 0o644,
             st_dev=7,
             st_ino=0,
             st_size=4,
@@ -173,6 +175,20 @@ class TestFileRef:
         with path.open("rb") as f:
             ref = FileRef.from_fd(path, f.fileno())
         assert ref.ctime_ns is None
+
+    def test_from_fd_and_verify_fd_reject_non_regular_descriptors(self, tmp_path: Path) -> None:
+        path = tmp_path / "regular.bin"
+        path.write_bytes(b"1234")
+        ref = _capture_ref(path)
+        r_fd, w_fd = os.pipe()
+        try:
+            with pytest.raises(OSError, match="not a regular file"):
+                FileRef.from_fd(path, r_fd)
+            with pytest.raises(OSError, match="not a regular file"):
+                ref.verify_fd(r_fd)
+        finally:
+            os.close(r_fd)
+            os.close(w_fd)
 
 
 class TestFileSlice:

@@ -86,6 +86,8 @@ class FileRef:
         _validate_int(fd, "fd", minimum=0)
         resolved = Path(path).resolve()
         st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(f"File {resolved} is not a regular file.")
         if st.st_ino == 0:
             raise OSError(
                 f"Cannot create FileRef for {resolved}: filesystem reported st_ino == 0 "
@@ -105,6 +107,8 @@ class FileRef:
         """Verify that open descriptor ``fd`` still matches this :class:`FileRef`."""
         _validate_int(fd, "fd", minimum=0)
         st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(f"File {self.path} is not a regular file.")
         mismatches: list[str] = []
         if st.st_dev != self.dev or st.st_ino != self.ino:
             mismatches.append(f"identity ({st.st_dev}, {st.st_ino}) != ({self.dev}, {self.ino})")
@@ -190,12 +194,6 @@ def _seek_readinto_exact(
         done += count
 
 
-def _check_regular_fd(ref: FileRef, fd: int) -> None:
-    if not stat.S_ISREG(os.fstat(fd).st_mode):
-        raise OSError(f"File {ref.path} is not a regular file.")
-    ref.verify_fd(fd)
-
-
 @contextmanager
 def open_verified_file_ref(ref: FileRef) -> Iterator[int | io.FileIO]:
     """Open ``ref.path`` non-blockingly on POSIX, verify regular-file & ``FileRef`` identity, and close."""
@@ -212,7 +210,7 @@ def open_verified_file_ref(ref: FileRef) -> Iterator[int | io.FileIO]:
     if preadv is not None or pread is not None:
         fd = os.open(ref.path, os.O_RDONLY | nonblock | cloexec)
         try:
-            _check_regular_fd(ref, fd)
+            ref.verify_fd(fd)
             yield fd
         finally:
             os.close(fd)
@@ -221,7 +219,7 @@ def open_verified_file_ref(ref: FileRef) -> Iterator[int | io.FileIO]:
     if hasattr(os, "O_NONBLOCK"):
         fd = os.open(ref.path, os.O_RDONLY | nonblock | cloexec)
         try:
-            _check_regular_fd(ref, fd)
+            ref.verify_fd(fd)
             raw = cast(io.FileIO, os.fdopen(fd, "rb", buffering=0))
         except BaseException:
             os.close(fd)
@@ -231,7 +229,7 @@ def open_verified_file_ref(ref: FileRef) -> Iterator[int | io.FileIO]:
         return
 
     with open(ref.path, "rb", buffering=0) as raw:
-        _check_regular_fd(ref, raw.fileno())
+        ref.verify_fd(raw.fileno())
         yield raw
 
 

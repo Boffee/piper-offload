@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import errno
 import gc
 import mmap
@@ -12,7 +13,7 @@ import tempfile
 import threading
 import time
 import weakref
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from pathlib import Path
@@ -1615,3 +1616,123 @@ class TestDirectFileReaderFileRef:
             cache.release(ref, handle)  # type: ignore[arg-type]
         assert events == ["reap", "close"]
         assert cache.idle_count == 0
+
+    @staticmethod
+    def _run_fifo_bounded(fifo_path: Path, fn: Callable[[], object], *, timeout: float = 2.0) -> object:
+        result: list[object] = []
+        error: list[BaseException] = []
+        done = threading.Event()
+
+        def _worker() -> None:
+            try:
+                result.append(fn())
+            except BaseException as exc:
+                error.append(exc)
+            finally:
+                done.set()
+
+        thread = threading.Thread(target=_worker, daemon=True)
+        thread.start()
+        if not done.wait(timeout=timeout):
+            # Wake any reader blocked in blocking open(O_RDONLY) so daemon thread can exit.
+            nonblock_flag = getattr(os, "O_NONBLOCK", 0)
+            with contextlib.suppress(OSError):
+                wfd = os.open(fifo_path, os.O_WRONLY | nonblock_flag)
+                os.close(wfd)
+            thread.join(timeout=timeout)
+            pytest.fail(f"Reading/closing FIFO {fifo_path} blocked longer than {timeout}s.")
+        thread.join(timeout=timeout)
+        if error:
+            raise error[0]
+        return result[0] if result else None
+
+    def test_posix_fifo_replacement_on_open_and_legacy_fails_nonblockingly(self, tmp_path: Path) -> None:
+        if sys.platform == "win32" or not hasattr(os, "mkfifo") or not hasattr(os, "preadv"):
+            pytest.skip("POSIX mkfifo and preadv required")
+
+        for direct_flag in (True, False):
+            path = tmp_path / f"replaced_{direct_flag}.bin"
+            path.write_bytes(b"A" * 4096)
+            ref = _ref_for_path(path)
+            path.unlink()
+            os.mkfifo(path)
+
+            def _read_fifo(r: FileRef = ref, d: bool = direct_flag) -> None:
+                buf = bytearray(512)
+                with memoryview(buf) as mv, DirectFileReader(direct_io=d, max_workers=1) as reader:
+                    reader.read_into([DirectReadRequest(FileSlice(r, 0, 512), mv, aligned_target=False)])
+
+            with pytest.raises(OSError, match="not a regular file"):
+                self._run_fifo_bounded(path, _read_fifo)
+
+        legacy_path = tmp_path / "legacy_fifo.bin"
+        legacy_payload = random.Random(202).randbytes(8192)
+        legacy_path.write_bytes(legacy_payload)
+        with legacy_path.open("rb") as legacy_file:
+            legacy_path.unlink()
+            os.mkfifo(legacy_path)
+
+            def _run_legacy() -> bytes:
+                out = bytearray(2048)
+                with memoryview(out) as mv, DirectFileReader(direct_io=True, max_workers=1) as reader:
+                    reader.read_into([DirectReadRequest(FileSlice(legacy_file, 256, 2048), mv, aligned_target=False)])
+                return bytes(out)
+
+            assert self._run_fifo_bounded(legacy_path, _run_legacy) == legacy_payload[256 : 256 + 2048]
+
+    def test_posix_fifo_replacement_on_downgrade_reopen_fails_nonblockingly(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        if sys.platform == "win32" or not hasattr(os, "mkfifo") or not hasattr(os, "preadv"):
+            pytest.skip("POSIX mkfifo and preadv required")
+
+        downgrade_path = tmp_path / "downgrade_fifo.bin"
+        downgrade_path.write_bytes(random.Random(101).randbytes(8192))
+        downgrade_ref = _ref_for_path(downgrade_path)
+        orig_open, orig_close, orig_preadv = os.open, os.close, os.preadv
+        o_direct_flag = getattr(os, "O_DIRECT", 0) or 0x4000
+        open_fds: set[int] = set()
+        direct_fds: set[int] = set()
+
+        def spy_open(p, flags, *args):
+            is_target = Path(os.fsdecode(p)).resolve() == downgrade_ref.path
+            real_flags = flags & ~o_direct_flag if is_target else flags
+            fd = orig_open(p, real_flags, *args)
+            if is_target:
+                open_fds.add(fd)
+                if flags & o_direct_flag:
+                    direct_fds.add(fd)
+            return fd
+
+        def spy_close(fd: int) -> None:
+            open_fds.discard(fd)
+            direct_fds.discard(fd)
+            orig_close(fd)
+
+        def spy_preadv(fd: int, buffers, offset: int) -> int:
+            if fd in direct_fds:
+                if downgrade_path.exists():
+                    downgrade_path.unlink()
+                    os.mkfifo(downgrade_path)
+                raise OSError(errno.EINVAL, "simulated downgrade to FIFO")
+            return orig_preadv(fd, buffers, offset)
+
+        with monkeypatch.context() as ctx:
+            ctx.setattr(direct_io_mod, "_O_DIRECT", o_direct_flag)
+            ctx.setattr(os, "open", spy_open)
+            ctx.setattr(os, "close", spy_close)
+            ctx.setattr(os, "preadv", spy_preadv)
+
+            def _run_downgrade_to_fifo() -> None:
+                buf = bytearray(1024)
+                with (
+                    memoryview(buf) as mv,
+                    DirectFileReader(direct_io=True, max_idle_handles=0, max_workers=1) as reader,
+                ):
+                    reader.read_into(
+                        [DirectReadRequest(FileSlice(downgrade_ref, 0, 1024), mv, aligned_target=False)]
+                    )
+
+            with pytest.raises(OSError, match="not a regular file"):
+                self._run_fifo_bounded(downgrade_path, _run_downgrade_to_fifo)
+        assert not open_fds

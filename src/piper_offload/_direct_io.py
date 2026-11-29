@@ -52,6 +52,7 @@ DEFAULT_MAX_IDLE_HANDLES = 32
 _WIN32_MAX_READ_BYTES = 1 << 30  # 1 GiB (sector-aligned, well below uint32 limit)
 
 _O_DIRECT = cast(int, getattr(os, "O_DIRECT", 0))
+_O_NONBLOCK = cast(int, getattr(os, "O_NONBLOCK", 0))
 _O_CLOEXEC = cast(int, getattr(os, "O_CLOEXEC", 0))
 _POSIX_FADV_DONTNEED = cast(int, getattr(os, "POSIX_FADV_DONTNEED", 4))
 
@@ -413,7 +414,7 @@ class _PosixBackend:
         raw_name = getattr(file, "name", None)
         if direct_io and _O_DIRECT and isinstance(raw_name, (str, bytes, os.PathLike)):
             try:
-                opened = os.open(raw_name, os.O_RDONLY | _O_DIRECT)
+                opened = os.open(raw_name, os.O_RDONLY | _O_DIRECT | _O_NONBLOCK | _O_CLOEXEC)
             except OSError:
                 opened = None
             if opened is not None:
@@ -504,6 +505,28 @@ class _PosixBackend:
                 os.close(fd)
 
 
+def _open_verified_posix_fd(ref: FileRef, *, direct: bool) -> tuple[int, bool]:
+    """Open ``ref.path`` non-blockingly and verify regular-file and ``FileRef`` identity."""
+    base_flags = os.O_RDONLY | _O_NONBLOCK | _O_CLOEXEC
+    fd: int | None = None
+    opened_direct = False
+    if direct and _O_DIRECT:
+        try:
+            fd = os.open(ref.path, base_flags | _O_DIRECT)
+            opened_direct = True
+        except OSError:
+            fd = None
+    if fd is None:
+        fd = os.open(ref.path, base_flags)
+    try:
+        ref.verify_fd(fd)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.close(fd)
+        raise
+    return fd, opened_direct
+
+
 class _PosixFileRefBackend:
     """POSIX handle-free ``FileRef`` backend preferring ``O_DIRECT`` with verified reopen."""
 
@@ -519,22 +542,7 @@ class _PosixFileRefBackend:
         self._retired_fds: list[int] = []
         self._closed = False
 
-        fd: int | None = None
-        opened_direct = False
-        if direct_io and _O_DIRECT:
-            try:
-                fd = os.open(ref.path, os.O_RDONLY | _O_DIRECT | _O_CLOEXEC)
-                opened_direct = True
-            except OSError:
-                fd = None
-        if fd is None:
-            fd = os.open(ref.path, os.O_RDONLY | _O_CLOEXEC)
-        try:
-            ref.verify_fd(fd)
-        except BaseException:
-            with contextlib.suppress(OSError):
-                os.close(fd)
-            raise
+        fd, opened_direct = _open_verified_posix_fd(ref, direct=direct_io)
         if opened_direct:
             self._direct_fd = fd
         else:
@@ -625,13 +633,7 @@ class _PosixFileRefBackend:
             if self._buffered_fd is not None:
                 return self._buffered_fd
 
-        opened = os.open(self._ref.path, os.O_RDONLY | _O_CLOEXEC)
-        try:
-            self._ref.verify_fd(opened)
-        except BaseException:
-            with contextlib.suppress(OSError):
-                os.close(opened)
-            raise
+        opened, _ = _open_verified_posix_fd(self._ref, direct=False)
 
         duplicate: int | None = None
         with self._lock:
