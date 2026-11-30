@@ -16,10 +16,10 @@ import piper_offload.checkpoint as checkpoint_module
 import piper_offload.file_tensor as file_tensor_module
 from piper_offload import (
     CheckpointError,
-    CheckpointManifest,
+    LazyStateDict,
     FileRef,
-    FileTensor,
-    QuantizedEntry,
+    FileBackedTensor,
+    QuantizedCheckpointTensor,
 )
 
 _TAGS = {dtype: tag for tag, dtype in checkpoint_module._DTYPES.items()}
@@ -75,12 +75,12 @@ def test_matches_safetensors_reader(sample) -> None:
     safetensors = pytest.importorskip("safetensors")
     path, tensors = sample
     with safetensors.safe_open(str(path), framework="pt", device="cpu") as reference:
-        manifest = CheckpointManifest.open(path)
+        manifest = LazyStateDict.open(path)
         assert list(manifest.keys()) == list(reference.keys())
         assert manifest.metadata() == reference.metadata()
         for name in tensors:
             entry = manifest[name]
-            assert isinstance(entry, FileTensor)
+            assert isinstance(entry, FileBackedTensor)
             torch.testing.assert_close(entry.read_cpu(), reference.get_tensor(name))
             assert _TAGS[entry.dtype] == reference.get_slice(name).get_dtype()
             assert list(entry.shape) == reference.get_slice(name).get_shape()
@@ -89,7 +89,7 @@ def test_matches_safetensors_reader(sample) -> None:
 def test_no_metadata_reads_as_none(tmp_path: Path) -> None:
     path = tmp_path / "bare.safetensors"
     _write(path, {"w": torch.ones(2)})
-    assert CheckpointManifest.open(path).metadata() is None
+    assert LazyStateDict.open(path).metadata() is None
 
 
 _ENTRY = {"dtype": "F32", "shape": [2], "data_offsets": [0, 8]}
@@ -126,7 +126,7 @@ def test_malformed_headers_are_rejected_before_any_tensor_exists(tmp_path: Path,
     path = tmp_path / "bad.safetensors"
     _write_raw(path, header, data)
     with pytest.raises(CheckpointError, match=message):
-        CheckpointManifest.open(path)
+        LazyStateDict.open(path)
 
 
 def test_duplicate_keys_truncation_and_bad_length_are_rejected(tmp_path: Path) -> None:
@@ -135,16 +135,16 @@ def test_duplicate_keys_truncation_and_bad_length_are_rejected(tmp_path: Path) -
     encoded = b"{" + entry + b", " + entry + b"}"
     path.write_bytes(struct.pack("<Q", len(encoded)) + encoded + b"\0" * 4)
     with pytest.raises(CheckpointError, match="duplicate header key 'w'"):
-        CheckpointManifest.open(path)
+        LazyStateDict.open(path)
     path.write_bytes(b"\0\0\0")
     with pytest.raises(CheckpointError, match="shorter than its 8-byte header length"):
-        CheckpointManifest.open(path)
+        LazyStateDict.open(path)
     path.write_bytes(struct.pack("<Q", 1 << 40) + b"{}")
     with pytest.raises(CheckpointError, match="exceeds the file"):
-        CheckpointManifest.open(path)
+        LazyStateDict.open(path)
     path.write_bytes(struct.pack("<Q", 2) + b"{]")
     with pytest.raises(CheckpointError, match="not valid JSON"):
-        CheckpointManifest.open(path)
+        LazyStateDict.open(path)
 
 
 def test_empty_tensor_at_a_shared_offset_is_valid_in_either_header_order(tmp_path: Path) -> None:
@@ -155,7 +155,7 @@ def test_empty_tensor_at_a_shared_offset_is_valid_in_either_header_order(tmp_pat
         }
         path = tmp_path / f"{'-'.join(order)}.safetensors"
         _write_raw(path, {name: entries[name] for name in order}, b"\0" * 8)
-        manifest = CheckpointManifest.open(path)
+        manifest = LazyStateDict.open(path)
         assert manifest["e"].shape == (0,)
         assert manifest["w"].shape == (2,)
 
@@ -172,7 +172,7 @@ def test_header_must_be_strict_utf8_starting_at_the_brace(tmp_path: Path) -> Non
     ):
         path.write_bytes(struct.pack("<Q", len(raw)) + raw)
         with pytest.raises(CheckpointError, match=message):
-            CheckpointManifest.open(path)
+            LazyStateDict.open(path)
     assert checkpoint_module._HEADER_LIMIT == 100_000_000
 
 
@@ -180,12 +180,12 @@ def test_scalars_and_empty_tensors(tmp_path: Path) -> None:
     path = tmp_path / "edge.safetensors"
     tensors = {"scalar": torch.tensor(3.0, dtype=torch.float64), "empty": torch.empty(0, dtype=torch.int64)}
     _write(path, tensors)
-    manifest = CheckpointManifest.open(path)
+    manifest = LazyStateDict.open(path)
     scalar = manifest["scalar"]
-    assert isinstance(scalar, FileTensor)
+    assert isinstance(scalar, FileBackedTensor)
     assert scalar.shape == () and scalar.nbytes == 8 and scalar.read_cpu().item() == 3.0
     empty = manifest["empty"]
-    assert isinstance(empty, FileTensor)
+    assert isinstance(empty, FileBackedTensor)
     assert empty.shape == (0,) and empty.dtype == torch.int64 and empty.nbytes == 0
 
 
@@ -202,7 +202,7 @@ def test_every_supported_dtype_round_trips(tmp_path: Path) -> None:
             tensors[tag] = base.to(dtype)
     assert "F8_E8M0" in tensors
     _write(path, tensors)
-    manifest = CheckpointManifest.open(path)
+    manifest = LazyStateDict.open(path)
     for tag, expected in tensors.items():
         actual = manifest[tag].read_cpu()
         assert actual.dtype == expected.dtype
@@ -210,7 +210,7 @@ def test_every_supported_dtype_round_trips(tmp_path: Path) -> None:
 
 
 # ---------------------------------------------------------------------------
-# CheckpointManifest (handle-free raw manifest)
+# LazyStateDict (handle-free raw manifest)
 # ---------------------------------------------------------------------------
 
 
@@ -225,10 +225,10 @@ def test_public_exports_include_manifest_and_exclude_legacy_mmap_symbols() -> No
     top_all = set(piper_offload.__all__)
     assert {
         "CheckpointError",
-        "CheckpointManifest",
+        "LazyStateDict",
         "FileRef",
-        "FileTensor",
-        "QuantizedEntry",
+        "FileBackedTensor",
+        "QuantizedCheckpointTensor",
     } <= top_all
     for removed in (
         "MappedCheckpoint",
@@ -247,15 +247,15 @@ def test_public_exports_include_manifest_and_exclude_legacy_mmap_symbols() -> No
     assert "file_slice" not in checkpoint_module.__all__
     assert "GgufEntry" not in checkpoint_module.__all__
     assert "TrellisEntry" not in checkpoint_module.__all__
-    assert piper_offload.CheckpointManifest is CheckpointManifest
+    assert piper_offload.LazyStateDict is LazyStateDict
     assert piper_offload.FileRef is FileRef
-    assert piper_offload.FileTensor is FileTensor
-    assert piper_offload.QuantizedEntry is QuantizedEntry
+    assert piper_offload.FileBackedTensor is FileBackedTensor
+    assert piper_offload.QuantizedCheckpointTensor is QuantizedCheckpointTensor
 
 
 def test_manifest_single_safetensors_mapping_metadata_and_reads(sample) -> None:
     path, tensors = sample
-    with CheckpointManifest.open(str(path)) as manifest:
+    with LazyStateDict.open(str(path)) as manifest:
         assert isinstance(manifest, Mapping)
         assert manifest.path == path
         assert len(manifest) == len(tensors)
@@ -281,7 +281,7 @@ def test_manifest_single_safetensors_mapping_metadata_and_reads(sample) -> None:
         refs: set[FileRef] = set()
         for name, expected in tensors.items():
             entry = manifest[name]
-            assert isinstance(entry, FileTensor)
+            assert isinstance(entry, FileBackedTensor)
             assert entry.dtype == expected.dtype
             assert entry.shape == expected.shape
             assert entry.nbytes == expected.numel() * expected.element_size()
@@ -311,7 +311,7 @@ def test_manifest_single_safetensors_mapping_metadata_and_reads(sample) -> None:
 def test_manifest_single_safetensors_scalars_empty_and_all_dtypes(tmp_path: Path) -> None:
     empty_ckpt = tmp_path / "empty_file.safetensors"
     _write_raw(empty_ckpt, {}, b"")
-    empty_manifest = CheckpointManifest.open(empty_ckpt)
+    empty_manifest = LazyStateDict.open(empty_ckpt)
     assert len(empty_manifest) == 0
     assert list(empty_manifest) == []
     assert empty_manifest.metadata() is None
@@ -324,11 +324,11 @@ def test_manifest_single_safetensors_scalars_empty_and_all_dtypes(tmp_path: Path
         "empty_1d": torch.empty(0, dtype=torch.int64),
     }
     _write(edge_ckpt, tensors)
-    manifest = CheckpointManifest.open(edge_ckpt)
+    manifest = LazyStateDict.open(edge_ckpt)
     assert manifest.metadata() is None
 
     scalar_entry = manifest["scalar"]
-    assert isinstance(scalar_entry, FileTensor)
+    assert isinstance(scalar_entry, FileBackedTensor)
     assert scalar_entry.shape == ()
     assert scalar_entry.ndim == 0
     assert scalar_entry.numel == 1
@@ -337,7 +337,7 @@ def test_manifest_single_safetensors_scalars_empty_and_all_dtypes(tmp_path: Path
     assert scalar_val.shape == () and scalar_val.item() == 3.5
 
     empty_entry = manifest["empty_2d"]
-    assert isinstance(empty_entry, FileTensor)
+    assert isinstance(empty_entry, FileBackedTensor)
     assert empty_entry.shape == (0, 5)
     assert empty_entry.nbytes == 0
     assert manifest.read_bytes("empty_2d", max_bytes=0) == b""
@@ -356,7 +356,7 @@ def test_manifest_single_safetensors_scalars_empty_and_all_dtypes(tmp_path: Path
         else:
             dtype_tensors[tag] = base.to(dtype)
     _write(dtype_ckpt, dtype_tensors)
-    dtype_manifest = CheckpointManifest.open(dtype_ckpt)
+    dtype_manifest = LazyStateDict.open(dtype_ckpt)
     for tag, expected in dtype_tensors.items():
         actual = dtype_manifest.read_tensor(tag, max_bytes=expected.nbytes)
         assert actual.dtype == expected.dtype
@@ -367,7 +367,7 @@ def test_manifest_read_bytes_and_read_tensor_enforce_max_bytes_upfront(
     sample, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     path, tensors = sample
-    manifest = CheckpointManifest.open(path)
+    manifest = LazyStateDict.open(path)
     weight = tensors["block.0.weight"]
     assert weight.nbytes == 96
 
@@ -414,7 +414,7 @@ def test_manifest_single_safetensors_allows_immediate_os_replace_and_detects_rep
 
     # 1. Replace immediately after open().
     orig1, repl1 = make_pair("after_open")
-    m1 = CheckpointManifest.open(orig1)
+    m1 = LazyStateDict.open(orig1)
     repl1.replace(orig1)
     with pytest.raises(OSError, match="changed since FileRef was captured"):
         m1.read_bytes("w", max_bytes=64)
@@ -423,7 +423,7 @@ def test_manifest_single_safetensors_allows_immediate_os_replace_and_detects_rep
 
     # 2. Replace immediately after read_bytes().
     orig2, repl2 = make_pair("after_read_bytes")
-    m2 = CheckpointManifest.open(orig2)
+    m2 = LazyStateDict.open(orig2)
     assert len(m2.read_bytes("w", max_bytes=64)) == 64
     repl2.replace(orig2)
     with pytest.raises(OSError, match="changed since FileRef was captured"):
@@ -431,7 +431,7 @@ def test_manifest_single_safetensors_allows_immediate_os_replace_and_detects_rep
 
     # 3. Replace immediately after read_tensor().
     orig3, repl3 = make_pair("after_read_tensor")
-    m3 = CheckpointManifest.open(orig3)
+    m3 = LazyStateDict.open(orig3)
     torch.testing.assert_close(m3.read_tensor("w", max_bytes=64), torch.arange(16, dtype=torch.float32))
     repl3.replace(orig3)
     with pytest.raises(OSError, match="changed since FileRef was captured"):
@@ -443,7 +443,7 @@ def test_manifest_rejects_malformed_safetensors_headers(tmp_path: Path, header, 
     path = tmp_path / "bad.safetensors"
     _write_raw(path, header, data)
     with pytest.raises(CheckpointError, match=message):
-        CheckpointManifest.open(path)
+        LazyStateDict.open(path)
 
 
 def test_manifest_sharded_index_authoritative_weight_map_and_metadata(
@@ -505,7 +505,7 @@ def test_manifest_sharded_index_authoritative_weight_map_and_metadata(
 
     monkeypatch.setattr(checkpoint_module, "_read_safetensors_file", tracked_read)
 
-    manifest = CheckpointManifest.open(index_path)
+    manifest = LazyStateDict.open(index_path)
     assert open_counts == {shard1.resolve(): 1, shard2.resolve(): 1}
     assert list(manifest) == ["a", "b", "empty", "scalar"]
     assert "unindexed_only_1" not in manifest
@@ -546,19 +546,19 @@ def test_manifest_sharded_metadata_consistency_cases(tmp_path: Path) -> None:
     # 1. Identical non-None metadata across all shards -> metadata() returns it.
     _write(s1, {"a": torch.ones(2)}, {"format": "pt"})
     _write(s2, {"b": torch.zeros(2)}, {"format": "pt"})
-    m_same = CheckpointManifest.open(idx)
+    m_same = LazyStateDict.open(idx)
     assert m_same.metadata() == {"format": "pt"}
     assert m_same.shard_metadata() == {s1.resolve(): {"format": "pt"}, s2.resolve(): {"format": "pt"}}
 
     # 2. One shard has metadata, another has None -> metadata() returns None.
     _write(s2, {"b": torch.zeros(2)}, None)
-    m_mixed = CheckpointManifest.open(idx)
+    m_mixed = LazyStateDict.open(idx)
     assert m_mixed.metadata() is None
     assert m_mixed.shard_metadata() == {s1.resolve(): {"format": "pt"}, s2.resolve(): None}
 
     # 3. All shards have None -> metadata() returns None.
     _write(s1, {"a": torch.ones(2)}, None)
-    m_none = CheckpointManifest.open(idx)
+    m_none = LazyStateDict.open(idx)
     assert m_none.metadata() is None
     assert m_none.shard_metadata() == {s1.resolve(): None, s2.resolve(): None}
 
@@ -572,7 +572,7 @@ def test_manifest_sharded_rejects_key_missing_from_assigned_shard_even_if_in_ano
     _write_index(idx, {"a": "shard1.safetensors", "b": "shard2.safetensors"})
 
     with pytest.raises(CheckpointError, match="tensor 'b' assigned to shard 'shard2.safetensors' is missing"):
-        CheckpointManifest.open(idx)
+        LazyStateDict.open(idx)
 
 
 @pytest.mark.parametrize(
@@ -596,7 +596,7 @@ def test_manifest_sharded_rejects_malformed_index_json(tmp_path: Path, raw_bytes
     idx = tmp_path / "bad.safetensors.index.json"
     idx.write_bytes(raw_bytes)
     with pytest.raises(CheckpointError, match=match):
-        CheckpointManifest.open(idx)
+        LazyStateDict.open(idx)
 
 
 def test_manifest_sharded_rejects_path_traversal_absolute_and_bad_targets(
@@ -629,17 +629,17 @@ def test_manifest_sharded_rejects_path_traversal_absolute_and_bad_targets(
     ):
         _write_index(idx, {"a": bad_path})
         with pytest.raises(CheckpointError):
-            CheckpointManifest.open(idx)
+            LazyStateDict.open(idx)
 
     # Missing shard file inside model_dir.
     _write_index(idx, {"a": "missing.safetensors"})
     with pytest.raises(CheckpointError, match="does not exist"):
-        CheckpointManifest.open(idx)
+        LazyStateDict.open(idx)
 
     # Subdirectory referenced as a shard.
     _write_index(idx, {"a": "sub"})
     with pytest.raises(CheckpointError, match="does not exist"):
-        CheckpointManifest.open(idx)
+        LazyStateDict.open(idx)
 
     if sys.platform != "win32":
         # Broken shard symlink -> CheckpointError.
@@ -647,7 +647,7 @@ def test_manifest_sharded_rejects_path_traversal_absolute_and_bad_targets(
         broken_link.symlink_to(tmp_path / "nonexistent_blob")
         _write_index(idx, {"a": "broken.safetensors"})
         with pytest.raises(CheckpointError, match="does not exist"):
-            CheckpointManifest.open(idx)
+            LazyStateDict.open(idx)
 
         # Symlink to a directory -> CheckpointError.
         outside_dir = tmp_path / "outside_dir"
@@ -656,7 +656,7 @@ def test_manifest_sharded_rejects_path_traversal_absolute_and_bad_targets(
         dir_link.symlink_to(outside_dir)
         _write_index(idx, {"a": "dir_link.safetensors"})
         with pytest.raises(CheckpointError, match="does not exist"):
-            CheckpointManifest.open(idx)
+            LazyStateDict.open(idx)
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX relative symlink layout")
@@ -689,7 +689,7 @@ def test_manifest_sharded_supports_hf_hub_snapshot_symlink_layout(tmp_path: Path
     snapshot_s1.symlink_to(Path("../../blobs/1111aaaa"))
     snapshot_s2.symlink_to(Path("../../blobs/2222bbbb"))
 
-    manifest = CheckpointManifest.open(snapshot_idx)
+    manifest = LazyStateDict.open(snapshot_idx)
     assert list(manifest) == ["a", "b"]
     assert manifest["a"].file_ref.path == blob_s1.resolve()
     assert manifest["b"].file_ref.path == blob_s2.resolve()
@@ -714,7 +714,7 @@ def test_manifest_rejects_posix_fifo_without_blocking(tmp_path: Path) -> None:
 
     for p in (fifo_ckpt, fifo_idx, fifo_gguf):
         with pytest.raises(CheckpointError, match="not a regular file"):
-            CheckpointManifest.open(p)
+            LazyStateDict.open(p)
 
     # Sharded index with a shard (and symlinked shard) pointing to a FIFO rejects immediately.
     shard_fifo = tmp_path / "shard_fifo.safetensors"
@@ -724,7 +724,7 @@ def test_manifest_rejects_posix_fifo_without_blocking(tmp_path: Path) -> None:
     idx = tmp_path / "sharded.index.json"
     _write_index(idx, {"w": "shard_fifo.safetensors"})
     with pytest.raises(CheckpointError, match="not a regular file"):
-        CheckpointManifest.open(idx)
+        LazyStateDict.open(idx)
     _write_index(idx, {"w": "linked_fifo.safetensors"})
     with pytest.raises(CheckpointError, match="not a regular file"):
-        CheckpointManifest.open(idx)
+        LazyStateDict.open(idx)

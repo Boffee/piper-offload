@@ -1700,11 +1700,11 @@ def _make_meta_dtensor_param(
 
 
 def _load_tp_model_from_checkpoint(tmp_path: Path, ref: _TPSequenceModel) -> ModelStore:
-    from piper_offload import CheckpointManifest
+    from piper_offload import LazyStateDict
 
     ckpt_path = tmp_path / "tp_model.safetensors"
     _write_safetensors(ckpt_path, {k: v.clone() for k, v in ref.state_dict().items()})
-    manifest = CheckpointManifest.open(ckpt_path)
+    manifest = LazyStateDict.open(ckpt_path)
     with torch.device("meta"):
         proto = _TPSequenceModel(dim=8, num_blocks=2, device="meta", dtype=torch.bfloat16)
     for name, _p in list(proto.named_parameters()):

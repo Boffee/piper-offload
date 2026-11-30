@@ -1379,7 +1379,7 @@ class TestPackedAndSwizzledShardProjection:
     def test_checkpoint_swizzled_pin_manager_cuda_copy(self, tmp_path: Any) -> None:
         from piper_kernels.weights.nvfp4 import PiperNVFP4Tensor
 
-        from piper_offload import CheckpointManifest, host_pin_manager
+        from piper_offload import LazyStateDict, host_pin_manager
         from piper_offload.piper_quantized_adapter import PiperQuantizedAdapter
         from tests.test_model_store import _write_safetensors
 
@@ -1399,7 +1399,7 @@ class TestPackedAndSwizzledShardProjection:
                 "nv_s": nv_w.scale,
             },
         )
-        manifest = CheckpointManifest.open(ckpt_path)
+        manifest = LazyStateDict.open(ckpt_path)
         try:
             nv_loaded = PiperNVFP4Tensor(
                 manifest["nv_q"].read_cpu(),

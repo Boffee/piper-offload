@@ -7,8 +7,8 @@ from typing import Any, cast
 import torch
 from torch import nn
 
-from .entries import QuantizedEntry
-from .file_tensor import FileTensor
+from .entries import QuantizedCheckpointTensor
+from .file_tensor import FileBackedTensor
 from .host_param import HostEntry, HostParam
 from .tensor_adapter_registry import param_representation, select_adapter
 from .tensor_adapters import (
@@ -92,16 +92,16 @@ def _validate_value_entry(
     *,
     dtype: torch.dtype | None,
 ) -> None:
-    """Validate one tensor, :class:`FileTensor`, or structured parameter value entry."""
+    """Validate one tensor, :class:`FileBackedTensor`, or structured parameter value entry."""
     _validate_value_dtype(dtype)
     if isinstance(source, torch.Tensor):
         _validate_value_tensor(source, dtype=dtype)
         return
-    if isinstance(source, (FileTensor, QuantizedEntry)):
+    if isinstance(source, (FileBackedTensor, QuantizedCheckpointTensor)):
         compute_dtype = source.dtype
     else:
         raise TypeError(
-            "Parameter values must be torch.Tensor, FileTensor, or QuantizedEntry; "
+            "Parameter values must be torch.Tensor, FileBackedTensor, or QuantizedCheckpointTensor; "
             f"got {type(source).__name__}."
         )
     if not compute_dtype.is_floating_point:
@@ -109,9 +109,9 @@ def _validate_value_entry(
             "Parameter values must have a floating-point compute dtype; "
             f"got {compute_dtype}."
         )
-    if isinstance(source, FileTensor) and dtype is not None and dtype is not compute_dtype:
+    if isinstance(source, FileBackedTensor) and dtype is not None and dtype is not compute_dtype:
         raise ValueError(
-            f"Cannot cast FileTensor parameter value from {compute_dtype} "
+            f"Cannot cast FileBackedTensor parameter value from {compute_dtype} "
             f"to {dtype} without reading file data."
         )
     _reject_structured_recast(compute_dtype, dtype)
@@ -155,7 +155,7 @@ class ParameterValue:
     ) -> ParameterValue:
         """Validate and capture one replacement entry without reading file payloads.
 
-        ``dtype`` casts in-memory plain tensors. ``FileTensor`` and structured
+        ``dtype`` casts in-memory plain tensors. ``FileBackedTensor`` and structured
         values must already use it as their compute dtype.
         """
         if isinstance(source, torch.Tensor):

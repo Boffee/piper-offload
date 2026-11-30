@@ -18,8 +18,8 @@ import torch
 from torch import nn
 
 from .dtensor_adapter import DTensorAdapter
-from .entries import QuantizedEntry
-from .file_tensor import FileTensor
+from .entries import QuantizedCheckpointTensor
+from .file_tensor import FileBackedTensor
 from .pin_manager import HostSource
 from .piper_quantized_adapter import PiperQuantizedAdapter
 from .tensor_adapter_registry import param_representation, select_adapter
@@ -29,7 +29,7 @@ from .tensor_adapters import (
     clone_host_state,
 )
 
-type HostEntry = torch.Tensor | FileTensor | QuantizedEntry
+type HostEntry = torch.Tensor | FileBackedTensor | QuantizedCheckpointTensor
 """One flat store or adapter entry accepted by :meth:`HostParam.from_entry`.
 
 Public as :data:`~piper_offload.model_store.ModelEntry` and
@@ -142,7 +142,7 @@ class HostParam:
         placements across CPU and CUDA/HIP meshes for plain tensors and
         supported non-``nn.Parameter``-subclass quantized tensors (and
         all-``Replicate`` or contiguous ``Shard(0)`` placements for
-        handle-free :class:`FileTensor` and :class:`QuantizedEntry` sources).
+        handle-free :class:`FileBackedTensor` and :class:`QuantizedCheckpointTensor` sources).
         Where the format's layout permits, host backing stays a zero-copy view
         or alias of the full source allocation (or narrowed file slice) without
         allocating a rank-local copy; variable-width layouts (such as RAM
@@ -211,8 +211,8 @@ class HostParam:
 
     @classmethod
     def from_entry(cls, entry: HostEntry) -> Self:
-        """Capture one raw tensor, :class:`FileTensor`, or :class:`QuantizedEntry` without disk I/O."""
-        if isinstance(entry, FileTensor):
+        """Capture one raw tensor, :class:`FileBackedTensor`, or :class:`QuantizedCheckpointTensor` without disk I/O."""
+        if isinstance(entry, FileBackedTensor):
             r_adapter = RegularAdapter()
             host_state = r_adapter.capture_file_tensor(entry)
             with torch.inference_mode(False):
@@ -225,7 +225,7 @@ class HostParam:
                 compute_dtype=entry.dtype,
                 logical_shape=entry.shape,
             )
-        if isinstance(entry, QuantizedEntry):
+        if isinstance(entry, QuantizedCheckpointTensor):
             q_adapter = PiperQuantizedAdapter()
             host_state, target_layout, compute_dtype = q_adapter.capture_entry(entry)
             return cls._from_adapter_state(
@@ -248,7 +248,7 @@ class HostParam:
             )
             return cls(param)
         raise TypeError(
-            "Expected torch.Tensor, FileTensor, or QuantizedEntry; "
+            "Expected torch.Tensor, FileBackedTensor, or QuantizedCheckpointTensor; "
             f"got {type(entry).__name__}."
         )
 
@@ -374,12 +374,12 @@ class HostParam:
     @property
     def is_file_backed(self) -> bool:
         """Whether this parameter retains any handle-free file source."""
-        return any(isinstance(part, FileTensor) for part in self.storage_tensors())
+        return any(isinstance(part, FileBackedTensor) for part in self.storage_tensors())
 
     def storage_tensors(self) -> tuple[HostSource, ...]:
         """Enumerate existing host sources without rebuilding wrappers.
 
-        Returns plain tensors and handle-free :class:`FileTensor` sources,
+        Returns plain tensors and handle-free :class:`FileBackedTensor` sources,
         including tensor-valued metadata. Views and shared allocations are
         preserved; consumers own storage deduplication. Meta parameters have no
         physical backing and return an empty tuple.

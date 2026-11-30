@@ -13,8 +13,8 @@ import piper_offload._parameter_update as parameter_update_impl
 from piper_offload import (
     Adapter,
     BlockCompileConfig,
-    CheckpointManifest,
-    FileTensor,
+    LazyStateDict,
+    FileBackedTensor,
     ModelStore,
     OffloadConfig,
     ParameterDelta,
@@ -267,7 +267,7 @@ def test_prepared_local_sources_reuse_host_views(tmp_path, monkeypatch):
     }
     path = tmp_path / "delta.safetensors"
     _write_safetensors(Path(path), sources)
-    manifest = CheckpointManifest.open(path)
+    manifest = LazyStateDict.open(path)
     loaded = {name: manifest[name].read_cpu() for name in sources}
     delta = ParameterDelta.from_tensors(**loaded)
     transform = build_parameter_transform(
@@ -339,7 +339,7 @@ def _assert_file_delta_sources(adapter, sources):
             backings.append(delta.dense)
         for backing in backings:
             (ft,) = backing.storage_tensors()
-            assert isinstance(ft, FileTensor)
+            assert isinstance(ft, FileBackedTensor)
             assert (ft.file, ft.offset, ft.nbytes) in expected_spans
 
 
@@ -371,12 +371,12 @@ def test_broadcast_activation_restores_file_model_and_sources(
     path = tmp_path / "model-and-adapter.safetensors"
     _write_safetensors(Path(path), base | sources)
     original_bytes = path.read_bytes()
-    manifest = CheckpointManifest.open(path)
+    manifest = LazyStateDict.open(path)
     entries = {name: manifest[name] for name in base | sources}
     with torch.device("meta"):
         model = _StackedModel()
-    store = ModelStore.from_entries({name: entries[name] for name in base})
-    first = Adapter.from_entries({
+    store = ModelStore.from_state_dict({name: entries[name] for name in base})
+    first = Adapter.from_state_dict({
         key: value
         for prefix in lora_prefixes
         for key, value in (
@@ -384,7 +384,7 @@ def test_broadcast_activation_restores_file_model_and_sources(
             (f"{prefix}.lora_B.weight", entries["b"]),
         )
     })
-    second = Adapter.from_entries({
+    second = Adapter.from_state_dict({
         key: value
         for prefix in dense_prefixes
         for key, value in (
@@ -434,6 +434,6 @@ def test_broadcast_activation_restores_file_model_and_sources(
         for name, param in model.named_parameters():
             assert param.is_meta
         for name, ft in entries.items():
-            assert isinstance(ft, FileTensor)
+            assert isinstance(ft, FileBackedTensor)
             torch.testing.assert_close(ft.read_cpu(), (base | sources)[name], rtol=0, atol=0)
     assert path.read_bytes() == original_bytes

@@ -24,7 +24,7 @@ from typing import Any, Literal
 import torch
 from torch import nn
 
-from .file_tensor import FileTensor, narrow_file_tensor_contiguous
+from .file_tensor import FileBackedTensor, narrow_file_tensor_contiguous
 from .pin_manager import HostSource, transfer_
 
 __all__ = [
@@ -115,7 +115,7 @@ class TensorAdapter[HostStateT, GpuStateT](ABC):
     @classmethod
     @abstractmethod
     def storage_tensors(cls, state: HostStateT) -> tuple[HostSource, ...]:
-        """Enumerate host backing sources (CPU tensors and :class:`FileTensor` handles)."""
+        """Enumerate host backing sources (CPU tensors and :class:`FileBackedTensor` handles)."""
 
     @classmethod
     @abstractmethod
@@ -437,11 +437,11 @@ def _physical_tensor_id(t: torch.Tensor) -> tuple[object, ...]:
     )
 
 
-def optional_tensor_id(t: torch.Tensor | FileTensor | None) -> tuple[object, ...] | None:
-    """Identity key fragment for one (possibly absent) storage tensor or :class:`FileTensor`."""
+def optional_tensor_id(t: torch.Tensor | FileBackedTensor | None) -> tuple[object, ...] | None:
+    """Identity key fragment for one (possibly absent) storage tensor or :class:`FileBackedTensor`."""
     if t is None:
         return None
-    if isinstance(t, FileTensor):
+    if isinstance(t, FileBackedTensor):
         if t.nbytes == 0:
             return ("file-empty", id(t), t.dtype, t.shape)
         return ("file", t.file, t.offset, t.nbytes, t.dtype, t.shape)
@@ -487,9 +487,9 @@ def _make_hashable(value: object) -> object:
 
 @dataclass(slots=True)
 class _RegularHost:
-    """CPU state for a regular tensor, possibly a projected noncontiguous view or :class:`FileTensor`."""
+    """CPU state for a regular tensor, possibly a projected noncontiguous view or :class:`FileBackedTensor`."""
 
-    data: torch.Tensor | FileTensor
+    data: torch.Tensor | FileBackedTensor
 
 
 @dataclass(slots=True)
@@ -544,15 +544,15 @@ class RegularAdapter(TensorAdapter[_RegularHost, _RegularGpu]):
         return _RegularHost(data=view.detach())
 
     @staticmethod
-    def capture_file_tensor(ft: FileTensor) -> _RegularHost:
-        """Capture a strictly contiguous handle-free :class:`FileTensor` without I/O."""
-        if not isinstance(ft, FileTensor):
-            raise TypeError(f"Expected FileTensor, got {type(ft).__name__}.")
+    def capture_file_tensor(ft: FileBackedTensor) -> _RegularHost:
+        """Capture a strictly contiguous handle-free :class:`FileBackedTensor` without I/O."""
+        if not isinstance(ft, FileBackedTensor):
+            raise TypeError(f"Expected FileBackedTensor, got {type(ft).__name__}.")
         return _RegularHost(data=ft)
 
     @staticmethod
-    def host_data(state: object) -> torch.Tensor | FileTensor:
-        """Expose the underlying host tensor or :class:`FileTensor`."""
+    def host_data(state: object) -> torch.Tensor | FileBackedTensor:
+        """Expose the underlying host tensor or :class:`FileBackedTensor`."""
         if not isinstance(state, _RegularHost):
             raise TypeError(f"Expected _RegularHost, got {type(state).__name__}.")
         return state.data
@@ -599,7 +599,7 @@ class RegularAdapter(TensorAdapter[_RegularHost, _RegularGpu]):
     ) -> tuple[_RegularHost, tuple[object, ...]]:
         """Project a zero-copy host view for a contiguous ``DTensor`` shard."""
         source = state.data
-        if isinstance(source, FileTensor):
+        if isinstance(source, FileBackedTensor):
             projected = narrow_file_tensor_contiguous(
                 source,
                 offsets=offsets,
@@ -607,7 +607,7 @@ class RegularAdapter(TensorAdapter[_RegularHost, _RegularGpu]):
             )
             if projected is None:
                 raise NotImplementedError(
-                    "Non-contiguous FileTensor shard projection is not yet supported; "
+                    "Non-contiguous FileBackedTensor shard projection is not yet supported; "
                     "use Replicate, Shard(0), or CPU tensor backing."
                 )
             return (

@@ -6,7 +6,7 @@ from typing import Self
 
 import torch
 
-from .file_tensor import FileTensor
+from .file_tensor import FileBackedTensor
 from .host_param import HostParam
 from .lora import LoRAFactor, _capture_plain_entry
 from .tensor_adapter_registry import param_representation
@@ -33,14 +33,14 @@ def _validate_dense_tensor(source: torch.Tensor) -> None:
         raise ValueError(f"Dense parameter deltas must be floating-point; got {source.dtype}.")
 
 
-def _validate_dense_entry(source: object, *, dtype: torch.dtype | None) -> torch.Tensor | FileTensor:
-    """Validate one dense delta entry (plain tensor or :class:`FileTensor`) without disk I/O."""
-    if isinstance(source, FileTensor):
+def _validate_dense_entry(source: object, *, dtype: torch.dtype | None) -> torch.Tensor | FileBackedTensor:
+    """Validate one dense delta entry (plain tensor or :class:`FileBackedTensor`) without disk I/O."""
+    if isinstance(source, FileBackedTensor):
         if not source.dtype.is_floating_point:
             raise ValueError(f"Dense parameter deltas must be floating-point; got {source.dtype}.")
         if dtype is not None and source.dtype is not dtype:
             raise ValueError(
-                f"Cannot cast FileTensor dense delta from {source.dtype} to {dtype} "
+                f"Cannot cast FileBackedTensor dense delta from {source.dtype} to {dtype} "
                 "without reading file data."
             )
         return source
@@ -48,7 +48,7 @@ def _validate_dense_entry(source: object, *, dtype: torch.dtype | None) -> torch
         _validate_dense_tensor(source)
         return source
     raise TypeError(
-        "Dense parameter deltas must be plain torch.Tensor or FileTensor; "
+        "Dense parameter deltas must be plain torch.Tensor or FileBackedTensor; "
         f"got {type(source).__name__}."
     )
 
@@ -88,7 +88,7 @@ class ParameterDelta:
             if self.dense.is_file_backed:
                 if not isinstance(self.dense.adapter, RegularAdapter):
                     raise ValueError(
-                        "Dense parameter deltas must be plain torch.Tensor or RegularAdapter FileTensor values; "
+                        "Dense parameter deltas must be plain torch.Tensor or RegularAdapter FileBackedTensor values; "
                         f"got {adapter_name(self.dense.adapter)}."
                     )
             elif not isinstance(self.dense.adapter, RegularAdapter):
@@ -107,16 +107,16 @@ class ParameterDelta:
     def from_entries(
         cls,
         *,
-        a: torch.Tensor | FileTensor | None = None,
-        b: torch.Tensor | FileTensor | None = None,
-        dense: torch.Tensor | FileTensor | None = None,
+        a: torch.Tensor | FileBackedTensor | None = None,
+        b: torch.Tensor | FileBackedTensor | None = None,
+        dense: torch.Tensor | FileBackedTensor | None = None,
         dtype: torch.dtype | None = None,
         lora_alpha: float | None = None,
     ) -> Self:
         """Validate and capture an optional LoRA pair and/or dense delta without disk I/O.
 
         ``lora_alpha`` belongs to the factors alone; a delta with no factors has
-        no use for it. ``dtype`` casts in-memory tensors, while ``FileTensor``
+        no use for it. ``dtype`` casts in-memory tensors, while ``FileBackedTensor``
         inputs must already match ``dtype`` because casting cannot happen
         without reading file payloads.
         """

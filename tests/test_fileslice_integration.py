@@ -1,4 +1,4 @@
-"""End-to-end integration tests for CheckpointManifest, FileTensor, PinManager, and ExpertSlabPool."""
+"""End-to-end integration tests for LazyStateDict, FileBackedTensor, PinManager, and ExpertSlabPool."""
 
 import errno
 import gc
@@ -14,13 +14,13 @@ import torch
 import piper_offload.file_tensor as file_tensor_module
 import piper_offload.pin_manager as pin_module
 from piper_offload import (
-    CheckpointManifest,
+    LazyStateDict,
     DeviceTransferContext,
     ExpertSlabPool,
     FileRef,
-    FileTensor,
+    FileBackedTensor,
     PinManager,
-    QuantizedEntry,
+    QuantizedCheckpointTensor,
     SlotSchema,
     Uint8DualArena,
     transfer_,
@@ -84,7 +84,7 @@ def _install_read_spy(monkeypatch: pytest.MonkeyPatch) -> list[tuple[int, int]]:
     return reads
 
 
-def _open_manifest_assert_no_handles(path: Path, monkeypatch: pytest.MonkeyPatch) -> CheckpointManifest:
+def _open_manifest_assert_no_handles(path: Path, monkeypatch: pytest.MonkeyPatch) -> LazyStateDict:
     if hasattr(os, "O_NONBLOCK"):
         opened_fds: list[int] = []
         closed_fds: set[int] = set()
@@ -109,7 +109,7 @@ def _open_manifest_assert_no_handles(path: Path, monkeypatch: pytest.MonkeyPatch
             patch.setattr(os, "open", tracking_os_open)
             patch.setattr(os, "close", tracking_os_close)
             patch.setattr(os, "fdopen", tracking_os_fdopen)
-            manifest = CheckpointManifest.open(path)
+            manifest = LazyStateDict.open(path)
 
         assert len(opened_fds) >= 1
         assert len(wrapped_streams) == len(opened_fds)
@@ -131,7 +131,7 @@ def _open_manifest_assert_no_handles(path: Path, monkeypatch: pytest.MonkeyPatch
 
     with monkeypatch.context() as patch:
         patch.setattr(Path, "open", tracking_open)
-        manifest = CheckpointManifest.open(path)
+        manifest = LazyStateDict.open(path)
 
     assert len(opened_files) >= 1
     assert all(getattr(handle, "closed", False) for handle in opened_files)
@@ -145,7 +145,7 @@ def _assert_exact_transfer(actual: torch.Tensor, expected: torch.Tensor) -> None
 
 
 def _transfer_entries(
-    entries: dict[str, FileTensor],
+    entries: dict[str, FileBackedTensor],
     expected: dict[str, torch.Tensor],
     device: torch.device,
     *,
@@ -198,10 +198,10 @@ def test_single_safetensors_manifest_pin_manager_and_transfer_lease(
     manifest = _open_manifest_assert_no_handles(ckpt, monkeypatch)
 
     selected_names = ("weight", "scalar", "empty")
-    entries: dict[str, FileTensor] = {}
+    entries: dict[str, FileBackedTensor] = {}
     for name in selected_names:
         entry = manifest[name]
-        assert isinstance(entry, FileTensor)
+        assert isinstance(entry, FileBackedTensor)
         entries[name] = entry
 
     # Leading 1-byte "pad" tensor forces an odd, non-page-aligned offset (head_pad != 0).
@@ -272,9 +272,9 @@ def test_single_safetensors_manifest_releases_handles_for_os_replace(
 
     manifest = _open_manifest_assert_no_handles(orig, monkeypatch)
     entry = manifest["w"]
-    assert isinstance(entry, FileTensor)
+    assert isinstance(entry, FileBackedTensor)
 
-    # Replacing immediately succeeds because CheckpointManifest retains zero OS handles.
+    # Replacing immediately succeeds because LazyStateDict retains zero OS handles.
     repl.replace(orig)
     with _isolated_pin_manager(monkeypatch, PinManager(max_pinned_bytes=0, max_private_bytes=0)):
         dst = torch.empty_like(base)
@@ -333,10 +333,10 @@ def test_sharded_hf_hub_symlink_manifest_pin_manager_and_transfer_lease(
     snapshot_idx, blob_s1, blob_s2, tensors = _create_hf_hub_sharded_checkpoint(tmp_path)
     manifest = _open_manifest_assert_no_handles(snapshot_idx, monkeypatch)
 
-    entries: dict[str, FileTensor] = {}
+    entries: dict[str, FileBackedTensor] = {}
     for name in tensors:
         entry = manifest[name]
-        assert isinstance(entry, FileTensor)
+        assert isinstance(entry, FileBackedTensor)
         entries[name] = entry
     assert entries["layer.0.weight"].file_ref.path == blob_s1.resolve()
     assert entries["layer.1.weight"].file_ref.path == blob_s2.resolve()
@@ -384,15 +384,15 @@ def test_sharded_hf_hub_symlink_manifest_pin_manager_and_transfer_lease(
 def _prepare_gguf_slices(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-) -> tuple[list[dict[str, FileTensor]], list[tuple[torch.Tensor, torch.Tensor]]]:
+) -> tuple[list[dict[str, FileBackedTensor]], list[tuple[torch.Tensor, torch.Tensor]]]:
     gguf_path = tmp_path / "weights.gguf"
     gguf_path.write_bytes(_GGUF_WEIGHTS_FIXTURE.read_bytes())
     manifest = _open_manifest_assert_no_handles(gguf_path, monkeypatch)
 
     weight = manifest["weight"]
     bias = manifest["bias"]
-    assert isinstance(weight, QuantizedEntry)
-    assert isinstance(bias, FileTensor)
+    assert isinstance(weight, QuantizedCheckpointTensor)
+    assert isinstance(bias, FileBackedTensor)
 
     expected_packed = weight.read_cpu().packed  # type: ignore[attr-defined]
     expected_bias = bias.read_cpu()
@@ -567,8 +567,8 @@ def test_cuda_delayed_stream_async_buffered_fallback_exact(
     manifest = _open_manifest_assert_no_handles(ckpt, monkeypatch)
     ft_med = manifest["medium"]
     ft_large = manifest["large"]
-    assert isinstance(ft_med, FileTensor)
-    assert isinstance(ft_large, FileTensor)
+    assert isinstance(ft_med, FileBackedTensor)
+    assert isinstance(ft_large, FileBackedTensor)
     assert ft_med.offset % 4096 != 0 and ft_med.offset % 4 != 0
 
     device = torch.device("cuda")

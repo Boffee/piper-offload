@@ -22,7 +22,7 @@ import piper_offload.checkpoint as checkpoint_module
 import piper_offload.file_tensor as file_tensor_module
 from piper_offload import (
     ArenaCapacityError,
-    CheckpointManifest,
+    LazyStateDict,
     DeviceTransferContext,
     ExpertPoolStats,
     ExpertSlabPool,
@@ -35,7 +35,7 @@ from piper_offload import (
 )
 from piper_offload._direct_io import DirectFileReader
 from piper_offload.dual_arena import HighSlotLayout
-from piper_offload.file_tensor import FileRef, FileTensor
+from piper_offload.file_tensor import FileRef, FileBackedTensor
 from piper_offload.stream_lease import StreamLease
 
 CUDA = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
@@ -821,7 +821,7 @@ def test_file_tensor_host_inputs_cpu_and_cleanup(tmp_path: Path) -> None:
     _write_safetensors(ckpt_path, {"e0.up": up0, "e0.down": down0, "e0.scale": scale0})
 
     schema = SlotSchema({"up": 256, "down": 128}, {"scale": (torch.float32, (4,))})
-    manifest = CheckpointManifest.open(ckpt_path)
+    manifest = LazyStateDict.open(ckpt_path)
     e0_file = {
         "up": manifest["e0.up"],
         "down": manifest["e0.down"],
@@ -869,7 +869,7 @@ def test_cuda_file_tensor_bypass_and_decode_pinning(tmp_path: Path) -> None:
     schema = SlotSchema({"up": 256, "down": 128}, {"scale": (torch.float32, (4,))})
     pin_mgr = PinManager(max_pinned_bytes=64 * 1024 * 1024, max_private_bytes=0)
     try:
-        manifest = CheckpointManifest.open(ckpt_path)
+        manifest = LazyStateDict.open(ckpt_path)
         experts = [
             {
                 "up": manifest["e0.up"],
@@ -953,7 +953,7 @@ def test_cuda_non_default_stream_prefetch_overlap_and_d2d(tmp_path: Path) -> Non
             for field, tensor in expert.items()
         },
     )
-    manifest = CheckpointManifest.open(ckpt_path)
+    manifest = LazyStateDict.open(ckpt_path)
     file_experts = [
         {field: manifest[f"e{i}.{field}"] for field in ("up", "down", "scale")}
         for i in range(6)
@@ -1522,8 +1522,8 @@ def _write_file_tensor_experts(
     experts: list[dict[str, torch.Tensor]],
     *,
     reshape_arena_2d: bool = False,
-) -> list[dict[str, FileTensor]]:
-    """Pack expert tensors into one binary file and return handle-free :class:`FileTensor` descriptors."""
+) -> list[dict[str, FileBackedTensor]]:
+    """Pack expert tensors into one binary file and return handle-free :class:`FileBackedTensor` descriptors."""
     payload = bytearray()
     layout: list[dict[str, tuple[int, int, torch.dtype, tuple[int, ...]]]] = []
     for expert in experts:
@@ -1543,7 +1543,7 @@ def _write_file_tensor_experts(
         ref = FileRef.from_fd(path, f.fileno())
     return [
         {
-            name: FileTensor(ref, off, dtype, shape)
+            name: FileBackedTensor(ref, off, dtype, shape)
             for name, (off, nbytes, dtype, shape) in spec.items()
         }
         for spec in layout
@@ -1600,7 +1600,7 @@ def test_file_tensor_expert_slab_pool_validation_without_disk_reads(
             pool.register_group(
                 "bad_dtype",
                 [{
-                    "up": FileTensor(ref, 0, torch.int8, (64,)),
+                    "up": FileBackedTensor(ref, 0, torch.int8, (64,)),
                     "down": ft_experts[0]["down"],
                     "scale": ft_experts[0]["scale"],
                 }],
@@ -1609,7 +1609,7 @@ def test_file_tensor_expert_slab_pool_validation_without_disk_reads(
             pool.register_group(
                 "empty_arena",
                 [{
-                    "up": FileTensor(ref, 0, torch.uint8, (0,)),
+                    "up": FileBackedTensor(ref, 0, torch.uint8, (0,)),
                     "down": ft_experts[0]["down"],
                     "scale": ft_experts[0]["scale"],
                 }],
@@ -1618,7 +1618,7 @@ def test_file_tensor_expert_slab_pool_validation_without_disk_reads(
             pool.register_group(
                 "oversized_arena",
                 [{
-                    "up": FileTensor(ref, 0, torch.uint8, (257,)),
+                    "up": FileBackedTensor(ref, 0, torch.uint8, (257,)),
                     "down": ft_experts[0]["down"],
                     "scale": ft_experts[0]["scale"],
                 }],
@@ -1629,7 +1629,7 @@ def test_file_tensor_expert_slab_pool_validation_without_disk_reads(
                 [{
                     "up": ft_experts[0]["up"],
                     "down": ft_experts[0]["down"],
-                    "scale": FileTensor(ref, 0, torch.float32, (2,)),
+                    "scale": FileBackedTensor(ref, 0, torch.float32, (2,)),
                 }],
             )
         assert read_spans == []
@@ -1683,9 +1683,9 @@ def test_file_tensor_expert_slab_pool_cpu_lazy_reads(
                 (ft_experts[2]["scale"].offset, 16),
             ]
 
-            # Mixed group (FileTensor arena + plain CPU torch.Tensor side) works cleanly.
+            # Mixed group (FileBackedTensor arena + plain CPU torch.Tensor side) works cleanly.
             read_spans.clear()
-            mixed: list[dict[str, torch.Tensor | FileTensor]] = [
+            mixed: list[dict[str, torch.Tensor | FileBackedTensor]] = [
                 {"up": ft_experts[1]["up"], "down": ft_experts[1]["down"], "scale": expected[1]["scale"]}
             ]
             pool.register_group("mixed", mixed)

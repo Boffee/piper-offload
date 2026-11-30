@@ -1,4 +1,4 @@
-"""Tests for transcoded ConvRotTrellisTensor -> ConvRotInt8Tensor offload via QuantizedEntry."""
+"""Tests for transcoded ConvRotTrellisTensor -> ConvRotInt8Tensor offload via QuantizedCheckpointTensor."""
 
 import pytest
 import torch
@@ -11,7 +11,7 @@ from piper_offload import (
     Adapter,
     ModelStore,
     OffloadConfig,
-    QuantizedEntry,
+    QuantizedCheckpointTensor,
     merge_adapter,
 )
 from piper_offload.host_param import HostParam
@@ -37,8 +37,8 @@ def _trellis_entry(
     group_size: int = GROUP_SIZE,
     rows: int = ROWS,
     active_type: type[torch.Tensor] | None = ConvRotInt8Tensor,
-) -> QuantizedEntry:
-    """Build a uniform ConvRotTrellisTensor QuantizedEntry (Trellis v3)."""
+) -> QuantizedCheckpointTensor:
+    """Build a uniform ConvRotTrellisTensor QuantizedCheckpointTensor (Trellis v3)."""
     generator = torch.Generator().manual_seed(seed)
     bitstreams = torch.randint(
         0, 256, (rows, blocks, num_bytes), dtype=torch.uint8, generator=generator
@@ -52,7 +52,7 @@ def _trellis_entry(
     }
     if act_scale is not None:
         storage["act_per_tensor_scale"] = torch.tensor(act_scale, dtype=torch.float32)
-    return QuantizedEntry(
+    return QuantizedCheckpointTensor(
         ConvRotTrellisTensor,
         storage=storage,
         metadata={"block_size": block_size, "group_size": group_size, "dtype": torch.bfloat16},
@@ -70,8 +70,8 @@ def _variable_row_entry(
     block_size: int = BLOCK_SIZE,
     group_size: int = GROUP_SIZE,
     active_type: type[torch.Tensor] | None = ConvRotInt8Tensor,
-) -> QuantizedEntry:
-    """Build a variable-row ConvRotTrellisTensor QuantizedEntry (Trellis v3)."""
+) -> QuantizedCheckpointTensor:
+    """Build a variable-row ConvRotTrellisTensor QuantizedCheckpointTensor (Trellis v3)."""
     generator = torch.Generator().manual_seed(seed)
     resolved_widths = (
         [132] * (ROWS // 2) + [164] * (ROWS - ROWS // 2) if widths is None else widths
@@ -90,7 +90,7 @@ def _variable_row_entry(
     }
     if act_scale is not None:
         storage["act_per_tensor_scale"] = torch.tensor(act_scale, dtype=torch.float32)
-    return QuantizedEntry(
+    return QuantizedCheckpointTensor(
         ConvRotTrellisTensor,
         storage=storage,
         metadata={"block_size": block_size, "group_size": group_size, "dtype": torch.bfloat16},
@@ -98,7 +98,7 @@ def _variable_row_entry(
     )
 
 
-def _decode(entry: QuantizedEntry) -> ConvRotInt8Tensor:
+def _decode(entry: QuantizedCheckpointTensor) -> ConvRotInt8Tensor:
     weight = entry.read_cpu()
     assert isinstance(weight, ConvRotTrellisTensor)
     tensors, metadata = weight.as_storage()
@@ -127,8 +127,8 @@ class TestTrellisTranscodeSource:
     def test_entry_equality_and_model_store_distinguish_active_type(self) -> None:
         storage = _trellis_entry(1).storage
         meta = {"block_size": BLOCK_SIZE, "group_size": GROUP_SIZE, "dtype": torch.bfloat16}
-        direct = QuantizedEntry(ConvRotTrellisTensor, storage=storage, metadata=meta)
-        transcoded = QuantizedEntry(
+        direct = QuantizedCheckpointTensor(ConvRotTrellisTensor, storage=storage, metadata=meta)
+        transcoded = QuantizedCheckpointTensor(
             ConvRotTrellisTensor,
             storage=storage,
             metadata=meta,
@@ -138,12 +138,12 @@ class TestTrellisTranscodeSource:
         assert transcoded.resolved_active_type is ConvRotInt8Tensor
         assert direct != transcoded
 
-        # ModelStore.from_entries must not coalesce distinct active_types over identical storage.
+        # ModelStore.from_state_dict must not coalesce distinct active_types over identical storage.
         shell = nn.Module()
         shell.a = nn.Linear(BLOCK_SIZE, ROWS, bias=False, device="meta")
         shell.b = nn.Linear(BLOCK_SIZE, ROWS, bias=False, device="meta")
         shell.requires_grad_(False)
-        store = ModelStore.from_entries({"a.weight": direct, "b.weight": transcoded})
+        store = ModelStore.from_state_dict({"a.weight": direct, "b.weight": transcoded})
         inst = resident_instance(store.bind(shell))
         assert inst.params["a.weight"] is not inst.params["b.weight"]
         assert inst.params["a.weight"].gpu_target_bytes != inst.params["b.weight"].gpu_target_bytes
@@ -175,7 +175,7 @@ class TestTrellisTranscodeSource:
         assert float(u_loaded.act_per_tensor_scale) == pytest.approx(0.2)
 
         variable = _variable_row_entry(7, blocks=2, act_scale=0.3)
-        v_slice = variable.slice_rows(16, 48)
+        _, v_slice, _ = variable.split((16, 32, ROWS - 48))
         assert v_slice.shape == (32, 2 * BLOCK_SIZE)
         assert v_slice.resolved_active_type is ConvRotInt8Tensor
         v_loaded = v_slice.read_cpu()
@@ -187,7 +187,7 @@ class TestTrellisTranscodeSource:
     def test_upfront_rejects_corrupt_ram_row_widths(self) -> None:
         bad_widths = torch.tensor([60] + [132] * (ROWS - 1), dtype=torch.uint8)
         with pytest.raises(ValueError, match="variable-row widths"):
-            QuantizedEntry(
+            QuantizedCheckpointTensor(
                 ConvRotTrellisTensor,
                 storage={
                     "bitstreams": torch.zeros(ROWS * 132, dtype=torch.uint8),
@@ -202,7 +202,7 @@ class TestTrellisTranscodeSource:
     def test_cpu_activation_rejected_before_shell_mutation(self) -> None:
         entry = _trellis_entry(8)
         model = nn.Linear(BLOCK_SIZE, ROWS, bias=False, device="meta").requires_grad_(False)
-        store = ModelStore.from_entries({"weight": entry})
+        store = ModelStore.from_state_dict({"weight": entry})
         offloader = store.bind(model)
 
         with pytest.raises(ValueError, match="requires CUDA activation"):
@@ -233,7 +233,7 @@ class TestTrellisTranscodeSource:
 
     def test_model_store_bind_accepts_differing_rates_and_rejects_target_mismatches(self) -> None:
         base = _trellis_entry(18, num_bytes=148)
-        store = ModelStore.from_entries({"weight": base})
+        store = ModelStore.from_state_dict({"weight": base})
 
         # Plain meta skeleton and matching ConvRotInt8Tensor shell bind cleanly.
         meta_shell = nn.Linear(BLOCK_SIZE, ROWS, bias=False, device="meta").requires_grad_(False)
@@ -271,7 +271,7 @@ class TestTrellisActivation:
     def test_activation_decodes_into_convrot_int8(self) -> None:
         entry = _trellis_entry(7)
         model = nn.Linear(BLOCK_SIZE, ROWS, bias=False, device="meta").requires_grad_(False)
-        store = ModelStore.from_entries({"weight": entry})
+        store = ModelStore.from_state_dict({"weight": entry})
         offloader = store.bind(model)
 
         offloader.activate("cuda")
@@ -352,7 +352,7 @@ class TestTrellisActivation:
     def test_variable_row_activation_decodes_into_convrot_int8(self) -> None:
         entry = _variable_row_entry(11, blocks=2, extra_bytes=8)
         model = nn.Linear(2 * BLOCK_SIZE, ROWS, bias=False, device="meta").requires_grad_(False)
-        store = ModelStore.from_entries({"weight": entry})
+        store = ModelStore.from_state_dict({"weight": entry})
         offloader = store.bind(model)
 
         offloader.activate("cuda")
@@ -436,7 +436,7 @@ class TestTrellisActivation:
             _trellis_entry(16, num_bytes=148),
         )
         model = _BlockModel(len(entries))
-        store = ModelStore.from_entries(
+        store = ModelStore.from_state_dict(
             {f"blocks.{idx}.weight": entry for idx, entry in enumerate(entries)}
         )
 
@@ -517,7 +517,7 @@ class TestTrellisActivation:
             _trellis_entry(26, num_bytes=180),
         )
         model = _BlockModel(len(entries))
-        store = ModelStore.from_entries(
+        store = ModelStore.from_state_dict(
             {f"blocks.{idx}.weight": entry for idx, entry in enumerate(entries)}
         )
 
@@ -580,7 +580,7 @@ class TestTrellisActivation:
         entries = [_trellis_entry(100 + idx, rows=512, blocks=2, num_bytes=148) for idx in range(8)]
         layers = [nn.Linear(512, 512, bias=False, device="meta").requires_grad_(False) for _ in entries]
         model = nn.Sequential(*layers)
-        store = ModelStore.from_entries({f"{idx}.weight": entry for idx, entry in enumerate(entries)})
+        store = ModelStore.from_state_dict({f"{idx}.weight": entry for idx, entry in enumerate(entries)})
         offloader = store.bind(model)
 
         torch.cuda.synchronize()
@@ -603,7 +603,7 @@ class TestTrellisActivation:
 
     @CUDA
     def test_file_backed_corrupt_row_widths_rejected_before_staging(self, tmp_path) -> None:
-        from piper_offload import CheckpointManifest
+        from piper_offload import LazyStateDict
 
         bad_widths = torch.tensor([60] + [132] * (ROWS - 1), dtype=torch.uint8)
         st_path = tmp_path / "corrupt_trellis.safetensors"
@@ -616,8 +616,8 @@ class TestTrellisActivation:
                 "row_widths": bad_widths,
             },
         )
-        manifest = CheckpointManifest.open(st_path)
-        entry = QuantizedEntry(
+        manifest = LazyStateDict.open(st_path)
+        entry = QuantizedCheckpointTensor(
             ConvRotTrellisTensor,
             storage={
                 "bitstreams": manifest["bitstreams"],

@@ -98,7 +98,7 @@ until evicted by budget pressure, invalidated explicitly with
 `host_pin_manager.clear()` releases all idle Tier 2a and Tier 2b copies, trims
 empty slabs, and closes the bounce ring, while keeping active leases valid.
 `host_pin_manager.forget(tensors)` releases idle cached entries for specific
-`FileTensor` descriptors immediately and marks active entries to drop once
+`FileBackedTensor` descriptors immediately and marks active entries to drop once
 their remaining leases close; `torch.Tensor` items have no cached entry and
 are ignored. Any bytes remaining in `stats` after `clear()`
 belong to active leases; failed unregistrations detach from budget accounting
@@ -118,45 +118,45 @@ Factory-produced tensors must not be mutated afterwards. Models must be frozen
 `merge_adapter()` copies a mapped target before modifying it. **Piper never
 writes into a file mapping.**
 
-[`CheckpointManifest`](../src/piper_offload/checkpoint.py) parses single
+[`LazyStateDict`](../src/piper_offload/checkpoint.py) parses single
 `.safetensors`, sharded `*.safetensors.index.json`, and `.gguf` headers without
 creating memory mappings and closes all OS file descriptors before returning.
-Backing checkpoint files must remain unchanged while live `FileTensor` or
-`QuantizedEntry` descriptors exist; reads verify file identity and metadata before
+Backing checkpoint files must remain unchanged while live `FileBackedTensor` or
+`QuantizedCheckpointTensor` descriptors exist; reads verify file identity and metadata before
 allocating host buffers or starting transfers.
 
 For a checkpoint whose keys match a `meta` model shell, pass manifest entries
-directly to `ModelStore.from_entries()` to keep weights lazy and handle-free on
+directly to `ModelStore.from_state_dict()` to keep weights lazy and handle-free on
 disk without reading weight payloads at load time:
 
 ```python
-from piper_offload import CheckpointManifest, ModelStore
+from piper_offload import LazyStateDict, ModelStore
 
-manifest = CheckpointManifest.open("model.safetensors")
+manifest = LazyStateDict.open("model.safetensors")
 model = build_model_on_meta().eval().requires_grad_(False)
-store = ModelStore.from_entries({name: manifest[name] for name in manifest})
+store = ModelStore.from_state_dict({name: manifest[name] for name in manifest})
 offloader = store.bind(model)
 ```
 
-See [formats](formats.md) for `QuantizedEntry` handle-free loading, and
+See [formats](formats.md) for `QuantizedCheckpointTensor` handle-free loading, and
 [models](models.md#reusable-model-stores) for caching and binding reusable
 `ModelStore` instances.
 
-- **Bounded synchronous reads:** `CheckpointManifest.read_bytes(name, *, max_bytes=...)`,
-  `CheckpointManifest.read_tensor(name, *, max_bytes=...)`, and
-  `FileTensor.read_bytes(*, max_bytes=...)` require an explicit `max_bytes`
-  bound. `QuantizedEntry.slice_rows(start, end)` slices contiguous rows of
+- **Bounded synchronous reads:** `LazyStateDict.read_bytes(name, *, max_bytes=...)`,
+  `LazyStateDict.read_tensor(name, *, max_bytes=...)`, and
+  `FileBackedTensor.read_bytes(*, max_bytes=...)` require an explicit `max_bytes`
+  bound. `QuantizedCheckpointTensor.slice_rows(start, end)` slices contiguous rows of
   handle-free quantized entries (including GGUF checkpoints) in metadata without
   eagerly copying or mapping the checkpoint.
 - **Leased streaming transfers:** Acquire a pageable transfer lease (reusing
   any existing Tier 2a/2b cache entries without requesting new pins) over
-  `FileTensor` slices with `TransferLease.start(manager, tensors, device)`,
+  `FileBackedTensor` slices with `TransferLease.start(manager, tensors, device)`,
   issue asynchronous copies through `transfer_(target, source, non_blocking=True)`,
   and release the lease with `lease.finish()` once transfers are queued.
 
 ## Direct I/O, Tier 2a/2b arenas, and bounce streaming
 
-Handle-free `FileTensor` descriptors are never pinned in place; checkpoint
+Handle-free `FileBackedTensor` descriptors are never pinned in place; checkpoint
 files stay untouched, and reads reuse a bounded streaming handle cache (up to
 32 idle handles):
 
@@ -172,13 +172,13 @@ files stay untouched, and reads reuse a bounded streaming handle cache (up to
    later pinning acquisition promotes the copy back into Tier 2a in RAM without
    re-reading disk.
 3. **Lazy sticky `PinnedBounceRing`:** Transfers to CUDA from Tier 2b
-   private copies, uncached checkpoint `FileTensor` descriptors, or eligible pageable
+   private copies, uncached checkpoint `FileBackedTensor` descriptors, or eligible pageable
    CPU tensors stream through a sticky pre-pinned circular staging ring
    (`PinnedBounceRing`, `4 x 4 MiB = 16 MiB` default, disabled when
    `bounce_slots == 0` or `max_pinned_bytes == 0`, and released on `clear()` or
    when `max_pinned_bytes = 0`). Its reservation is reported separately via
    `stats.bounce_bytes` rather than counting against `max_pinned_bytes`. An
-   uncached `FileTensor -> CUDA` transfer reads straight from disk through the
+   uncached `FileBackedTensor -> CUDA` transfer reads straight from disk through the
    bounce ring to the GPU without leaving extra bytes in host RAM.
 
 Plain CPU `torch.Tensor` inputs are never pinned in place by `host_pin_manager`;
@@ -193,19 +193,19 @@ refused.)
 ## Custom transfers
 
 Custom asynchronous transfers need a lease that lasts until their host reads
-finish. Use `transfer_()` so Tier 2a, Tier 2b, uncached `FileTensor`, and
+finish. Use `transfer_()` so Tier 2a, Tier 2b, uncached `FileBackedTensor`, and
 pageable CPU sources use the optimal data path:
 
 ```python
 import torch
-from piper_offload import CheckpointManifest, host_pin_manager, transfer_
+from piper_offload import LazyStateDict, host_pin_manager, transfer_
 
-manifest = CheckpointManifest.open("model.safetensors")
+manifest = LazyStateDict.open("model.safetensors")
 source = manifest["weight"]
 target = torch.empty(source.shape, dtype=source.dtype, device="cuda")
 stream = torch.cuda.Stream()
 
-# Request Tier 2a pinning for FileTensor spans you will transfer repeatedly.
+# Request Tier 2a pinning for FileBackedTensor spans you will transfer repeatedly.
 with host_pin_manager.acquire([source]) as lease:
     with torch.cuda.stream(stream):
         transfer_(target, source, non_blocking=True)
@@ -226,7 +226,7 @@ of pinned Tier 2a storage without a lease, while synchronous
 For captured model backing, pass the sources returned by
 `HostParam.storage_tensors()` and `HostBuffer.storage_tensors()`. Enumeration
 does not copy, pin, or read disk; it returns plain tensors and handle-free
-`FileTensor` descriptors, delegates DTensor to its local shard, and returns
+`FileBackedTensor` descriptors, delegates DTensor to its local shard, and returns
 nothing for meta parameters.
 For plain CPU tensor allocation sizes use `tensor.untyped_storage()`: a tensor's
 `data_ptr()` and `nbytes` describe only its view. Deduplicate storages when
@@ -235,13 +235,13 @@ counting them.
 ### Registration and failure behavior
 
 `HostSlabArena` Tier 2a and Tier 2b spans are page-aligned and keyed by
-`(FileRef, offset, nbytes)`. Multiple `FileTensor` views over the same byte
+`(FileRef, offset, nbytes)`. Multiple `FileBackedTensor` views over the same byte
 range share one cached copy. Plain CPU `torch.Tensor` inputs are accounted in
 `lease.pageable_bytes` without calling `cudaHostRegister` on caller pointers.
 
-A `FileTensor` left pageable stays pageable until all its active leases close,
+A `FileBackedTensor` left pageable stays pageable until all its active leases close,
 even if capacity becomes available. Calling `host_pin_manager.forget(tensors)`
-drops cached entries for those `FileTensor`s and releases them as soon as
+drops cached entries for those `FileBackedTensor`s and releases them as soon as
 remaining leases close. Using `vram_budget_bytes=0` frees each offloaded unit's
 GPU target slot on unit exit without closing the session's host pin lease; host
 pin leases close when the model deactivates.
@@ -250,7 +250,7 @@ A runtime capacity failure evicts unrelated idle Tier 2a entries and retries the
 current allocation. If capacity remains unavailable, the rest of that
 acquisition stays pageable. An invalid-value refusal affects only that slab
 attempt; later requests still run. Allocation or Direct I/O read failures also
-leave affected `FileTensor`s pageable. Unexpected runtime errors propagate as
+leave affected `FileBackedTensor`s pageable. Unexpected runtime errors propagate as
 `HostRegistrationError`; errors from prior GPU work are not hidden. Failed
 unregistration of a Tier 2a slab, `PinnedBounceRing`, or relay/parallel staging
 buffer detaches the mapping from active ownership and retains the backing

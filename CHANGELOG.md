@@ -7,6 +7,11 @@ All notable changes to Piper Offload are documented here. Versions follow the po
 
 ### Breaking
 
+- Renamed the public checkpoint mapping to `LazyStateDict` and its dense and packed descriptors to
+  `FileBackedTensor` and `QuantizedCheckpointTensor`. Both implement the `CheckpointTensor` protocol
+  for logical output-row splits. Use `ModelStore.from_state_dict`, `Adapter.from_state_dict`, and
+  `ModelSpec(state_dict_factory=...)` for capture.
+
 - Collapsed the tensor-adapter hierarchy to a closed built-in set
   (`RegularAdapter`, `PiperQuantizedAdapter`, `DTensorAdapter`):
   - Removed public `register_adapter` and top-level `TensorAdapter` exports;

@@ -22,7 +22,7 @@ import torch
 from tests.test_checkpoint import _write as _write_safetensors
 
 import piper_offload._direct_io as direct_io_mod
-from piper_offload import CheckpointManifest, FileTensor
+from piper_offload import LazyStateDict, FileBackedTensor
 from piper_offload._bounce_ring import PinnedBounceRing
 from piper_offload._direct_io import (
     DEFAULT_MAX_IDLE_HANDLES,
@@ -153,14 +153,14 @@ class TestDirectFileReaderPosix:
                 finally:
                     reg_tail.close()
 
-            # Verify end-to-end with CheckpointManifest safetensors slices.
+            # Verify end-to-end with LazyStateDict safetensors slices.
             st_path = work_dir / "weights.safetensors"
             t0 = torch.randn(31, 47, dtype=torch.bfloat16)
             t1 = torch.randint(0, 255, (19, 13), dtype=torch.uint8)
             _write_safetensors(st_path, {"a": t0, "b": t1})
-            manifest = CheckpointManifest.open(st_path)
+            manifest = LazyStateDict.open(st_path)
             a_ft, b_ft = manifest["a"], manifest["b"]
-            assert isinstance(a_ft, FileTensor) and isinstance(b_ft, FileTensor)
+            assert isinstance(a_ft, FileBackedTensor) and isinstance(b_ft, FileBackedTensor)
             fs_a = a_ft._span()
             fs_b = b_ft._span()
 

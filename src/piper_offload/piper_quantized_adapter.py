@@ -32,8 +32,8 @@ from piper_kernels.weights.sharding import shard_quantized_weight, trellis_row_s
 from torch import nn
 
 from ._nvfp4_projection import _narrow_axes, project_nvfp4_storage
-from .entries import QuantizedEntry, apply_row_slice_plan, weight_capabilities
-from .file_tensor import FileTensor, narrow_file_tensor_contiguous
+from .entries import QuantizedCheckpointTensor, apply_row_slice_plan, weight_capabilities
+from .file_tensor import FileBackedTensor, narrow_file_tensor_contiguous
 from .pin_manager import HostSource
 from .tensor_adapters import (
     RegularAdapter,
@@ -49,7 +49,7 @@ from .tensor_adapters import (
     transfer_,
 )
 
-type StructuredSlot = torch.Tensor | FileTensor
+type StructuredSlot = torch.Tensor | FileBackedTensor
 
 __all__ = [
     "PiperQuantizedAdapter",
@@ -93,7 +93,7 @@ class StructuredHost:
 
     ``storage`` holds the inner storage tensors positionally, parallel to
     ``meta.storage_names``; an entry may be ``None`` for an absent optional
-    tensor, a :class:`torch.Tensor`, or a :class:`FileTensor`. ``meta`` is the
+    tensor, a :class:`torch.Tensor`, or a :class:`FileBackedTensor`. ``meta`` is the
     immutable metadata snapshot used to rebuild the wrapper on each move, and
     ``logical_shape`` is the dense wrapper shape preserved across offload. When
     ``target_shapes`` is not ``None`` (e.g., non-canonical projected host views
@@ -130,7 +130,7 @@ def _slot_numel(slot: StructuredSlot) -> int:
 
 
 def _is_file_backed(state: StructuredHost) -> bool:
-    return any(isinstance(slot, FileTensor) for slot in state.storage)
+    return any(isinstance(slot, FileBackedTensor) for slot in state.storage)
 
 
 def _is_canonical_slot(
@@ -141,7 +141,7 @@ def _is_canonical_slot(
         return True
     if target_shape is None:
         return False
-    if isinstance(slot, FileTensor):
+    if isinstance(slot, FileBackedTensor):
         return tuple(slot.shape) == target_shape
     return (
         tuple(slot.shape) == target_shape
@@ -159,7 +159,7 @@ def _materialize_structured_slot(
 ) -> torch.Tensor | None:
     if slot is None:
         return None
-    if isinstance(slot, FileTensor):
+    if isinstance(slot, FileBackedTensor):
         t = slot.read_cpu()
         if target_shape is not None and tuple(t.shape) != target_shape:
             t = t.reshape(target_shape)
@@ -256,7 +256,7 @@ class _ProjectedStructuredShard(torch.Tensor):
         return tensor
 
     def storage_tensors(self) -> tuple[HostSource, ...]:
-        """Return the underlying host storage tensors or :class:`FileTensor` backing this shard."""
+        """Return the underlying host storage tensors or :class:`FileBackedTensor` backing this shard."""
         return tuple(t for t in self._state.storage if t is not None)
 
     def __repr__(self, *, tensor_contents: object = None) -> str:
@@ -568,7 +568,7 @@ def _slice_slot(
     projected = narrow_file_tensor_contiguous(slot, offsets=offsets, local_shape=local_shape)
     if projected is None:
         raise NotImplementedError(
-            "Non-contiguous FileTensor shard projection is not yet supported."
+            "Non-contiguous FileBackedTensor shard projection is not yet supported."
         )
     return projected
 
@@ -715,11 +715,11 @@ def _project_trellis_variable_row_col(
             f"row_widths={tuple(row_widths.shape)}."
         )
     if any(
-        isinstance(slot, FileTensor)
+        isinstance(slot, FileBackedTensor)
         for slot in (bitstreams, block_scales, scale, row_widths, act_scale)
     ):
         raise NotImplementedError(
-            "Variable-row ConvRotTrellisTensor Shard(1) on FileTensor entries is not yet supported."
+            "Variable-row ConvRotTrellisTensor Shard(1) on FileBackedTensor entries is not yet supported."
         )
     assert isinstance(bitstreams, torch.Tensor)
     assert isinstance(block_scales, torch.Tensor)
@@ -872,7 +872,7 @@ def _project_via_row_slice_plan(
         raise NotImplementedError(
             f"{label} DTensor column (Shard(1)) shard projection is not supported."
         )
-    present_storage: dict[str, FileTensor | torch.Tensor] = {
+    present_storage: dict[str, FileBackedTensor | torch.Tensor] = {
         name: slot for name, slot in storage_map.items() if slot is not None
     }
     sliced_storage, new_meta_dict = apply_row_slice_plan(
@@ -1060,14 +1060,14 @@ class PiperQuantizedAdapter(TensorAdapter[StructuredHost, StructuredGpu | torch.
     @classmethod
     def capture_entry(
         cls,
-        entry: QuantizedEntry,
+        entry: QuantizedCheckpointTensor,
     ) -> tuple[StructuredHost, tuple[object, object], torch.dtype]:
-        """Capture a :class:`QuantizedEntry` into host state without reading file slots."""
-        if not isinstance(entry, QuantizedEntry):
-            raise TypeError(f"Expected QuantizedEntry, got {type(entry).__name__}.")
+        """Capture a :class:`QuantizedCheckpointTensor` into host state without reading file slots."""
+        if not isinstance(entry, QuantizedCheckpointTensor):
+            raise TypeError(f"Expected QuantizedCheckpointTensor, got {type(entry).__name__}.")
         storage: tuple[StructuredSlot | None, ...] = tuple(
             slot
-            if isinstance(slot := entry.storage[name], FileTensor)
+            if isinstance(slot := entry.storage[name], FileBackedTensor)
             else capture_host_tensor(slot)
             for name in entry._storage_names
         )

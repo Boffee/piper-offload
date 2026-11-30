@@ -1,9 +1,9 @@
 """Handle-free checkpoint manifests for safetensors, sharded indices, and GGUF.
 
-``CheckpointManifest`` validates safetensors, sharded safetensors index, and
+``LazyStateDict`` validates safetensors, sharded safetensors index, and
 GGUF v2/v3 headers, captures immutable :class:`FileRef` fingerprints, and
 closes every OS file descriptor before returning. Entries are exposed raw as
-:class:`FileTensor` or :class:`QuantizedEntry` descriptors, and bounded
+:class:`FileBackedTensor` or :class:`QuantizedCheckpointTensor` descriptors, and bounded
 inspection reads open, verify, read, and close immediately.
 """
 
@@ -24,8 +24,8 @@ from piper_kernels.weights import QuantizedWeight
 from piper_kernels.weights.gguf import GgufTensor
 
 from ._host_region import _validate_int
-from .entries import QuantizedEntry
-from .file_tensor import FileRef, FileTensor
+from .entries import QuantizedCheckpointTensor
+from .file_tensor import FileBackedTensor, FileRef
 
 _DTYPES: dict[str, torch.dtype] = {
     "BF16": torch.bfloat16,
@@ -82,10 +82,10 @@ class _UnsupportedGgufShape:
     shape: tuple[int, ...]
 
 
-type _StoredManifestEntry = FileTensor | QuantizedEntry | _UnsupportedTensor | _UnsupportedGgufShape
+type _StoredManifestEntry = FileBackedTensor | QuantizedCheckpointTensor | _UnsupportedTensor | _UnsupportedGgufShape
 
 
-class CheckpointManifest(Mapping[str, FileTensor | QuantizedEntry]):
+class LazyStateDict(Mapping[str, FileBackedTensor | QuantizedCheckpointTensor]):
     """Handle-free, raw manifest of tensors in a safetensors, sharded index, or GGUF checkpoint.
 
     :meth:`open` validates checkpoint headers, captures immutable
@@ -93,15 +93,15 @@ class CheckpointManifest(Mapping[str, FileTensor | QuantizedEntry]):
     returning. Entries are exposed raw without auto-folding quantized companion
     tensors:
 
-    - Single ``.safetensors`` files emit :class:`FileTensor` entries.
+    - Single ``.safetensors`` files emit :class:`FileBackedTensor` entries.
     - Sharded ``*.safetensors.index.json`` files treat ``weight_map`` as an
       authoritative allowlist, open each referenced shard sequentially to parse
       its header and ``__metadata__``, reject mapped keys missing from their
       assigned shard, ignore unindexed tensors (including unindexed duplicates
       in other shards), and record per-shard metadata in :meth:`shard_metadata`.
     - ``.gguf`` files parse v2/v3 headers through buffered file reads (never
-      ``mmap.mmap``), skip tokenizer metadata, emit :class:`FileTensor` for
-      plain floats (``F32``, ``F16``, ``BF16``) and :class:`QuantizedEntry`
+      ``mmap.mmap``), skip tokenizer metadata, emit :class:`FileBackedTensor` for
+      plain floats (``F32``, ``F16``, ``BF16``) and :class:`QuantizedCheckpointTensor`
       (wrapping :class:`~piper_kernels.weights.gguf.GgufTensor`) for supported
       2-D quantized matrices, and defer unsupported encodings or non-matrix
       quantized shapes until entry access so selective loads can skip them.
@@ -141,7 +141,7 @@ class CheckpointManifest(Mapping[str, FileTensor | QuantizedEntry]):
     def _open_safetensors(cls, raw_path: Path) -> Self:
         ref, raw_entries, metadata = _read_safetensors_file(raw_path)
         entries: dict[str, _StoredManifestEntry] = {
-            name: FileTensor(
+            name: FileBackedTensor(
                 file=ref,
                 offset=entry.offset,
                 dtype=entry.storage_dtype,
@@ -180,7 +180,7 @@ class CheckpointManifest(Mapping[str, FileTensor | QuantizedEntry]):
             shard_to_keys.setdefault(shard_path, []).append(tensor_name)
             shard_display.setdefault(shard_path, shard_name)
 
-        built_entries: dict[str, FileTensor] = {}
+        built_entries: dict[str, FileBackedTensor] = {}
         shard_metadata: dict[Path, dict[str, str] | None] = {}
         for shard_path in sorted(shard_to_keys):
             display_name = shard_display[shard_path]
@@ -195,7 +195,7 @@ class CheckpointManifest(Mapping[str, FileTensor | QuantizedEntry]):
                     raise CheckpointError(
                         f"tensor {tensor_name!r} assigned to shard {display_name!r} is missing from that shard"
                     )
-                built_entries[tensor_name] = FileTensor(
+                built_entries[tensor_name] = FileBackedTensor(
                     file=ref,
                     offset=raw_entry.offset,
                     dtype=raw_entry.storage_dtype,
@@ -223,13 +223,13 @@ class CheckpointManifest(Mapping[str, FileTensor | QuantizedEntry]):
                     entries[name] = _UnsupportedGgufShape(raw.shape)
                 else:
                     assert raw.packed_shape is not None
-                    packed = FileTensor(
+                    packed = FileBackedTensor(
                         file=ref,
                         offset=raw.offset,
                         dtype=torch.uint8,
                         shape=raw.packed_shape,
                     )
-                    entries[name] = QuantizedEntry(
+                    entries[name] = QuantizedCheckpointTensor(
                         GgufTensor,
                         storage={"packed": packed},
                         metadata={
@@ -239,7 +239,7 @@ class CheckpointManifest(Mapping[str, FileTensor | QuantizedEntry]):
                         logical_shape=(raw.shape[0], raw.shape[1]),
                     )
             else:
-                entries[name] = FileTensor(
+                entries[name] = FileBackedTensor(
                     file=ref,
                     offset=raw.offset,
                     dtype=raw.storage_dtype,
@@ -259,9 +259,9 @@ class CheckpointManifest(Mapping[str, FileTensor | QuantizedEntry]):
         self.close()
 
     def close(self) -> None:
-        """No-op: ``CheckpointManifest`` retains no open file descriptors."""
+        """No-op: ``LazyStateDict`` retains no open file descriptors."""
 
-    def __getitem__(self, name: str) -> FileTensor | QuantizedEntry:
+    def __getitem__(self, name: str) -> FileBackedTensor | QuantizedCheckpointTensor:
         try:
             entry = self._entries[name]
         except KeyError:
@@ -286,7 +286,7 @@ class CheckpointManifest(Mapping[str, FileTensor | QuantizedEntry]):
         return isinstance(key, str) and key in self._entries
 
     def __repr__(self) -> str:
-        return f"CheckpointManifest(path={str(self._path)!r}, tensors={len(self._entries)})"
+        return f"LazyStateDict(path={str(self._path)!r}, tensors={len(self._entries)})"
 
     def metadata(self) -> dict[str, str] | None:
         """Return checkpoint ``__metadata__`` when single-file or consistent across all shards.
@@ -313,14 +313,14 @@ class CheckpointManifest(Mapping[str, FileTensor | QuantizedEntry]):
     def read_bytes(self, name: str, *, max_bytes: int) -> bytes:
         """Read exact raw payload bytes for ``name``, enforcing ``nbytes <= max_bytes`` before allocation."""
         entry = self[name]
-        if isinstance(entry, QuantizedEntry):
+        if isinstance(entry, QuantizedCheckpointTensor):
             if len(entry.storage) != 1:
                 raise CheckpointError(
                     f"read_bytes requires a single-slot entry; {name!r} has {len(entry.storage)} slots."
                 )
             slot = next(iter(entry.storage.values()))
-            if not isinstance(slot, FileTensor):
-                raise CheckpointError(f"Entry {name!r} is not backed by a FileTensor.")
+            if not isinstance(slot, FileBackedTensor):
+                raise CheckpointError(f"Entry {name!r} is not backed by a FileBackedTensor.")
             return slot.read_bytes(max_bytes=max_bytes)
         return entry.read_bytes(max_bytes=max_bytes)
 
@@ -820,8 +820,8 @@ def _reject_duplicates(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
 
 __all__ = [
     "CheckpointError",
-    "CheckpointManifest",
+    "FileBackedTensor",
     "FileRef",
-    "FileTensor",
-    "QuantizedEntry",
+    "LazyStateDict",
+    "QuantizedCheckpointTensor",
 ]

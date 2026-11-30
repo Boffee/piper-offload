@@ -16,7 +16,7 @@ it could be evicted, and only transfers that repeat ask the lease to pin:
 streaming/budgeted unit offloading registers its checkpoint spans; a
 one-shot resident upload leases them pageable.
 
-Handle-free :class:`FileTensor` descriptors are cached in chunked slab arenas:
+Handle-free :class:`FileBackedTensor` descriptors are cached in chunked slab arenas:
 Tier 2a allocates a page-aligned span inside a pre-pinned ``HostSlabArena``
 filled via ``DirectFileReader`` (``O_DIRECT`` / ``FILE_FLAG_NO_BUFFERING`` with
 buffered fallback). Evicting an idle Tier 2a copy under pin pressure demotes it
@@ -35,7 +35,7 @@ Tier 2b / uncached checkpoint / pageable CPU copies through a sticky lazily
 initialized ``PinnedBounceRing`` when eligible (reported separately via
 ``stats.bounce_bytes``, disabled when ``max_pinned_bytes == 0`` or
 ``bounce_slots == 0``), falling back to bounded positional buffered reads for
-uncached ``FileTensor`` sources. An asynchronous transfer of pinned Tier 2a
+uncached ``FileBackedTensor`` sources. An asynchronous transfer of pinned Tier 2a
 storage outside a lease raises, while a synchronous transfer completes cleanly.
 """
 
@@ -72,7 +72,7 @@ from ._pin_stores import (
     _page_rounded,
     _PreparedFileCopy,
 )
-from .file_tensor import FileTensor, _FileSlice, open_verified_file_ref
+from .file_tensor import FileBackedTensor, _FileSlice, open_verified_file_ref
 from .host_arena import (
     DEFAULT_BOUNCE_SLOT_BYTES,
     DEFAULT_BOUNCE_SLOTS,
@@ -131,7 +131,7 @@ class PinStats:
 class _Request:
     size: int
     source_slice: _FileSlice
-    tensors: list[FileTensor]
+    tensors: list[FileBackedTensor]
 
 
 @dataclass(slots=True)
@@ -464,7 +464,7 @@ class PinManager:
         plain_storages: dict[int, int] = {}
         seen: set[int] = set()
         for item in tensors:
-            if isinstance(item, FileTensor):
+            if isinstance(item, FileBackedTensor):
                 if id(item) in seen or item.nbytes == 0:
                     continue
                 seen.add(id(item))
@@ -476,7 +476,7 @@ class PinManager:
                     req.tensors.append(item)
                 continue
             if type(item) is not torch.Tensor:
-                raise TypeError("PinManager requires plain CPU storage tensors or FileTensor")
+                raise TypeError("PinManager requires plain CPU storage tensors or FileBackedTensor")
             if item.device.type != "cpu" or item.layout is not torch.strided:
                 raise ValueError("PinManager requires strided CPU storage tensors")
             if id(item) in seen or item.numel() == 0:
@@ -1349,7 +1349,7 @@ class PinManager:
         return lease
 
     def acquire(self, tensors: Iterable[HostSource], *, pin: bool = True) -> PinLease:
-        """Lease file slices or CPU storages for a transfer, pinning ``FileTensor`` spans only if ``pin``."""
+        """Lease file slices or CPU storages for a transfer, pinning ``FileBackedTensor`` spans only if ``pin``."""
         parsed = self._requests(tensors)
         if not parsed.file_requests:
             return self._acquire_plain_only(parsed)
@@ -1389,18 +1389,18 @@ class PinManager:
             return self._run_slow_acquire(slow_state)
 
     def forget(self, tensors: Iterable[HostSource]) -> None:
-        """Release cached Tier 2a/2b copies of ``FileTensor`` spans once active leases close.
+        """Release cached Tier 2a/2b copies of ``FileBackedTensor`` spans once active leases close.
 
-        Only ``FileTensor`` spans are cached, so plain ``torch.Tensor`` items are
+        Only ``FileBackedTensor`` spans are cached, so plain ``torch.Tensor`` items are
         accepted and ignored.
         """
         keys: set[FileKey] = set()
         for item in tensors:
-            if isinstance(item, FileTensor):
+            if isinstance(item, FileBackedTensor):
                 if item.nbytes:
                     keys.add(_file_range_key(item))
             elif not isinstance(item, torch.Tensor):
-                raise TypeError("PinManager.forget requires torch.Tensor or FileTensor items")
+                raise TypeError("PinManager.forget requires torch.Tensor or FileBackedTensor items")
         if not keys:
             return
         while True:
@@ -1447,7 +1447,7 @@ class PinManager:
 
     def transfer(self, destination: torch.Tensor, source: HostSource, *, non_blocking: bool) -> None:
         """Copy ``source`` into ``destination``, routing Tier 2a, Tier 2b, or bounce/direct staging cleanly."""
-        if not isinstance(source, FileTensor):
+        if not isinstance(source, FileBackedTensor):
             self._transfer_plain_tensor(destination, source, non_blocking=non_blocking)
             return
 
@@ -1496,7 +1496,7 @@ class PinManager:
             )
 
     def _acquire_transfer_hold_locked(
-        self, source: FileTensor, *, asynchronous: bool
+        self, source: FileBackedTensor, *, asynchronous: bool
     ) -> tuple[torch.Tensor | None, ArenaAllocation | None, bool, _FileEntry | None]:
         key = _file_range_key(source)
 
@@ -1523,7 +1523,7 @@ class PinManager:
     def _transfer_locked_fallback(
         self,
         destination: torch.Tensor,
-        source: FileTensor,
+        source: FileBackedTensor,
         *,
         to_cuda: bool,
         non_blocking: bool,
@@ -1689,7 +1689,7 @@ class PinManager:
     def _transfer_uncached_file_tensor(
         self,
         destination: torch.Tensor,
-        source: FileTensor,
+        source: FileBackedTensor,
         *,
         to_cuda: bool,
         non_blocking: bool,
@@ -1832,11 +1832,11 @@ host_pin_manager = PinManager()
 def transfer_(destination: torch.Tensor, source: HostSource, *, non_blocking: bool) -> None:
     """Copy ``source`` into ``destination`` through the process-wide manager.
 
-    Every host-to-device copy of a physical tensor or :class:`FileTensor` goes
+    Every host-to-device copy of a physical tensor or :class:`FileBackedTensor` goes
     through here, so a checkpoint file range pinned in a Tier 2a slab is read
     from that copy, Tier 2b, uncached checkpoint, and eligible pageable CPU
     ``torch.Tensor`` sources stream through the sticky ``PinnedBounceRing``,
-    and uncached ``FileTensor`` sources fall back to bounded positional
+    and uncached ``FileBackedTensor`` sources fall back to bounded positional
     buffered reads when bounce streaming is ineligible or unavailable. An
     asynchronous copy of pinned Tier 2a storage must run under a lease kept
     until completion, and raises otherwise; a synchronous copy needs none.

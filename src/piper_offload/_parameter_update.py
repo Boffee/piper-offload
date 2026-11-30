@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING, Any, cast
 import torch
 from torch import nn
 
-from .file_tensor import FileTensor, narrow_file_tensor_contiguous
+from .file_tensor import FileBackedTensor, narrow_file_tensor_contiguous
 from .host_module import ParameterTransform
 from .host_param import HostParam
 from .lora import (
@@ -35,7 +35,7 @@ from .tensor_adapters import (
     transfer_,
 )
 
-type _DenseSource = torch.Tensor | FileTensor
+type _DenseSource = torch.Tensor | FileBackedTensor
 
 if TYPE_CHECKING:
     from .adapter import Adapter, AdapterTarget
@@ -511,7 +511,7 @@ def _localize_dense_source(
             local_shape=local_shape,
         )
     if source.nbytes == 0:
-        return FileTensor(source.file, source.offset, source.dtype, local_shape)
+        return FileBackedTensor(source.file, source.offset, source.dtype, local_shape)
     if (
         reference_offsets is not None
         and reference_local_shape is not None
@@ -525,7 +525,7 @@ def _localize_dense_source(
         )
         if narrow_file_tensor_contiguous(source, offsets=ref_offsets, local_shape=ref_shape) is None:
             raise NotImplementedError(
-                "Non-contiguous FileTensor dense delta localization is not yet supported."
+                "Non-contiguous FileBackedTensor dense delta localization is not yet supported."
             )
     src_offsets, src_local_shape = _dense_source_box(
         source.shape,
@@ -540,10 +540,10 @@ def _localize_dense_source(
     )
     if localized is None:
         raise NotImplementedError(
-            "Non-contiguous FileTensor dense delta localization is not yet supported."
+            "Non-contiguous FileBackedTensor dense delta localization is not yet supported."
         )
     if any(sz == 0 for sz in local_shape):
-        return FileTensor(source.file, source.offset, source.dtype, local_shape)
+        return FileBackedTensor(source.file, source.offset, source.dtype, local_shape)
     return localized
 
 

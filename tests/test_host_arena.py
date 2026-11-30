@@ -29,7 +29,7 @@ import piper_offload._host_region as host_region_mod
 import piper_offload._host_registration as host_registration_mod
 import piper_offload._transfer_priority as transfer_priority
 import piper_offload.host_arena as host_arena_mod
-from piper_offload import CheckpointManifest, FileRef, FileTensor
+from piper_offload import LazyStateDict, FileRef, FileBackedTensor
 from piper_offload.file_tensor import _FileSlice
 from piper_offload._direct_io import DirectFileReader, DirectReadRequest
 from piper_offload._host_registration import HostRegistrationError, HostRegistrationRefusedError
@@ -215,10 +215,10 @@ class TestHostSlabArena:
         bf16 = torch.randn(7, 5, dtype=torch.bfloat16)
         _write_safetensors(st_path, {"base": base, "bf16": bf16})
 
-        manifest = CheckpointManifest.open(st_path)
+        manifest = LazyStateDict.open(st_path)
         base_ft = manifest["base"]
         bf16_ft = manifest["bf16"]
-        assert isinstance(base_ft, FileTensor) and isinstance(bf16_ft, FileTensor)
+        assert isinstance(base_ft, FileBackedTensor) and isinstance(bf16_ft, FileBackedTensor)
         fs_base = base_ft._span()
         fs_bf16 = bf16_ft._span()
 
@@ -630,10 +630,10 @@ class TestPinnedBounceRing:
         t_large = torch.randn(192, 192, dtype=torch.float32)
         _write_safetensors(st_path, {"small": t_small, "large": t_large})
 
-        manifest = CheckpointManifest.open(st_path)
+        manifest = LazyStateDict.open(st_path)
         small_ft = manifest["small"]
         large_ft = manifest["large"]
-        assert isinstance(small_ft, FileTensor) and isinstance(large_ft, FileTensor)
+        assert isinstance(small_ft, FileBackedTensor) and isinstance(large_ft, FileBackedTensor)
         fs_small = small_ft._span()
         fs_large = large_ft._span()
 
@@ -796,9 +796,9 @@ class TestPinnedBounceRing:
         st_path = tmp_path / "concurrent_stream.safetensors"
         tensor = torch.randn(192, 192, dtype=torch.float32)
         _write_safetensors(st_path, {"w": tensor})
-        manifest = CheckpointManifest.open(st_path)
+        manifest = LazyStateDict.open(st_path)
         w_ft = manifest["w"]
-        assert isinstance(w_ft, FileTensor)
+        assert isinstance(w_ft, FileBackedTensor)
         fs = w_ft._span()
 
         with DirectFileReader() as reader, PinnedBounceRing(slot_bytes=8 * PAGE, num_slots=3) as ring3:
@@ -1136,9 +1136,9 @@ class TestPinnedBounceRingCudaRegressions:
         orig_copy = ring._copy_slot_to_cuda
         started, allow, finished, checkin_records, timers = self._install_pipelined_interrupt_hooks(ring)
         try:
-            manifest = CheckpointManifest.open(st_path)
+            manifest = LazyStateDict.open(st_path)
             w_ft = manifest["w"]
-            assert isinstance(w_ft, FileTensor)
+            assert isinstance(w_ft, FileBackedTensor)
             fs = w_ft._span()
             with DirectFileReader() as reader:
                 dst = torch.empty_like(tensor, device="cuda")

@@ -1,4 +1,4 @@
-"""Handle-free quantized entry descriptors backed by :class:`FileTensor` and CPU scalars."""
+"""Handle-free quantized entry descriptors backed by :class:`FileBackedTensor` and CPU scalars."""
 
 from __future__ import annotations
 
@@ -12,7 +12,8 @@ import torch
 from piper_kernels.weights import QuantizedWeight, WeightCapabilities
 
 from ._host_region import _validate_int
-from .file_tensor import FileRef, FileTensor, _validate_exact_int
+from .checkpoint_tensor import split_ranges
+from .file_tensor import FileBackedTensor, FileRef, _validate_exact_int
 
 
 def weight_capabilities(weight: QuantizedWeight) -> WeightCapabilities:
@@ -25,46 +26,59 @@ def weight_capabilities(weight: QuantizedWeight) -> WeightCapabilities:
 
 def apply_row_slice_plan(
     probe: QuantizedWeight,
-    storage: Mapping[str, FileTensor | torch.Tensor],
+    storage: Mapping[str, FileBackedTensor | torch.Tensor],
     start: int,
     end: int,
-) -> tuple[dict[str, FileTensor | torch.Tensor], dict[str, Any]]:
+) -> tuple[dict[str, FileBackedTensor | torch.Tensor], dict[str, Any]]:
     """Slice contiguous logical rows ``[start, end)`` via ``probe.row_slice_plan()``.
 
     Reads only ``cpu_validated_slots`` (such as variable-row ``row_widths``) when
     file-backed, validates returned spans against slot bounds, and returns
     ``(sliced_storage, plan.metadata)``.
     """
-    wrapper_type = type(probe)
+    return _slice_with_cpu_slots(probe, storage, start, end, _read_cpu_slots(probe, storage))
+
+
+def _read_cpu_slots(
+    probe: QuantizedWeight, storage: Mapping[str, FileBackedTensor | torch.Tensor],
+) -> dict[str, torch.Tensor]:
     cpu_slots: dict[str, torch.Tensor] = {}
-    for slot_name in wrapper_type.cpu_validated_slots:
+    for slot_name in probe.cpu_validated_slots:
         if slot_name not in storage:
             continue
         slot = storage[slot_name]
         cpu_slots[slot_name] = (
             slot if isinstance(slot, torch.Tensor) else slot.read_cpu(max_bytes=slot.nbytes)
         )
+    return cpu_slots
+
+
+def _slice_with_cpu_slots(
+    probe: QuantizedWeight, storage: Mapping[str, FileBackedTensor | torch.Tensor],
+    start: int, end: int, cpu_slots: dict[str, torch.Tensor],
+) -> tuple[dict[str, FileBackedTensor | torch.Tensor], dict[str, Any]]:
+    wrapper_type = type(probe)
     plan = probe.row_slice_plan(start, end, cpu_slots=cpu_slots if cpu_slots else None)
     if set(plan.slots.keys()) != set(storage.keys()):
         raise ValueError(
             f"{wrapper_type.__name__}.row_slice_plan() keys {sorted(plan.slots.keys())} "
             f"do not match storage keys {sorted(storage.keys())}."
         )
-    new_storage: dict[str, FileTensor | torch.Tensor] = {}
+    new_storage: dict[str, FileBackedTensor | torch.Tensor] = {}
     for name, span in plan.slots.items():
         orig = storage[name]
         if span is None:
             new_storage[name] = orig
             continue
-        orig_numel = orig.numel if isinstance(orig, FileTensor) else orig.numel()
+        orig_numel = orig.numel if isinstance(orig, FileBackedTensor) else orig.numel()
         span_numel = math.prod(span.shape)
         if span.offset < 0 or span.offset + span_numel > orig_numel:
             raise ValueError(
                 f"{wrapper_type.__name__}.row_slice_plan() span for {name!r} "
                 f"[{span.offset}, {span.offset + span_numel}) exceeds slot length {orig_numel}."
             )
-        if isinstance(orig, FileTensor):
-            new_storage[name] = FileTensor(
+        if isinstance(orig, FileBackedTensor):
+            new_storage[name] = FileBackedTensor(
                 file=orig.file,
                 offset=orig.offset + span.offset * orig.dtype.itemsize,
                 dtype=orig.dtype,
@@ -87,8 +101,8 @@ def _validate_entry_tensor_field(
     name: str,
     *,
     require_contiguous: bool = True,
-) -> FileTensor | torch.Tensor:
-    if isinstance(value, FileTensor):
+) -> FileBackedTensor | torch.Tensor:
+    if isinstance(value, FileBackedTensor):
         return value
     if type(value) is torch.Tensor:
         if value.requires_grad:
@@ -96,28 +110,28 @@ def _validate_entry_tensor_field(
         if value.is_meta:
             raise ValueError(f"{name} must own physical storage, not meta.")
         if value.device.type != "cpu":
-            raise ValueError(f"{name} must reside on CPU or be a FileTensor, got {value.device}.")
+            raise ValueError(f"{name} must reside on CPU or be a FileBackedTensor, got {value.device}.")
         if value.layout is not torch.strided:
             raise ValueError(f"{name} must use strided layout, got {value.layout}.")
         if require_contiguous and not value.is_contiguous():
             raise ValueError(f"{name} must be contiguous.")
         return value
-    raise TypeError(f"{name} must be a FileTensor or plain torch.Tensor, got {type(value).__name__}.")
+    raise TypeError(f"{name} must be a FileBackedTensor or plain torch.Tensor, got {type(value).__name__}.")
 
 
-def _check_max_bytes(values: tuple[FileTensor | torch.Tensor | None, ...], max_bytes: int | None) -> None:
+def _check_max_bytes(values: tuple[FileBackedTensor | torch.Tensor | None, ...], max_bytes: int | None) -> None:
     if max_bytes is None:
         return
     _validate_int(max_bytes, "max_bytes", minimum=0)
-    total_file_bytes = sum(val.nbytes for val in values if isinstance(val, FileTensor))
+    total_file_bytes = sum(val.nbytes for val in values if isinstance(val, FileBackedTensor))
     if total_file_bytes > max_bytes:
         raise ValueError(
             f"Reading file-backed entry requires {total_file_bytes} bytes, exceeding max_bytes={max_bytes}."
         )
 
 
-def _materialize_field(value: FileTensor | torch.Tensor) -> torch.Tensor:
-    if isinstance(value, FileTensor):
+def _materialize_field(value: FileBackedTensor | torch.Tensor) -> torch.Tensor:
+    if isinstance(value, FileBackedTensor):
         return value.read_cpu()
     with torch.inference_mode(False):
         return value.detach()
@@ -157,16 +171,16 @@ def _freeze_hashable(value: object) -> object:
     return value
 
 
-def _validate_quantized_storage(storage: object) -> dict[str, FileTensor | torch.Tensor]:
+def _validate_quantized_storage(storage: object) -> dict[str, FileBackedTensor | torch.Tensor]:
     if not isinstance(storage, Mapping) or not storage:
-        raise ValueError("QuantizedEntry.storage must be a non-empty mapping.")
-    validated: dict[str, FileTensor | torch.Tensor] = {}
+        raise ValueError("QuantizedCheckpointTensor.storage must be a non-empty mapping.")
+    validated: dict[str, FileBackedTensor | torch.Tensor] = {}
     for key, value in storage.items():
         if not isinstance(key, str) or not key:
-            raise ValueError(f"QuantizedEntry.storage keys must be non-empty strings, got {key!r}.")
+            raise ValueError(f"QuantizedCheckpointTensor.storage keys must be non-empty strings, got {key!r}.")
         validated[key] = _validate_entry_tensor_field(
             value,
-            f"QuantizedEntry.storage[{key!r}]",
+            f"QuantizedCheckpointTensor.storage[{key!r}]",
             require_contiguous=True,
         )
     return validated
@@ -174,11 +188,11 @@ def _validate_quantized_storage(storage: object) -> dict[str, FileTensor | torch
 
 def _validate_quantized_metadata(metadata: object) -> dict[str, Any]:
     if not isinstance(metadata, Mapping):
-        raise TypeError(f"QuantizedEntry.metadata must be a mapping, got {type(metadata).__name__}.")
+        raise TypeError(f"QuantizedCheckpointTensor.metadata must be a mapping, got {type(metadata).__name__}.")
     validated: dict[str, Any] = {}
     for key, value in metadata.items():
         if not isinstance(key, str) or not key:
-            raise ValueError(f"QuantizedEntry.metadata keys must be non-empty strings, got {key!r}.")
+            raise ValueError(f"QuantizedCheckpointTensor.metadata keys must be non-empty strings, got {key!r}.")
         validated[key] = value
     return validated
 
@@ -192,14 +206,14 @@ def _validate_logical_shape(
         return reconstructed_shape
     if not isinstance(logical_shape, tuple):
         raise TypeError(
-            f"QuantizedEntry.logical_shape must be a tuple of ints, got {type(logical_shape).__name__}."
+            f"QuantizedCheckpointTensor.logical_shape must be a tuple of ints, got {type(logical_shape).__name__}."
         )
     for dim in logical_shape:
-        _validate_int(dim, "QuantizedEntry.logical_shape dimension", minimum=0)
+        _validate_int(dim, "QuantizedCheckpointTensor.logical_shape dimension", minimum=0)
     resolved = tuple(int(dim) for dim in logical_shape)
     if resolved != reconstructed_shape:
         raise ValueError(
-            f"QuantizedEntry.logical_shape {resolved} does not match "
+            f"QuantizedCheckpointTensor.logical_shape {resolved} does not match "
             f"{wrapper_name} reconstructed shape {reconstructed_shape}."
         )
     return resolved
@@ -214,12 +228,12 @@ def _resolve_active_type(
     if requested is not None:
         if not isinstance(requested, type) or not issubclass(requested, torch.Tensor):
             raise TypeError(
-                "QuantizedEntry.active_type must be a torch.Tensor subclass or None, "
+                "QuantizedCheckpointTensor.active_type must be a torch.Tensor subclass or None, "
                 f"got {requested!r}."
             )
         if requested is QuantizedWeight:
             raise ValueError(
-                "QuantizedEntry.active_type must be a concrete torch.Tensor or QuantizedWeight "
+                "QuantizedCheckpointTensor.active_type must be a concrete torch.Tensor or QuantizedWeight "
                 "subclass, not QuantizedWeight itself."
             )
         resolved: type[torch.Tensor] = requested
@@ -241,19 +255,19 @@ def _resolve_active_type(
 
 
 @dataclass(frozen=True, slots=True, weakref_slot=True, eq=False)
-class QuantizedEntry:
+class QuantizedCheckpointTensor:
     """Handle-free descriptor for a :class:`piper_kernels.weights.QuantizedWeight` parameter.
 
     Validates storage keys, shapes, dtypes, quantization metadata, and the
     resolved ``active_type`` against ``wrapper_type.from_storage()`` (and
     ``empty_active(..., device="meta")`` when transcoding) using ephemeral
     ``meta`` tensors without performing disk I/O. Individual storage slots may
-    be :class:`FileTensor` or contiguous frozen CPU :class:`torch.Tensor`
+    be :class:`FileBackedTensor` or contiguous frozen CPU :class:`torch.Tensor`
     values (such as scalar scales).
     """
 
     wrapper_type: type[QuantizedWeight]
-    storage: Mapping[str, FileTensor | torch.Tensor]
+    storage: Mapping[str, FileBackedTensor | torch.Tensor]
     metadata: Mapping[str, Any]
     logical_shape: tuple[int, ...] | None = None
     active_type: type[torch.Tensor] | None = field(default=None, kw_only=True)
@@ -266,12 +280,12 @@ class QuantizedEntry:
         wt = self.wrapper_type
         if not isinstance(wt, type) or not issubclass(wt, QuantizedWeight):
             raise TypeError(
-                "QuantizedEntry.wrapper_type must be a QuantizedWeight subclass, "
+                "QuantizedCheckpointTensor.wrapper_type must be a QuantizedWeight subclass, "
                 f"got {wt!r}."
             )
         if wt is QuantizedWeight:
             raise ValueError(
-                "QuantizedEntry.wrapper_type must be a concrete QuantizedWeight subclass, "
+                "QuantizedCheckpointTensor.wrapper_type must be a concrete QuantizedWeight subclass, "
                 "not QuantizedWeight itself."
             )
         validated_storage = _validate_quantized_storage(self.storage)
@@ -287,14 +301,14 @@ class QuantizedEntry:
 
         if set(canonical_tensors.keys()) != set(validated_storage.keys()):
             raise ValueError(
-                f"QuantizedEntry.storage keys {sorted(validated_storage.keys())} do not match "
+                f"QuantizedCheckpointTensor.storage keys {sorted(validated_storage.keys())} do not match "
                 f"{wt.__name__} canonical storage keys {sorted(canonical_tensors.keys())}."
             )
         for name, tensor in canonical_tensors.items():
             orig = validated_storage[name]
             if tuple(tensor.shape) != tuple(orig.shape) or tensor.dtype is not orig.dtype:
                 raise ValueError(
-                    f"QuantizedEntry.storage[{name!r}] layout {(tuple(orig.shape), orig.dtype)} "
+                    f"QuantizedCheckpointTensor.storage[{name!r}] layout {(tuple(orig.shape), orig.dtype)} "
                     f"does not match {wt.__name__} canonical layout "
                     f"{(tuple(tensor.shape), tensor.dtype)}."
                 )
@@ -317,7 +331,7 @@ class QuantizedEntry:
         active_shape = tuple(int(dim) for dim in active_probe.shape)
         if active_shape != resolved_shape:
             raise ValueError(
-                f"QuantizedEntry active target {resolved_active_type.__name__} shape {active_shape} "
+                f"QuantizedCheckpointTensor active target {resolved_active_type.__name__} shape {active_shape} "
                 f"does not match {wt.__name__} logical shape {resolved_shape}."
             )
 
@@ -364,9 +378,23 @@ class QuantizedEntry:
     @property
     def file_refs(self) -> frozenset[FileRef]:
         """Distinct :class:`FileRef` objects referenced by file-backed slots."""
-        return frozenset(val.file_ref for val in self.storage.values() if isinstance(val, FileTensor))
+        return frozenset(val.file_ref for val in self.storage.values() if isinstance(val, FileBackedTensor))
 
-    def slice_rows(self, start: int, end: int) -> QuantizedEntry:
+    def split(self, sizes: tuple[int, ...], /, dim: int = 0) -> tuple[QuantizedCheckpointTensor, ...]:
+        """Partition logical output rows into handle-free descriptors."""
+        ranges = split_ranges(self.shape, sizes, dim)
+        probe = self._meta_probe()
+        cpu_slots = _read_cpu_slots(probe, self.storage)
+        return tuple(
+            QuantizedCheckpointTensor(
+                self.wrapper_type,
+                *_slice_with_cpu_slots(probe, self.storage, start, end, cpu_slots),
+                active_type=self.active_type,
+            )
+            for start, end in ranges
+        )
+
+    def slice_rows(self, start: int, end: int) -> QuantizedCheckpointTensor:
         """Return a logical dim-0 row slice ``[start, end)`` via ``wrapper_type.row_slice_plan()``.
 
         Contiguous formats (including GGUF, ConvRot INT8, uniform Trellis, and
@@ -377,7 +405,7 @@ class QuantizedEntry:
         _validate_exact_int(start, "start")
         _validate_exact_int(end, "end")
         new_storage, new_meta = apply_row_slice_plan(self._meta_probe(), self.storage, start, end)
-        return QuantizedEntry(
+        return QuantizedCheckpointTensor(
             self.wrapper_type,
             new_storage,
             new_meta,
@@ -400,7 +428,7 @@ class QuantizedEntry:
             return reconstructed
 
     def __eq__(self, other: object) -> bool:
-        if type(other) is not QuantizedEntry:
+        if type(other) is not QuantizedCheckpointTensor:
             return False
         if (
             self.wrapper_type is not other.wrapper_type
@@ -428,4 +456,4 @@ class QuantizedEntry:
         )
 
 
-__all__ = ["QuantizedEntry"]
+__all__ = ["QuantizedCheckpointTensor"]

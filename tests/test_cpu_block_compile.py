@@ -6,10 +6,10 @@ from torch import nn
 
 from piper_offload import (
     BlockCompileConfig,
-    CheckpointManifest,
+    LazyStateDict,
     ModelStore,
     OffloadConfig,
-    QuantizedEntry,
+    QuantizedCheckpointTensor,
 )
 from piper_offload.pin_manager import host_pin_manager
 from tests._block_compile_helpers import _BlockModel, _make_offloader
@@ -38,9 +38,9 @@ def test_cpu_compilation_preserves_quantized_checkpoint_storage(
     with torch.inference_mode():
         expected = [ref(value) for value in inputs]
 
-    manifest = CheckpointManifest.open(path)
+    manifest = LazyStateDict.open(path)
     entries = {
-        f"blocks.{index}.proj.weight": QuantizedEntry(
+        f"blocks.{index}.proj.weight": QuantizedCheckpointTensor(
             int8.ConvRotInt8Tensor,
             storage={
                 "qdata": manifest[f"{index}.qdata"],
@@ -60,7 +60,7 @@ def test_cpu_compilation_preserves_quantized_checkpoint_storage(
         pytest.fail("CPU block compilation must not acquire a pin lease")
 
     monkeypatch.setattr(host_pin_manager, "acquire", forbid_pin)
-    store = ModelStore.from_entries(entries)
+    store = ModelStore.from_state_dict(entries)
     offloader = store.bind(
         model,
         OffloadConfig(

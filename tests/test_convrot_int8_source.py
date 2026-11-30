@@ -6,7 +6,7 @@ from piper_kernels.weights.convrot.int8 import ConvRotInt8Tensor
 from piper_kernels.weights.gguf import GgufTensor
 
 import piper_offload.piper_quantized_adapter as pqa_mod
-from piper_offload import QuantizedEntry
+from piper_offload import QuantizedCheckpointTensor
 from piper_offload._transfer_priority import (
     _can_chunk,
     background_transfers,
@@ -31,7 +31,7 @@ def test_transcoded_sources_reject_permanent_updates() -> None:
 
     trellis = _make_trellis_weight(32, 64, block_size=16, group_size=64, seed=1)
     tensors, meta = trellis.as_storage()
-    entry = QuantizedEntry(type(trellis), tensors, meta, active_type=ConvRotInt8Tensor)
+    entry = QuantizedCheckpointTensor(type(trellis), tensors, meta, active_type=ConvRotInt8Tensor)
     host = HostParam.from_entry(entry)
     with pytest.raises(ValueError, match="Permanent updates to transcoded ConvRotTrellisTensor"):
         PiperQuantizedAdapter.validate_permanent_update(host.host_state)

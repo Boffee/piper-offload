@@ -9,8 +9,8 @@ import torch
 
 from . import tensor_adapter_registry as _registry
 from .dtensor_adapter import DTensorAdapter
-from .entries import QuantizedEntry
-from .file_tensor import FileTensor
+from .entries import QuantizedCheckpointTensor
+from .file_tensor import FileBackedTensor
 from .host_buffer import HostBuffer
 from .host_module import HostModuleStore
 from .host_param import HostEntry, HostParam
@@ -61,9 +61,9 @@ def _tensor_entry_identity(entry: torch.Tensor) -> tuple[object, ...] | None:
 
 
 def _entry_identity(entry: ModelEntry) -> tuple[object, ...] | None:
-    if isinstance(entry, FileTensor):
+    if isinstance(entry, FileBackedTensor):
         return ("entry-file", optional_tensor_id(entry))
-    if isinstance(entry, QuantizedEntry):
+    if isinstance(entry, QuantizedCheckpointTensor):
         return (
             "entry-quantized",
             entry.wrapper_type,
@@ -75,7 +75,7 @@ def _entry_identity(entry: ModelEntry) -> tuple[object, ...] | None:
     if isinstance(entry, torch.Tensor):
         return _tensor_entry_identity(entry)
     raise TypeError(
-        "Expected torch.Tensor, FileTensor, or QuantizedEntry; "
+        "Expected torch.Tensor, FileBackedTensor, or QuantizedCheckpointTensor; "
         f"got {type(entry).__name__}."
     )
 
@@ -85,11 +85,11 @@ class ModelStore:
     """Reusable frozen host storage captured once and bindable across shells.
 
     ``ModelStore`` holds either a module-captured :class:`HostModuleStore`
-    (:meth:`from_module`) or a flat entry mapping (:meth:`from_entries`) with no
+    (:meth:`from_module`) or a flat entry mapping (:meth:`from_state_dict`) with no
     block-streaming topology or execution config baked in. Callers can bind
     one store to one or more structurally compatible models with independent
     :class:`~piper_offload.offload_config.OffloadConfig` instances via
-    :meth:`bind`, sharing host backing (including handle-free :class:`FileTensor`
+    :meth:`bind`, sharing host backing (including handle-free :class:`FileBackedTensor`
     references) without duplicating CPU memory.
     """
 
@@ -119,20 +119,20 @@ class ModelStore:
         return cls(_module_store=store)
 
     @classmethod
-    def from_entries(cls, entries: Mapping[str, ModelEntry]) -> Self:
+    def from_state_dict(cls, state_dict: Mapping[str, ModelEntry]) -> Self:
         """Build a handle-free store from flat parameter/buffer entries without disk I/O."""
-        if not isinstance(entries, Mapping):
+        if not isinstance(state_dict, Mapping):
             raise TypeError(
-                f"ModelStore.from_entries requires a mapping; got {type(entries).__name__}."
+                f"ModelStore.from_state_dict requires a mapping; got {type(state_dict).__name__}."
             )
-        if not entries:
+        if not state_dict:
             raise ValueError(
                 "Offloading requires at least one parameter or buffer entry to manage."
             )
         # Resolve entry identities across the whole mapping before capture can
         # repoint normalized nn.Parameter.data storage and alter later keys.
         resolved: list[tuple[str, ModelEntry, tuple[object, ...] | None]] = []
-        for name, entry in entries.items():
+        for name, entry in state_dict.items():
             if not isinstance(name, str) or not name:
                 raise ValueError("ModelStore entry names must be non-empty strings.")
             resolved.append((name, entry, _entry_identity(entry)))
@@ -161,7 +161,7 @@ class ModelStore:
         """Managed parameter names in this module-captured store."""
         if self._module_store is None:
             raise ValueError(
-                "ModelStore.from_entries() stores classify parameters and buffers "
+                "ModelStore.from_state_dict() stores classify parameters and buffers "
                 "at bind(); inspect entry_names, schema(), or the bound "
                 "ModelOffloader.param_names instead."
             )
@@ -172,7 +172,7 @@ class ModelStore:
         """Managed buffer names in this module-captured store."""
         if self._module_store is None:
             raise ValueError(
-                "ModelStore.from_entries() stores classify parameters and buffers "
+                "ModelStore.from_state_dict() stores classify parameters and buffers "
                 "at bind(); inspect entry_names, schema(), or the bound "
                 "ModelOffloader.buffer_names instead."
             )
@@ -238,7 +238,7 @@ class ModelStore:
             if name in buffer_names and name not in param_names:
                 if host.is_meta or not isinstance(host.adapter, RegularAdapter):
                     raise ValueError(
-                        f"Buffer {name!r} requires a plain physical tensor or FileTensor; "
+                        f"Buffer {name!r} requires a plain physical tensor or FileBackedTensor; "
                         f"got {type(host.adapter).__name__} (is_meta={host.is_meta})."
                     )
                 buf = buffers_by_host_id.get(id(host))

@@ -4,9 +4,9 @@ from __future__ import annotations
 
 import torch
 
-from .file_tensor import FileTensor, narrow_file_tensor_contiguous
+from .file_tensor import FileBackedTensor, narrow_file_tensor_contiguous
 
-type _SlotSource = torch.Tensor | FileTensor
+type _SlotSource = torch.Tensor | FileBackedTensor
 
 _SWIZZLED_ROW_GROUP = 128
 _SWIZZLED_COL_GROUPS_PER_TILE = 4
@@ -48,7 +48,7 @@ def _narrow_slot_axes(
     )
     if projected is None:
         raise NotImplementedError(
-            "Non-contiguous FileTensor shard projection is not yet supported for NVFP4 weights."
+            "Non-contiguous FileBackedTensor shard projection is not yet supported for NVFP4 weights."
         )
     return projected
 

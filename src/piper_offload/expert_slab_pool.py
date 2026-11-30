@@ -49,7 +49,7 @@ from .dual_arena import (
     TypedSidePool,
     Uint8DualArena,
 )
-from .file_tensor import FileTensor
+from .file_tensor import FileBackedTensor
 from .pin_manager import HostSource, PinLease, PinManager
 from .stream_lease import StreamLease, _record_event
 from .tensor_adapters import capture_host_tensor
@@ -305,7 +305,7 @@ def _validate_host_tensor_base(tensor: object, *, expert_idx: int, name: str) ->
     ):
         raise ValueError(
             f"Expert {expert_idx} field {name!r} must be a plain torch.Tensor, "
-            f"frozen nn.Parameter, or FileTensor; got {type(tensor).__name__}."
+            f"frozen nn.Parameter, or FileBackedTensor; got {type(tensor).__name__}."
         )
     if tensor.layout is not torch.strided:
         raise ValueError(f"Expert {expert_idx} field {name!r} must be a strided Tensor.")
@@ -323,7 +323,7 @@ def _capture_arena_field(
 ) -> HostSource:
     source: HostSource = (
         raw
-        if isinstance(raw, FileTensor)
+        if isinstance(raw, FileBackedTensor)
         else _validate_host_tensor_base(raw, expert_idx=expert_idx, name=name)
     )
     if source.dtype is not torch.uint8:
@@ -335,7 +335,7 @@ def _capture_arena_field(
             f"Expert {expert_idx} arena field {name!r} size {source.nbytes} "
             f"must lie in [1, {max_bytes}]."
         )
-    if isinstance(source, FileTensor):
+    if isinstance(source, FileBackedTensor):
         return source if source.ndim == 1 else source.reshape((-1,))
     captured = capture_host_tensor(source, memory_format=torch.contiguous_format)
     return captured if captured.ndim == 1 else captured.reshape(-1)
@@ -351,7 +351,7 @@ def _capture_side_field(
 ) -> HostSource:
     source: HostSource = (
         raw
-        if isinstance(raw, FileTensor)
+        if isinstance(raw, FileBackedTensor)
         else _validate_host_tensor_base(raw, expert_idx=expert_idx, name=name)
     )
     if source.dtype is not expected_dtype or tuple(source.shape) != expected_shape:
@@ -359,7 +359,7 @@ def _capture_side_field(
             f"Expert {expert_idx} side field {name!r} expected "
             f"{expected_dtype} {expected_shape}, got {source.dtype} {tuple(source.shape)}."
         )
-    if isinstance(source, FileTensor):
+    if isinstance(source, FileBackedTensor):
         return source
     return capture_host_tensor(source, memory_format=torch.contiguous_format)
 
@@ -371,7 +371,7 @@ def _validate_and_capture_expert(
     expert_idx: int,
 ) -> _ExpertHostEntry:
     if not isinstance(expert_mapping, Mapping):
-        raise TypeError(f"Expert {expert_idx} must be a mapping of field name -> Tensor or FileTensor.")
+        raise TypeError(f"Expert {expert_idx} must be a mapping of field name -> Tensor or FileBackedTensor.")
     expected_keys = set(schema.arena_field_names) | set(schema.side_field_names)
     actual_keys = set(expert_mapping.keys())
     if actual_keys != expected_keys:
@@ -448,7 +448,7 @@ class ExpertSlabPool:
 
     Caller Contracts:
         - Host expert entries passed to :meth:`register_group` must be frozen
-          (``requires_grad=False``) CPU plain tensors or :class:`FileTensor`
+          (``requires_grad=False``) CPU plain tensors or :class:`FileBackedTensor`
           descriptors and stay immutable afterward.
         - All :class:`ExpertWave` views are strictly read-only; GPU work using a
           wave must be enqueued on the stream active when fetching the wave before
@@ -681,7 +681,7 @@ class ExpertSlabPool:
         group_id: Hashable,
         experts: Iterable[Mapping[str, HostSource]],
     ) -> None:
-        """Register an immutable sequence of frozen host tensors or :class:`FileTensor`s under ``group_id``."""
+        """Register an immutable sequence of frozen host tensors or :class:`FileBackedTensor`s under ``group_id``."""
         with self._lock:
             self._require_open_unlocked()
             if group_id in self._groups:

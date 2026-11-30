@@ -26,15 +26,15 @@ from pathlib import Path
 import _process_memory as process_memory
 import torch
 
-from piper_offload import CheckpointManifest, FileTensor, GgufEntry, PinManager
+from piper_offload import FileBackedTensor, GgufEntry, LazyStateDict, PinManager
 
 # What Piper Engine's H3 transformer loader leaves out.
 EXCLUDED_PREFIXES = ("token_refiner.", "condition_proj.", "context_embedder.")
 
 
-def _selected(path: Path) -> list[FileTensor]:
-    manifest = CheckpointManifest.open(path)
-    selected: list[FileTensor] = []
+def _selected(path: Path) -> list[FileBackedTensor]:
+    manifest = LazyStateDict.open(path)
+    selected: list[FileBackedTensor] = []
     for name in manifest:
         if name.startswith(EXCLUDED_PREFIXES):
             continue
@@ -43,7 +43,7 @@ def _selected(path: Path) -> list[FileTensor]:
     return selected
 
 
-def _acquire(manager: PinManager, tensors: list[FileTensor], label: str, out: dict) -> None:
+def _acquire(manager: PinManager, tensors: list[FileBackedTensor], label: str, out: dict) -> None:
     read_before = process_memory.read_bytes()
     started = time.perf_counter()
     lease = manager.acquire(tensors)

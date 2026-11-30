@@ -30,19 +30,19 @@ class ModelSpec[M: nn.Module]:
     transfers compatible pageable CPU storage to the cached runtime,
     preserving checkpoint-backed mappings.
 
-    With ``entries``, the runtime's weights come from handle-free entries
-    instead: ``entries`` returns the flat parameter/buffer mapping (for
-    example, from a :class:`~piper_offload.CheckpointManifest`) and
+    With ``state_dict_factory``, the runtime's weights come from handle-free entries
+    instead: ``state_dict_factory`` returns the flat parameter/buffer mapping (for
+    example, from a :class:`~piper_offload.LazyStateDict`) and
     ``factory`` returns a frozen shell, typically on ``meta``, whose names
     match it. The spec builds
-    ``ModelStore.from_entries(entries()).bind(factory(), config)`` without
+    ``ModelStore.from_state_dict(state_dict_factory()).bind(factory(), config)`` without
     reading weight payloads. File-backed weights rest on ``meta`` until
     activation.
     """
 
     key: str
     factory: Callable[[], M]
-    entries: Callable[[], Mapping[str, ModelEntry]] | None = None
+    state_dict_factory: Callable[[], Mapping[str, ModelEntry]] | None = None
     estimated_cache_bytes: int = 0
     config: OffloadConfig = field(default_factory=OffloadConfig)
 
@@ -51,9 +51,9 @@ class ModelSpec[M: nn.Module]:
 
     def build_store(self) -> ModelOffloader:
         """Build, capture, and bind the cached model runtime."""
-        if self.entries is None:
+        if self.state_dict_factory is None:
             return ModelOffloader.from_module(self.factory(), self.config)
-        store = ModelStore.from_entries(self.entries())
+        store = ModelStore.from_state_dict(self.state_dict_factory())
         return store.bind(self.factory(), self.config)
 
     def value(self, store: ResourceStore) -> ModelOffloader:
@@ -67,7 +67,7 @@ class ModelStoreSpec:
 
     ``factory`` runs once and returns either a frozen model, captured with
     :meth:`ModelStore.from_module`, or a flat parameter/buffer entry mapping,
-    captured handle-free with :meth:`ModelStore.from_entries`. The resulting
+    captured handle-free with :meth:`ModelStore.from_state_dict`. The resulting
     :class:`ModelStore` can be bound across multiple target models or offload
     configurations via :meth:`ModelStore.bind`.
     """
@@ -81,7 +81,7 @@ class ModelStoreSpec:
         source = self.factory()
         if isinstance(source, nn.Module):
             return ModelStore.from_module(source)
-        return ModelStore.from_entries(source)
+        return ModelStore.from_state_dict(source)
 
     def value(self, store: ResourceStore) -> ModelStore:
         """Return the leased model store."""
@@ -93,7 +93,7 @@ class AdapterSpec:
     """Adapter resource built from a state-dict or entry factory.
 
     The factory returns tensors and/or handle-free entries forwarded to
-    :meth:`Adapter.from_entries`, together with ``dtype``; matching the
+    :meth:`Adapter.from_state_dict`, together with ``dtype``; matching the
     model's compute dtype avoids conversion work during merge staging.
     Compatible complete pageable CPU allocations and non-empty views into
     non-resizable storage transfer to the resource, so the caller must not
@@ -117,7 +117,7 @@ class AdapterSpec:
 
     def build_store(self) -> Adapter:
         """Build and capture this reusable adapter resource."""
-        return Adapter.from_entries(
+        return Adapter.from_state_dict(
             self.factory(),
             dtype=self.dtype,
             allow_partial_targets=self.allow_partial_targets,

@@ -25,7 +25,7 @@ from piper_offload import (
     ModelSpec,
     ModelStore,
     OffloadConfig,
-    QuantizedEntry,
+    QuantizedCheckpointTensor,
     auto_offload_paths,
     merge_adapter,
 )
@@ -1329,13 +1329,13 @@ class TestResidencyEngineCuda:
         block_scales = torch.randint(0x20, 0x80, (rows, 1), dtype=torch.uint8, generator=gen)
         scale = torch.rand(rows, 1, generator=gen) * 1e-3 + 1e-4
         trellis_meta = {"block_size": 256, "group_size": 256, "dtype": torch.bfloat16}
-        trellis_no_act_entry = QuantizedEntry(
+        trellis_no_act_entry = QuantizedCheckpointTensor(
             ConvRotTrellisTensor,
             storage={"bitstreams": bitstreams, "block_scales": block_scales, "scale": scale},
             metadata=trellis_meta,
             active_type=ConvRotInt8Tensor,
         )
-        trellis_with_act_entry = QuantizedEntry(
+        trellis_with_act_entry = QuantizedCheckpointTensor(
             ConvRotTrellisTensor,
             storage={
                 "bitstreams": bitstreams.clone(),
@@ -1364,7 +1364,7 @@ class TestResidencyEngineCuda:
                 self.requires_grad_(False)
 
         model = PackedModel()
-        store = ModelStore.from_entries(
+        store = ModelStore.from_state_dict(
             {
                 "blocks.0.weight": gguf_param,
                 "blocks.1.weight": trellis_with_act_entry,

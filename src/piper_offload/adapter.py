@@ -14,7 +14,7 @@ from typing import Literal, Self
 
 import torch
 
-from .file_tensor import FileTensor
+from .file_tensor import FileBackedTensor
 from .host_param import HostEntry
 from .lora import _validate_factor_pair
 from .parameter_delta import ParameterDelta, _validate_dense_entry
@@ -32,7 +32,7 @@ AdapterEntry = HostEntry
 
 type _InputPart = Literal["a", "b", "alpha", "dense", "value"]
 type _EntryInputs = dict[_InputPart, AdapterEntry]
-type _PlainEntry = torch.Tensor | FileTensor
+type _PlainEntry = torch.Tensor | FileBackedTensor
 
 
 @dataclass(frozen=True, slots=True)
@@ -58,8 +58,8 @@ _INPUT_SUFFIXES: tuple[tuple[str, str, _InputPart], ...] = (
 class Adapter:
     """Reusable immutable host-backed model adapter resource.
 
-    Build once with :meth:`from_entries` from frozen PyTorch tensors and/or
-    handle-free checkpoint entries (``FileTensor`` and ``QuantizedEntry``)
+    Build once with :meth:`from_state_dict` from frozen PyTorch tensors and/or
+    handle-free checkpoint entries (``FileBackedTensor`` and ``QuantizedCheckpointTensor``)
     without reading weight payloads at capture
     time; :meth:`from_state_dict` is the same constructor for in-memory state
     dicts. Exact
@@ -71,7 +71,7 @@ class Adapter:
     storage; device tensors and incompatible CPU layouts are copied. File-backed
     entries retain only handle-free file references (reading only scalar
     ``.alpha`` metadata up to 16 bytes at capture). The optional ``dtype`` casts
-    in-memory dense inputs; ``FileTensor`` inputs and structured parameter
+    in-memory dense inputs; ``FileBackedTensor`` inputs and structured parameter
     values must already match ``dtype`` because casting cannot happen without
     decoding or reading payloads.
 
@@ -123,9 +123,9 @@ class Adapter:
         self._allow_partial_targets = allow_partial_targets
 
     @classmethod
-    def from_entries(
+    def from_state_dict(
         cls,
-        entries: Mapping[str, AdapterEntry],
+        state_dict: Mapping[str, AdapterEntry],
         *,
         dtype: torch.dtype | None = None,
         allow_partial_targets: bool = False,
@@ -144,15 +144,15 @@ class Adapter:
 
         Keys ending in ``.delta.weight`` or ``.delta.bias`` are
         full-rank additive updates targeting the corresponding model weight or
-        bias. Factors and deltas are plain tensors or :class:`FileTensor`
+        bias. Factors and deltas are plain tensors or :class:`FileBackedTensor`
         entries. Every other key is an exact model parameter name whose entry
         is the complete dense or supported prequantized value for a meta
-        parameter: a tensor, :class:`FileTensor`, or :class:`QuantizedEntry`.
+        parameter: a tensor, :class:`FileBackedTensor`, or :class:`QuantizedCheckpointTensor`.
         ``scale_parameter_values=True`` multiplies those complete values by
         an active adapter's strength; by default they remain unchanged.
         A zero-strength adapter remains inactive.
 
-        ``dtype`` casts in-memory plain tensors. ``FileTensor`` inputs and
+        ``dtype`` casts in-memory plain tensors. ``FileBackedTensor`` inputs and
         structured values must already use it, because casting them would
         require reading or decoding their payloads.
 
@@ -165,15 +165,15 @@ class Adapter:
         must not mutate input tensors after construction. Device tensors and
         incompatible CPU layouts are copied.
         """
-        if not isinstance(entries, Mapping):
+        if not isinstance(state_dict, Mapping):
             raise TypeError(
-                f"Adapter.from_entries requires a mapping; got {type(entries).__name__}."
+                f"Adapter.from_state_dict requires a mapping; got {type(state_dict).__name__}."
             )
         if dtype is not None and not dtype.is_floating_point:
             raise ValueError(f"Adapter dtype must be floating-point, got {dtype}.")
         validated = {
             name: _validate_target(name, parts, dtype=dtype)
-            for name, parts in _group_target_inputs(entries).items()
+            for name, parts in _group_target_inputs(state_dict).items()
         }
         targets = {
             name: _capture_target(
@@ -184,27 +184,6 @@ class Adapter:
             for name, target in validated.items()
         }
         return cls(targets, allow_partial_targets=allow_partial_targets)
-
-    @classmethod
-    def from_state_dict(
-        cls,
-        state_dict: Mapping[str, torch.Tensor],
-        *,
-        dtype: torch.dtype | None = None,
-        allow_partial_targets: bool = False,
-        scale_parameter_values: bool = False,
-    ) -> Self:
-        """Validate and capture an in-memory state dict.
-
-        Equivalent to :meth:`from_entries`, which owns parsing, validation,
-        ``dtype`` casting, and storage-transfer rules.
-        """
-        return cls.from_entries(
-            state_dict,
-            dtype=dtype,
-            allow_partial_targets=allow_partial_targets,
-            scale_parameter_values=scale_parameter_values,
-        )
 
     @property
     def targets(self) -> Mapping[str, AdapterTarget]:
@@ -295,7 +274,7 @@ def _validate_part_structure[ValueT](groups: dict[str, dict[_InputPart, ValueT]]
 
 
 def _validate_alpha_entry(base: str, alpha: object) -> _PlainEntry:
-    if isinstance(alpha, FileTensor):
+    if isinstance(alpha, FileBackedTensor):
         if math.prod(alpha.shape) != 1:
             raise ValueError(
                 f"LoRA alpha for {base!r} must be a scalar; got shape {alpha.shape}."
@@ -334,7 +313,7 @@ def _validate_alpha_entry(base: str, alpha: object) -> _PlainEntry:
             raise ValueError(f"LoRA scaling must be finite; got {value}.")
         return alpha
     raise TypeError(
-        f"LoRA alpha for {base!r} must be a torch.Tensor or FileTensor; "
+        f"LoRA alpha for {base!r} must be a torch.Tensor or FileBackedTensor; "
         f"got {type(alpha).__name__}."
     )
 
@@ -364,7 +343,7 @@ def _validate_target(
 
 
 def _read_alpha_scalar(alpha: _PlainEntry) -> float:
-    if isinstance(alpha, FileTensor):
+    if isinstance(alpha, FileBackedTensor):
         return float(alpha.read_cpu(max_bytes=16).item())
     return float(alpha.item())
 
