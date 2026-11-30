@@ -16,8 +16,9 @@ from piper_offload.host_arena import ArenaAllocation
 from piper_offload import (
     Adapter,
     BlockCompileConfig,
-    MappedCheckpoint,
+    CheckpointManifest,
     ModelOffloader,
+    ModelStore,
     OffloadConfig,
     ParameterDelta,
     merge_adapter,
@@ -543,21 +544,24 @@ def test_failed_deactivation_refuses_resident_reactivation(pins, monkeypatch) ->
 
 @CUDA
 @pytest.mark.parametrize("compiled", [False, True], ids=["eager", "compiled"])
-def test_mapped_checkpoint_streams_from_owned_copies(compiled, pins, tmp_path, monkeypatch) -> None:
+def test_file_tensor_checkpoint_streams_from_owned_copies(compiled, pins, tmp_path, monkeypatch) -> None:
     manager, backend = pins
-    model = _BlockModel(width=64)
+    ref = _BlockModel(width=64)
     inputs = torch.randn(2, 64)
-    expected = model(inputs)
+    expected = ref(inputs)
     path = tmp_path / "model.safetensors"
-    _write_safetensors(Path(path), model.state_dict())
-    reader = MappedCheckpoint(path)
-    names = reader.keys()
-    sources = {name: reader.get_tensor(name) for name in names}
-    model.load_state_dict(sources, assign=True)
-    mapping_pointers = {tensor.untyped_storage().data_ptr() for tensor in sources.values()}
-    offloader = _make_offloader(
+    _write_safetensors(Path(path), ref.state_dict())
+    manifest = CheckpointManifest.open(path)
+    entries = {name: manifest[name] for name in manifest}
+    with torch.device("meta"):
+        model = _BlockModel(width=64)
+    store = ModelStore.from_entries(entries)
+    offloader = store.bind(
         model,
-        block_compile=BlockCompileConfig(fullgraph=True) if compiled else None,
+        OffloadConfig(
+            offload_paths=("blocks",),
+            block_compile=BlockCompileConfig(fullgraph=True) if compiled else None,
+        ),
     )
     resolved_pointers: list[int] = []
     original_view = ArenaAllocation.tensor_view
@@ -573,12 +577,10 @@ def test_mapped_checkpoint_streams_from_owned_copies(compiled, pins, tmp_path, m
             actual = offloader.value(inputs.cuda()).cpu()
         torch.testing.assert_close(actual, expected)
         registered = dict(backend.registrations)
-        # The mappings are never registered; checkpoint spans pack into page-aligned Tier 2a slabs.
-        assert set(registered).isdisjoint(mapping_pointers)
-        assert 1 <= len(registered) <= len(mapping_pointers)
+        # Checkpoint spans pack into page-aligned Tier 2a slabs.
+        assert 1 <= len(registered) <= len(entries)
         assert all(pointer % mmap.PAGESIZE == 0 for pointer in registered)
-        assert all(not tensor.is_pinned() for tensor in sources.values())
-        # Every resolved transfer view points inside a registered Tier 2a slab, not the mapping.
+        # Every resolved transfer view points inside a registered Tier 2a slab.
         assert resolved_pointers
         assert all(
             any(ptr <= view_ptr < ptr + size for ptr, size in registered.items())
@@ -666,7 +668,7 @@ def test_permanent_merge_leases_sources_during_apply(pins, monkeypatch) -> None:
 
 
 @CUDA
-def test_rotating_mapped_models_promotes_between_tier2a_and_tier2b(tmp_path, monkeypatch) -> None:
+def test_rotating_file_tensor_models_promotes_between_tier2a_and_tier2b(tmp_path, monkeypatch) -> None:
     """Two streamed checkpoints over a budget that holds one rotate via Tier 2b without re-reading disk."""
     backend = RecordingBackend()
     disk_reads: list[int] = []
@@ -677,24 +679,22 @@ def test_rotating_mapped_models_promotes_between_tier2a_and_tier2b(tmp_path, mon
         orig_read_into(self, requests)
 
     monkeypatch.setattr(DirectFileReader, "read_into", recording_read_into)
-    loaded_models: list[tuple[dict[str, torch.Tensor], torch.Tensor, torch.Tensor, _BlockModel]] = []
+    loaded_models: list[tuple[list[int], torch.Tensor, torch.Tensor, ModelStore, _BlockModel]] = []
     for name in ("first", "second"):
-        model = _BlockModel(num_blocks=2, width=64)
+        ref = _BlockModel(num_blocks=2, width=64)
         inputs = torch.randn(2, 64)
-        expected = model(inputs)
+        expected = ref(inputs)
         path = tmp_path / f"{name}.safetensors"
-        _write_safetensors(Path(path), model.state_dict())
-        reader = MappedCheckpoint(path)
-        loaded = {key: reader.get_tensor(key) for key in tuple(reader.keys())}
-        model.load_state_dict(loaded, assign=True)
-        loaded_models.append((loaded, inputs, expected, model))
+        _write_safetensors(Path(path), ref.state_dict())
+        manifest = CheckpointManifest.open(path)
+        entries = {key: manifest[key] for key in manifest}
+        with torch.device("meta"):
+            shell = _BlockModel(num_blocks=2, width=64)
+        store = ModelStore.from_entries(entries)
+        loaded_models.append(([entry.nbytes for entry in entries.values()], inputs, expected, store, shell))
 
     page = mmap.PAGESIZE
-    first_storages = {
-        t.untyped_storage().data_ptr(): t.untyped_storage().nbytes()
-        for t in loaded_models[0][0].values()
-    }
-    one_model = sum(((n + page - 1) // page) * page for n in first_storages.values())
+    one_model = sum(((n + page - 1) // page) * page for n in loaded_models[0][0])
     manager = PinManager(
         one_model,
         max_private_bytes=2 * one_model,
@@ -705,7 +705,10 @@ def test_rotating_mapped_models_promotes_between_tier2a_and_tier2b(tmp_path, mon
     monkeypatch.setattr(pin_module, "host_pin_manager", manager)
     monkeypatch.setattr(merge_module, "host_pin_manager", manager)
 
-    rotation = [(_make_offloader(model), inputs, expected) for _loaded, inputs, expected, model in loaded_models]
+    rotation = [
+        (store.bind(shell, OffloadConfig(offload_paths=("blocks",))), inputs, expected)
+        for _sizes, inputs, expected, store, shell in loaded_models
+    ]
     try:
         cold_reads_after_round0 = 0
         for round_index in range(3):

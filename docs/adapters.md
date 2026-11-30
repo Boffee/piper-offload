@@ -84,8 +84,8 @@ metadata before constructing the adapter.
 For one target, the additive update is
 `strength * (scaling * B @ A + dense)`, using whichever terms are present.
 `scaling` is `alpha / rank` when supplied, otherwise `1`. Dense deltas have no
-intrinsic scale. Keeping alpha separate also preserves mapped factor storage
-that host-side arithmetic would replace.
+intrinsic scale. Keeping alpha separate also preserves handle-free `FileTensor`
+and non-resizable factor storage that eager host-side arithmetic would replace.
 
 Within one adapter, a complete value must be the only input for its target.
 `Adapter.from_state_dict()` checks all targets for missing factor pairs and

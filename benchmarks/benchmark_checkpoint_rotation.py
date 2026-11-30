@@ -26,19 +26,24 @@ from pathlib import Path
 import _process_memory as process_memory
 import torch
 
-from piper_offload import MappedCheckpoint, PinManager
+from piper_offload import CheckpointManifest, FileTensor, GgufEntry, PinManager
 
 # What Piper Engine's H3 transformer loader leaves out.
 EXCLUDED_PREFIXES = ("token_refiner.", "condition_proj.", "context_embedder.")
 
 
-def _selected(path: Path) -> list[torch.Tensor]:
-    reader = MappedCheckpoint(path)
-    keys = reader.keys()
-    return [reader.get_tensor(name) for name in keys if not name.startswith(EXCLUDED_PREFIXES)]
+def _selected(path: Path) -> list[FileTensor]:
+    manifest = CheckpointManifest.open(path)
+    selected: list[FileTensor] = []
+    for name in manifest:
+        if name.startswith(EXCLUDED_PREFIXES):
+            continue
+        entry = manifest[name]
+        selected.append(entry.data if isinstance(entry, GgufEntry) else entry)
+    return selected
 
 
-def _acquire(manager: PinManager, tensors: list[torch.Tensor], label: str, out: dict) -> None:
+def _acquire(manager: PinManager, tensors: list[FileTensor], label: str, out: dict) -> None:
     read_before = process_memory.read_bytes()
     started = time.perf_counter()
     lease = manager.acquire(tensors)
@@ -87,8 +92,7 @@ def _rotate(
     out: dict,
 ) -> None:
     """One budget that holds a single checkpoint, so each switch evicts or demotes the other."""
-    # The page-cache state is set before the files are mapped: Windows keeps
-    # the pages a mapping covers.
+    # Establish the requested OS page-cache state before timing the rotation.
     for path in (first, second):
         if cold:
             process_memory.drop_from_cache(path)

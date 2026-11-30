@@ -119,56 +119,46 @@ Factory-produced tensors must not be mutated afterwards. Models must be frozen
 `merge_adapter()` copies a mapped target before modifying it. **Piper never
 writes into a file mapping.**
 
-[`MappedCheckpoint`](../src/piper_offload/checkpoint.py) reads safetensors and
-GGUF files through a read-only mapping and records each storage's `FileSlice`
-provenance. Its tensors keep the mapping and file alive after the reader
-closes. The file must remain unchanged while any tensor maps it. See
-[formats](formats.md) for quantized format support.
+[`CheckpointManifest`](../src/piper_offload/checkpoint.py) parses single
+`.safetensors`, sharded `*.safetensors.index.json`, and `.gguf` headers without
+creating memory mappings and closes all OS file descriptors before returning.
+Backing checkpoint files must remain unchanged while live `FileTensor` or
+`GgufEntry` descriptors exist; reads verify file identity and metadata before
+allocating host buffers or starting transfers.
 
-For a checkpoint whose keys match the model, a factory can assign mapped
-weights directly. Here `build_model_on_meta()` is the application's model
-constructor, using meta parameters to avoid allocating initial weights:
+For a checkpoint whose keys match a `meta` model shell, pass manifest entries
+directly to `ModelStore.from_entries()` to keep weights lazy and handle-free on
+disk without reading weight payloads at load time:
 
 ```python
-from piper_offload import MappedCheckpoint
+from piper_offload import CheckpointManifest, ModelStore
 
-
-def load_model():
-    model = build_model_on_meta()
-    with MappedCheckpoint("model.safetensors") as checkpoint:
-        state = {name: checkpoint.get_tensor(name) for name in checkpoint.keys()}
-        model.load_state_dict(state, assign=True)
-    return model.eval().requires_grad_(False)
+manifest = CheckpointManifest.open("model.safetensors")
+model = build_model_on_meta().eval().requires_grad_(False)
+store = ModelStore.from_entries({name: manifest[name] for name in manifest})
+offloader = store.bind(model)
 ```
 
-Pass `load_model` as the `ModelSpec` factory. The same reading interface accepts
-GGUF; its packed parameters also have the [execution requirements](formats.md#load-a-gguf-checkpoint)
-described in the format guide.
-
-### Handle-free CheckpointManifest inspection and transfers
-
-`CheckpointManifest.open(path)` parses single `.safetensors`, sharded
-`*.safetensors.index.json`, and `.gguf` headers without creating memory
-mappings and closes all OS file handles before returning. Backing checkpoint
-files must remain unchanged while live `FileTensor` or `GgufEntry` descriptors
-exist; reads verify file identity and metadata before allocating host buffers
-or starting transfers.
+See [formats](formats.md) for `QuantizedEntry`, `TrellisEntry`, and `GgufEntry`
+handle-free loading, and [models](models.md#reusable-model-stores) for caching
+and binding reusable `ModelStore` instances.
 
 - **Bounded synchronous reads:** `CheckpointManifest.read_bytes(name, *, max_bytes=...)`,
   `CheckpointManifest.read_tensor(name, *, max_bytes=...)`, and
   `FileTensor.read_bytes(*, max_bytes=...)` require an explicit `max_bytes`
   bound. `GgufEntry.slice_rows(start, end).data` returns a row-sliced
   `FileTensor` without eagerly copying or mapping the checkpoint.
-- **Leased streaming transfers:** Acquire Tier 2a/2b host pins for
+- **Leased streaming transfers:** Acquire a pageable transfer lease (reusing
+  any existing Tier 2a/2b cache entries without requesting new pins) over
   `FileTensor` slices with `TransferLease.start(manager, tensors, device)`,
   issue asynchronous copies through `transfer_(target, source, non_blocking=True)`,
-  and release the pin lease with `lease.finish()` once transfers are queued.
+  and release the lease with `lease.finish()` once transfers are queued.
 
 ## Direct I/O, Tier 2a/2b arenas, and bounce streaming
 
-Storage with `FileSlice` or `FileTensor` provenance is never pinned in place;
-any existing file mapping stays untouched, and handle-free reads reuse a
-bounded streaming handle cache (up to 32 idle handles):
+Handle-free `FileTensor` descriptors are never pinned in place; checkpoint
+files stay untouched, and reads reuse a bounded streaming handle cache (up to
+32 idle handles):
 
 1. **Tier 2a pre-pinned slab arena:** Pinning a checkpoint storage allocates a
    span inside a chunked, page-aligned pinned slab (`HostSlabArena`, 128 MiB

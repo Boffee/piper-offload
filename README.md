@@ -69,8 +69,8 @@ model with `auto_offload_paths(model)`); see
   independently bound shells under one cache key, see
   [Share backing across models](https://github.com/Boffee/piper-offload/blob/main/docs/models.md#share-backing-across-models).
 - Models and adapters stay cached by default. Set a cache budget to evict
-  inactive entries automatically. Pinning has a separate budget, and the OS
-  controls how much of a mapped file stays in RAM.
+  inactive entries automatically. Host pinning (`max_pinned_bytes`) and Tier 2b
+  private overflow (`max_private_bytes`) have separate budgets.
 - Models must be frozen (`requires_grad=False`) before capture. Factories
   transfer ownership of compatible CPU storage; do not mutate factory-produced
   tensors afterwards.

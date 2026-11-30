@@ -1699,27 +1699,22 @@ def _make_meta_dtensor_param(
     )
 
 
-def _load_tp_model_from_mmap_checkpoint(tmp_path: Path, ref: _TPSequenceModel) -> tuple[Any, ModelStore]:
-    from piper_offload import MappedCheckpoint
+def _load_tp_model_from_checkpoint(tmp_path: Path, ref: _TPSequenceModel) -> ModelStore:
+    from piper_offload import CheckpointManifest
 
     ckpt_path = tmp_path / "tp_model.safetensors"
     _write_safetensors(ckpt_path, {k: v.clone() for k, v in ref.state_dict().items()})
-    ckpt = MappedCheckpoint(ckpt_path)
-    try:
-        with torch.device("meta"):
-            proto = _TPSequenceModel(dim=8, num_blocks=2, device="meta", dtype=torch.bfloat16)
-        for name, _p in list(proto.named_parameters()):
-            parent = proto.get_submodule(name.rpartition(".")[0]) if "." in name else proto
-            parent.register_parameter(
-                name.rpartition(".")[2],
-                nn.Parameter(ckpt.get_tensor(name), requires_grad=False),
-            )
-        proto.register_buffer("scale", ckpt.get_tensor("scale").clone())
-        store = ModelStore.from_module(proto)
-    except BaseException:
-        ckpt.close()
-        raise
-    return ckpt, store
+    manifest = CheckpointManifest.open(ckpt_path)
+    with torch.device("meta"):
+        proto = _TPSequenceModel(dim=8, num_blocks=2, device="meta", dtype=torch.bfloat16)
+    for name, _p in list(proto.named_parameters()):
+        parent = proto.get_submodule(name.rpartition(".")[0]) if "." in name else proto
+        parent.register_parameter(
+            name.rpartition(".")[2],
+            nn.Parameter(manifest[name].read_cpu(), requires_grad=False),
+        )
+    proto.register_buffer("scale", manifest["scale"].read_cpu().clone())
+    return ModelStore.from_module(proto)
 
 
 def _build_valid_tied_shell(mesh: Any) -> nn.Module:
@@ -1851,7 +1846,7 @@ def _assert_2d_quantized_rank(
 
 
 class TestModelStoreDTensorProjection:
-    def test_bind_projects_parallelize_module_meta_shells_and_shares_mmap(
+    def test_bind_projects_parallelize_module_meta_shells_and_shares_host_storage(
         self, tmp_path: Path,
     ) -> None:
         if not DTENSOR_AVAILABLE:
@@ -1862,67 +1857,64 @@ class TestModelStoreDTensorProjection:
 
         torch.manual_seed(11)
         ref = _TPSequenceModel(dim=8, num_blocks=2, device="cpu", dtype=torch.bfloat16)
-        ckpt, store = _load_tp_model_from_mmap_checkpoint(tmp_path, ref)
-        try:
-            store_ptrs = {
-                name: tuple(t.untyped_storage().data_ptr() for t in hp.storage_tensors())
-                for name, hp in store._module_store.params.items()
-            }
-            x = torch.randn(2, 4, 8, dtype=torch.bfloat16)
+        store = _load_tp_model_from_checkpoint(tmp_path, ref)
+        store_ptrs = {
+            name: tuple(t.untyped_storage().data_ptr() for t in hp.storage_tensors())
+            for name, hp in store._module_store.params.items()
+        }
+        x = torch.randn(2, 4, 8, dtype=torch.bfloat16)
+        with torch.inference_mode():
+            expected = ref(x)
+
+        cfg = OffloadConfig(offload_paths=("blocks",))
+        bound_offloaders: list[ModelOffloader | None] = [None, None]
+
+        def setup_worker(rank: int) -> tuple[torch.Tensor, int]:
+            mesh = init_device_mesh("cpu", (2,))
+            with torch.device("meta"):
+                shell = _TPSequenceModel(dim=8, num_blocks=2, device="meta", dtype=torch.float32)
+            _parallelize_tp_sequence(shell, mesh)
+            offloader = store.bind(shell, cfg)
+            bound_offloaders[rank] = offloader
+
+            for name, param in shell.named_parameters():
+                raw = param.to_local() if isinstance(param.data, DTensor) else param.data
+                assert (raw.untyped_storage().data_ptr(),) == store_ptrs[name]
+                assert raw.dtype is torch.bfloat16
+
+            assert offloader.cache_bytes < store.cache_bytes
+            assert shell.blocks[0].fc1.weight.placements == (Shard(0),)
+            assert shell.blocks[0].fc2.weight.placements == (Shard(1),)
+            assert shell.blocks[0].fc2.bias.placements == (Replicate(),)
+            assert shell.blocks[0].norm.weight.placements == (Replicate(),)
+            assert type(shell.embed.weight.data) is torch.Tensor
+            fc1_hp = offloaded_units(offloader)[0].params["fc1.weight"]
+            assert fc1_hp.compute_dtype is torch.bfloat16
+
+            offloader.activate("cpu")
             with torch.inference_mode():
-                expected = ref(x)
+                out = offloader.value(x.chunk(2, dim=1)[rank])
+            return out.clone(), offloader.cache_bytes
 
-            cfg = OffloadConfig(offload_paths=("blocks",))
-            bound_offloaders: list[ModelOffloader | None] = [None, None]
+        with ParallelExecutor(["cpu", "cpu"]) as ex:
+            results = ex.run(setup_worker)
+            for r in range(2):
+                torch.testing.assert_close(results[r][0], expected.chunk(2, dim=1)[r], rtol=1e-2, atol=1e-2)
+                cast(ModelOffloader, bound_offloaders[r]).deactivate()
 
-            def setup_worker(rank: int) -> tuple[torch.Tensor, int]:
-                mesh = init_device_mesh("cpu", (2,))
-                with torch.device("meta"):
-                    shell = _TPSequenceModel(dim=8, num_blocks=2, device="meta", dtype=torch.float32)
-                _parallelize_tp_sequence(shell, mesh)
-                offloader = store.bind(shell, cfg)
-                bound_offloaders[rank] = offloader
+            def rerun(rank: int) -> torch.Tensor:
+                off = cast(ModelOffloader, bound_offloaders[rank])
+                with activated_model(off, "cpu"), torch.inference_mode():
+                    return off.value(x.chunk(2, dim=1)[rank]).clone()
 
-                for name, param in shell.named_parameters():
-                    raw = param.to_local() if isinstance(param.data, DTensor) else param.data
-                    assert (raw.untyped_storage().data_ptr(),) == store_ptrs[name]
-                    assert raw.dtype is torch.bfloat16
+            outs2 = ex.run(rerun)
+            for r in range(2):
+                torch.testing.assert_close(outs2[r], expected.chunk(2, dim=1)[r], rtol=1e-2, atol=1e-2)
 
-                assert offloader.cache_bytes < store.cache_bytes
-                assert shell.blocks[0].fc1.weight.placements == (Shard(0),)
-                assert shell.blocks[0].fc2.weight.placements == (Shard(1),)
-                assert shell.blocks[0].fc2.bias.placements == (Replicate(),)
-                assert shell.blocks[0].norm.weight.placements == (Replicate(),)
-                assert type(shell.embed.weight.data) is torch.Tensor
-                fc1_hp = offloaded_units(offloader)[0].params["fc1.weight"]
-                assert fc1_hp.compute_dtype is torch.bfloat16
+            ex.run(lambda rank: cast(ModelOffloader, bound_offloaders[rank]).activate("cpu"))
 
-                offloader.activate("cpu")
-                with torch.inference_mode():
-                    out = offloader.value(x.chunk(2, dim=1)[rank])
-                return out.clone(), offloader.cache_bytes
-
-            with ParallelExecutor(["cpu", "cpu"]) as ex:
-                results = ex.run(setup_worker)
-                for r in range(2):
-                    torch.testing.assert_close(results[r][0], expected.chunk(2, dim=1)[r], rtol=1e-2, atol=1e-2)
-                    cast(ModelOffloader, bound_offloaders[r]).deactivate()
-
-                def rerun(rank: int) -> torch.Tensor:
-                    off = cast(ModelOffloader, bound_offloaders[rank])
-                    with activated_model(off, "cpu"), torch.inference_mode():
-                        return off.value(x.chunk(2, dim=1)[rank]).clone()
-
-                outs2 = ex.run(rerun)
-                for r in range(2):
-                    torch.testing.assert_close(outs2[r], expected.chunk(2, dim=1)[r], rtol=1e-2, atol=1e-2)
-
-                ex.run(lambda rank: cast(ModelOffloader, bound_offloaders[rank]).activate("cpu"))
-
-            for off in bound_offloaders:
-                cast(ModelOffloader, off).deactivate()
-        finally:
-            ckpt.close()
+        for off in bound_offloaders:
+            cast(ModelOffloader, off).deactivate()
 
     def test_bind_dtensor_2d_mesh_uneven_and_empty_shards(self) -> None:
         if not DTENSOR_AVAILABLE:

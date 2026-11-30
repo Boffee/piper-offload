@@ -6,7 +6,7 @@ a cold first pin (file evicted from the page cache before any tensor data
 is touched),
 a pinned transfer of every selected byte into a reused 64 MiB GPU buffer, a
 reacquisition of registered storage, an eviction, a warm refill, and a warm
-pageable transfer from the mapping. Direct file fill and native registration
+pageable transfer via the bounce ring. Direct file fill and native registration
 time are split by instrumenting the manager and backend; the kernel's read
 counter shows which phases read, and process memory shows Tier 2a/2b slab
 memory arriving and leaving.
@@ -29,7 +29,7 @@ from pathlib import Path
 import _process_memory as process_memory
 import torch
 
-from piper_offload import MappedCheckpoint, PinManager
+from piper_offload import CheckpointManifest, FileSlice, FileTensor, GgufEntry, PinManager
 from piper_offload._direct_io import DirectReadRequest
 from piper_offload._host_registration import RuntimeHostRegistration
 
@@ -38,11 +38,17 @@ CHUNK = 64 * 2**20
 EXCLUDED_PREFIXES = ("token_refiner.", "condition_proj.", "context_embedder.")
 
 
-def _chunks(tensors: list[torch.Tensor]) -> Iterator[torch.Tensor]:
+def _chunks(tensors: list[FileTensor]) -> Iterator[FileTensor]:
     for tensor in tensors:
-        data = tensor.reshape(-1).view(torch.uint8)
-        for start in range(0, data.numel(), CHUNK):
-            yield data[start : start + CHUNK]
+        nbytes = tensor.nbytes
+        base_offset = tensor.slice.offset
+        for start in range(0, nbytes, CHUNK):
+            length = min(CHUNK, nbytes - start)
+            yield FileTensor(
+                FileSlice(tensor.file_ref, base_offset + start, length),
+                torch.uint8,
+                (length,),
+            )
 
 
 class _Timed(RuntimeHostRegistration):
@@ -127,14 +133,38 @@ class _Phases:
         )
 
 
-def _transfer_all(manager: PinManager, tensors: list[torch.Tensor], device: torch.device) -> bool:
-    """Copy every selected byte into a reused GPU buffer; check the first and last byte of each chunk."""
+def _expected_chunk_edges(chunks: list[FileTensor]) -> list[tuple[int, int] | None]:
+    """Read the first and last byte of each chunk once before dropping page cache."""
+    edges: list[tuple[int, int] | None] = []
+    for chunk in chunks:
+        if not chunk.nbytes:
+            edges.append(None)
+            continue
+        first_byte = int(
+            FileTensor(FileSlice(chunk.file_ref, chunk.slice.offset, 1), torch.uint8, (1,)).read_cpu()[0].item()
+        )
+        last_byte = int(
+            FileTensor(
+                FileSlice(chunk.file_ref, chunk.slice.offset + chunk.nbytes - 1, 1), torch.uint8, (1,)
+            ).read_cpu()[0].item()
+        )
+        edges.append((first_byte, last_byte))
+    return edges
+
+
+def _transfer_all(
+    manager: PinManager,
+    chunks: list[FileTensor],
+    expected_edges: list[tuple[int, int] | None],
+    device: torch.device,
+) -> bool:
+    """Copy every selected chunk into a reused GPU buffer; verify precomputed edge bytes."""
     buffer = torch.empty(CHUNK, dtype=torch.uint8, device=device)
     ok = True
-    for chunk in _chunks(tensors):
-        target = buffer[: chunk.numel()]
+    for chunk, edge in zip(chunks, expected_edges, strict=True):
+        target = buffer[: chunk.nbytes]
         manager.transfer(target, chunk, non_blocking=True)
-        if chunk.numel() and (chunk[0].item() != target[0].item() or chunk[-1].item() != target[-1].item()):
+        if edge is not None and (target[0].item() != edge[0] or target[-1].item() != edge[1]):
             ok = False
     torch.cuda.synchronize(device)
     return ok
@@ -143,7 +173,7 @@ def _transfer_all(manager: PinManager, tensors: list[torch.Tensor], device: torc
 def _private_overflow_phases(
     manager: PinManager,
     phases: _Phases,
-    tensors: list[torch.Tensor],
+    chunks: list[FileTensor],
     private_bytes: int,
 ) -> None:
     """Demote Tier 2a copies into Tier 2b on pin pressure and promote them back in RAM."""
@@ -157,7 +187,7 @@ def _private_overflow_phases(
 
         manager.max_pinned_bytes = budget
         started = phases.start()
-        with manager.acquire(tensors):
+        with manager.acquire(chunks):
             phases.stop("promote_ram", started)
     finally:
         manager.max_private_bytes = 0
@@ -167,11 +197,16 @@ def _private_overflow_phases(
 
 
 def _run(path: Path, device: torch.device, private_gib: float) -> dict[str, object]:
-    # Before the file is mapped: Windows keeps the pages a mapping covers.
+    manifest = CheckpointManifest.open(path)
+    tensors: list[FileTensor] = []
+    for name in manifest:
+        if name.startswith(EXCLUDED_PREFIXES):
+            continue
+        entry = manifest[name]
+        tensors.append(entry.data if isinstance(entry, GgufEntry) else entry)
+    chunks = list(_chunks(tensors))
+    expected_edges = _expected_chunk_edges(chunks)
     process_memory.drop_from_cache(path)
-    reader = MappedCheckpoint(path)
-    keys = reader.keys()
-    tensors = [reader.get_tensor(name) for name in keys if not name.startswith(EXCLUDED_PREFIXES)]
     backend = _Timed()
     manager = PinManager(backend=backend)
     phases = _Phases(manager, backend)
@@ -179,7 +214,8 @@ def _run(path: Path, device: torch.device, private_gib: float) -> dict[str, obje
     phases.result.update(
         checkpoint=path.name,
         tensors=len(tensors),
-        selected_bytes=sum(t.numel() * t.element_size() for t in tensors),
+        chunks=len(chunks),
+        selected_bytes=sum(c.nbytes for c in chunks),
         budget_bytes=manager.max_pinned_bytes,
         private_budget_bytes=manager.max_private_bytes,
         commit_limit_bytes=limit,
@@ -187,16 +223,16 @@ def _run(path: Path, device: torch.device, private_gib: float) -> dict[str, obje
     )
     try:
         started = phases.start()
-        with manager.acquire(tensors) as lease:
+        with manager.acquire(chunks) as lease:
             phases.stop("first_pin_cold", started)
             phases.result["first_pin_pageable_bytes"] = lease.pageable_bytes
 
             started = phases.start()
-            phases.result["pinned_transfer_ok"] = _transfer_all(manager, tensors, device)
+            phases.result["pinned_transfer_ok"] = _transfer_all(manager, chunks, expected_edges, device)
             phases.stop("pinned_transfer", started)
 
         started = phases.start()
-        with manager.acquire(tensors):
+        with manager.acquire(chunks):
             phases.stop("cached_reacquire", started)
 
         started = phases.start()
@@ -205,17 +241,17 @@ def _run(path: Path, device: torch.device, private_gib: float) -> dict[str, obje
 
         # Direct I/O bypasses the page cache on direct-capable filesystems, while buffered fallback warms it.
         started = phases.start()
-        with manager.acquire(tensors):
+        with manager.acquire(chunks):
             phases.stop("refill_warm", started)
 
         if private_gib > 0:
-            _private_overflow_phases(manager, phases, tensors, int(private_gib * 2**30))
+            _private_overflow_phases(manager, phases, chunks, int(private_gib * 2**30))
         else:
             manager.clear()
 
         started = phases.start()
-        with manager.acquire(tensors, pin=False):
-            phases.result["pageable_transfer_ok"] = _transfer_all(manager, tensors, device)
+        with manager.acquire(chunks, pin=False):
+            phases.result["pageable_transfer_ok"] = _transfer_all(manager, chunks, expected_edges, device)
         phases.stop("pageable_warm", started)
     finally:
         phases.restore()

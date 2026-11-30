@@ -34,7 +34,7 @@ All notable changes to Piper Offload are documented here. Versions follow the po
   destination inference mode across buffered and staged fallback copies.
 - Added handle-free checkpoint ingestion primitives `FileRef`, `FileSlice`,
   `FileTensor`, `GgufEntry`, and `CheckpointManifest` (exported from top-level
-  `piper_offload` alongside legacy `MappedCheckpoint`): `CheckpointManifest`
+  `piper_offload`): `CheckpointManifest`
   parses single `.safetensors`, sharded `*.safetensors.index.json`
   (authoritative `weight_map`, per-shard `shard_metadata()`, and HuggingFace
   Hub snapshot symlink layouts), and non-mmap `.gguf` headers while closing
@@ -124,8 +124,7 @@ All notable changes to Piper Offload are documented here. Versions follow the po
 - `ModelStore.bind()` and `HostModuleStore.bind()` now project an unsharded host
   store directly onto `DTensor`-sharded shells (such as `meta` shells produced
   by `torch.distributed.tensor.parallel.parallelize_module`) with zero-copy
-  rank-local views sharing one host allocation and `MappedCheckpoint` file
-  mapping, supporting 1D and N-D CPU/CUDA `DeviceMesh` topologies, `Replicate`
+  rank-local views sharing one host allocation, supporting 1D and N-D CPU/CUDA `DeviceMesh` topologies, `Replicate`
   and contiguous `Shard(dim)` placements for plain tensors, all-`Replicate`
   projection for `DTensor`-compatible non-`nn.Parameter`-subclass quantized
   tensors, and zero-copy `Shard(dim)` projection for Piper `PiperNVFP4Tensor`
@@ -158,6 +157,16 @@ All notable changes to Piper Offload are documented here. Versions follow the po
 
 ### Changed
 
+- Breaking: Removed `MappedCheckpoint`, `TensorSlice`, `file_slice()`, the
+  internal `_mapped_file` provenance registry, and legacy `io.BufferedReader`
+  backing on `FileSlice` and `DirectFileReader`. `FileSlice` now requires a
+  handle-free `FileRef`, and `PinManager`'s Tier 2a/2b file cache operates
+  exclusively on `FileTensor` descriptors. Callers migrating from
+  `MappedCheckpoint` should open checkpoints with `CheckpointManifest.open()`
+  and pass entries directly to `ModelStore.from_entries()` or
+  `Adapter.from_entries()` (or call `entry.read_cpu()` /
+  `manifest.read_tensor(name, max_bytes=...)` when explicit RAM tensors are
+  needed).
 - Breaking: Replaced `PinManager`'s offered-memory overflow tier (removing the
   `PinManager(..., max_offered_bytes=...)` keyword argument,
   `PinManager.max_offered_bytes`, `PinStats.offered_bytes`, and

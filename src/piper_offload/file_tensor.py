@@ -7,21 +7,17 @@ import math
 import os
 import stat
 import sys
-import threading
-import weakref
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Generic, Self, TypeVar, cast
+from typing import Self, cast
 
 import torch
 
 from ._host_region import _validate_int
 
 _MAX_BUFFERED_CHUNK_BYTES = 1 << 29  # 512 MiB per buffered readinto/pread call
-_READER_LOCKS_GUARD = threading.Lock()
-_READER_LOCKS: weakref.WeakKeyDictionary[io.BufferedReader, threading.Lock] = weakref.WeakKeyDictionary()
 
 
 def _validate_exact_int(value: int, name: str, *, minimum: int | None = None) -> None:
@@ -36,15 +32,6 @@ def _normalize_byte_view(view: memoryview) -> tuple[memoryview, memoryview | Non
         return view, None
     cast_view = view.cast("B")
     return cast_view, cast_view
-
-
-def _reader_lock_for(file: io.BufferedReader) -> threading.Lock:
-    with _READER_LOCKS_GUARD:
-        lock = _READER_LOCKS.get(file)
-        if lock is None:
-            lock = threading.Lock()
-            _READER_LOCKS[file] = lock
-        return lock
 
 
 @dataclass(frozen=True, slots=True)
@@ -123,21 +110,20 @@ class FileRef:
             raise OSError(f"File {self.path} changed since FileRef was captured: {detail}.")
 
 
-_F_co = TypeVar("_F_co", bound=io.BufferedReader | FileRef, default=io.BufferedReader | FileRef, covariant=True)
-
-
 @dataclass(frozen=True, slots=True)
-class FileSlice(Generic[_F_co]):
-    """Byte range ``[offset, offset + length)`` in a :class:`FileRef` or open ``BufferedReader``."""
+class FileSlice:
+    """Byte range ``[offset, offset + length)`` in an immutable :class:`FileRef`."""
 
-    file: _F_co
+    file: FileRef
     offset: int
     length: int
 
     def __post_init__(self) -> None:
+        if not isinstance(self.file, FileRef):
+            raise TypeError(f"FileSlice.file must be a FileRef, got {type(self.file).__name__}.")
         _validate_int(self.offset, "FileSlice.offset", minimum=0)
         _validate_int(self.length, "FileSlice.length", minimum=0)
-        if isinstance(self.file, FileRef) and self.offset + self.length > self.file.size:
+        if self.offset + self.length > self.file.size:
             raise ValueError(
                 f"FileSlice [{self.offset}, {self.offset + self.length}) exceeds "
                 f"FileRef size {self.file.size} for {self.file.path}."
@@ -178,7 +164,7 @@ def _pread_exact(
 
 
 def _seek_readinto_exact(
-    stream: io.BufferedReader | io.FileIO,
+    stream: io.FileIO,
     offset: int,
     target: memoryview,
 ) -> None:
@@ -257,34 +243,12 @@ def _read_opened_exact(
 
 
 def _read_source_buffered(
-    file_source: io.BufferedReader | FileRef,
+    file_source: FileRef,
     file_offset: int,
     target: memoryview,
 ) -> None:
-    if isinstance(file_source, FileRef):
-        with open_verified_file_ref(file_source) as handle:
-            _read_opened_exact(handle, file_offset, target)
-        return
-
-    preadv = cast(
-        Callable[[int, Sequence[memoryview], int], int] | None,
-        getattr(os, "preadv", None),
-    )
-    pread = cast(
-        Callable[[int, int, int], bytes] | None,
-        getattr(os, "pread", None),
-    )
-    if getattr(file_source, "closed", False):
-        raise ValueError("I/O operation on closed file.")
-    if preadv is not None:
-        _preadv_exact(preadv, file_source.fileno(), file_offset, target)
-        return
-    if pread is not None:
-        _pread_exact(pread, file_source.fileno(), file_offset, target)
-        return
-    lock = _reader_lock_for(file_source)
-    with lock:
-        _seek_readinto_exact(file_source, file_offset, target)
+    with open_verified_file_ref(file_source) as handle:
+        _read_opened_exact(handle, file_offset, target)
 
 
 def read_file_slice_buffered(
@@ -296,10 +260,10 @@ def read_file_slice_buffered(
 ) -> None:
     """Read exact bytes from ``source`` into ``destination`` using positional buffered I/O.
 
-    For :class:`FileRef` sources, opens the file, verifies :meth:`FileRef.verify_fd`,
-    reads the exact byte span, and closes the descriptor immediately so no idle
-    buffered handle is retained. Fails loudly with :class:`OSError` on fingerprint
-    mismatch or short read / premature EOF.
+    Opens the file, verifies :meth:`FileRef.verify_fd`, reads the exact byte
+    span, and closes the descriptor immediately so no idle buffered handle is
+    retained. Fails loudly with :class:`OSError` on fingerprint mismatch or
+    short read / premature EOF.
     """
     _validate_int(view_offset_bytes, "view_offset_bytes", minimum=0)
     if view_nbytes is not None:
@@ -339,17 +303,13 @@ class FileTensor:
     ``nbytes == numel * dtype.itemsize == slice.length``.
     """
 
-    slice: FileSlice[FileRef]
+    slice: FileSlice
     dtype: torch.dtype
     shape: tuple[int, ...]
 
     def __post_init__(self) -> None:
         if not isinstance(self.slice, FileSlice):
             raise TypeError(f"FileTensor.slice must be a FileSlice, got {type(self.slice).__name__}.")
-        if not isinstance(self.slice.file, FileRef):
-            raise TypeError(
-                f"FileTensor requires a FileRef-backed FileSlice, got {type(self.slice.file).__name__}."
-            )
         if not isinstance(self.dtype, torch.dtype):
             raise TypeError(f"FileTensor.dtype must be a torch.dtype, got {type(self.dtype).__name__}.")
         if not isinstance(self.shape, tuple):
@@ -366,7 +326,7 @@ class FileTensor:
     @property
     def file_ref(self) -> FileRef:
         """The immutable :class:`FileRef` backing this tensor."""
-        return cast(FileRef, self.slice.file)
+        return self.slice.file
 
     @property
     def nbytes(self) -> int:

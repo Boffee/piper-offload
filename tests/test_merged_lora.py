@@ -25,8 +25,8 @@ import piper_offload.lora as lora_impl
 from piper_offload import (
     BlockCompileConfig,
     Adapter,
-    MappedCheckpoint,
-    file_slice,
+    CheckpointManifest,
+    FileTensor,
     AdapterTarget,
     LoRAFactor,
     ModelCache,
@@ -3508,30 +3508,37 @@ class TestIntrinsicLoRAScale:
         with pytest.raises(ValueError, match="rank-0 LoRA factor"):
             Adapter.from_state_dict(state_dict=sd)
 
-    def test_a_mapped_factor_stays_mapped(self, tmp_path) -> None:
-        """Why the scale is intrinsic: folding alpha here would replace the mapping."""
+    def test_a_file_tensor_factor_stays_file_backed(self, tmp_path) -> None:
+        """Why the scale is intrinsic: folding alpha here would force eager host reads."""
         path = tmp_path / "lora.safetensors"
+        raw_a = torch.randn(4, 32)
+        raw_b = torch.randn(32, 4)
         _write_safetensors(
             Path(path),
             {
-                "target.lora_A.weight": torch.randn(4, 32),
-                "target.lora_B.weight": torch.randn(32, 4),
+                "target.lora_A.weight": raw_a,
+                "target.lora_B.weight": raw_b,
             },
             metadata={"alpha": "8"},
         )
-        reader = MappedCheckpoint(path)
-        keys = reader.keys()
-        state = {key: reader.get_tensor(key) for key in keys}
-        assert all(file_slice(tensor) is not None for tensor in state.values())
+        manifest = CheckpointManifest.open(path)
+        entries: dict[str, FileTensor | torch.Tensor] = {
+            key: manifest[key] for key in manifest
+        }
+        assert all(isinstance(v, FileTensor) for v in entries.values())
 
         # A checkpoint-wide alpha reaches here as a per-factor entry, the way
-        # the caller already canonicalizes factor names. The mapped tensors are
-        # never touched, which is what keeps them mapped.
-        state["target.alpha"] = torch.tensor(float((reader.metadata() or {})["alpha"]))
-        adapter = Adapter.from_state_dict(state_dict=state)
+        # the caller already canonicalizes factor names. The FileTensor entries
+        # are never read eagerly, keeping them handle-free and file-backed.
+        entries["target.alpha"] = torch.tensor(float((manifest.metadata() or {})["alpha"]))
+        adapter = Adapter.from_entries(entries=entries)
         factor = _require_factor(adapter.targets["target.weight"])
         assert factor.scaling == pytest.approx(2.0)
-        a, b = _factor_tensors(adapter.targets["target.weight"])
-        assert file_slice(a) is not None
-        assert file_slice(b) is not None
-        torch.testing.assert_close(a, state["target.lora_A.weight"], atol=0, rtol=0)
+        (a_ft,) = factor.a.storage_tensors()
+        (b_ft,) = factor.b.storage_tensors()
+        assert isinstance(a_ft, FileTensor)
+        assert isinstance(b_ft, FileTensor)
+        assert a_ft == manifest["target.lora_A.weight"]
+        assert b_ft == manifest["target.lora_B.weight"]
+        torch.testing.assert_close(a_ft.read_cpu(), raw_a, atol=0, rtol=0)
+        torch.testing.assert_close(b_ft.read_cpu(), raw_b, atol=0, rtol=0)

@@ -161,9 +161,9 @@ class LoRAFactor:
     *intrinsic*: the checkpoint's own ``alpha / rank`` magnitude, a property of
     these tensors. Strength is *extrinsic*, supplied when the adapter is bound
     to a target. Carrying ``scale`` here rather than folding it into the
-    tensors keeps a mapped factor mapped, so it can still be pinned through an
-    owned copy; folding is host arithmetic that would replace the mapping with
-    an anonymous tensor.
+    tensors keeps a disk-backed :class:`~piper_offload.FileTensor` factor
+    handle-free and streamable through :class:`PinManager`; folding is host
+    arithmetic that would eagerly materialize the weights into RAM.
 
     :meth:`scaled` binds the extrinsic strength without discarding the host
     representation, so the merge path can stage factors onto the target device.

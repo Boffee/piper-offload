@@ -15,13 +15,13 @@ from piper_offload import (
     Adapter,
     AdapterSpec,
     BlockCompileConfig,
-    MappedCheckpoint,
+    CheckpointManifest,
+    FileTensor,
     ModelCache,
     ModelOffloader,
     ModelSpec,
     OffloadConfig,
     ParameterDelta,
-    file_slice,
     merge_adapter,
 )
 from piper_offload._parameter_update import (
@@ -434,20 +434,19 @@ def test_composed_values_reload_across_block_uses(vram_budget_bytes, compiled):
 
 
 @CUDA
-def test_cache_composition_preserves_mappings_through_switching_and_exception(tmp_path):
-    path = tmp_path / "value.safetensors"
+def test_cache_composition_preserves_non_resizable_storage_through_switching_and_exception():
+    def _external_tensor(tensor: torch.Tensor) -> torch.Tensor:
+        contig = tensor.contiguous()
+        buf = bytearray(memoryview(bytearray(contig.untyped_storage()))[: contig.nbytes])
+        return torch.frombuffer(buf, dtype=contig.dtype).reshape(contig.shape)
+
     source = torch.arange(6, dtype=torch.float32).reshape(2, 3).expand(4, 2, 3).clone()
     physical = torch.ones(2, 3)
-    _write_safetensors(Path(path), {
-        "weight": source, "physical": physical,
-        "a": torch.ones(1, 3), "b": torch.ones(2, 1),
-    })
-    original_file = path.read_bytes()
-    with MappedCheckpoint(path) as checkpoint:
-        mapped, mapped_physical, a, b = (
-            checkpoint.get_tensor(name) for name in ("weight", "physical", "a", "b")
-        )
-    assert file_slice(mapped) is not None
+    ext_weight = _external_tensor(source)
+    ext_physical = _external_tensor(physical)
+    a = _external_tensor(torch.ones(1, 3))
+    b = _external_tensor(torch.ones(2, 1))
+    assert not ext_weight.untyped_storage().resizable()
     delta_spec = AdapterSpec(
         key="delta", factory=lambda: {
             "head.lora_A.weight": a, "head.lora_B.weight": b,
@@ -455,12 +454,12 @@ def test_cache_composition_preserves_mappings_through_switching_and_exception(tm
         },
         allow_partial_targets=True,
     )
-    # Use canonical names without changing the mapped value tensor.
-    value_spec = AdapterSpec(key="value", factory=lambda: {"optional.weight": mapped}, scale_parameter_values=True)
+    # Use canonical names without copying the non-resizable value tensor.
+    value_spec = AdapterSpec(key="value", factory=lambda: {"optional.weight": ext_weight}, scale_parameter_values=True)
     def make_head():
         model = nn.Module()
         model.head = nn.Linear(3, 2, bias=False, device="meta").requires_grad_(False)
-        model.head.weight = nn.Parameter(mapped_physical, requires_grad=False)
+        model.head.weight = nn.Parameter(ext_physical, requires_grad=False)
         model.optional = nn.Module()
         model.optional.weight = nn.Parameter(torch.empty(4, 2, 3, device="meta"), requires_grad=False)
         return model
@@ -483,7 +482,7 @@ def test_cache_composition_preserves_mappings_through_switching_and_exception(tm
                     assert model.optional.weight.is_meta
             assert model.optional.weight.is_meta
             torch.testing.assert_close(model.head.weight, physical)
-            assert model.head.weight.data_ptr() == mapped_physical.data_ptr()
+            assert model.head.weight.data_ptr() == ext_physical.data_ptr()
         with cache.use(spec, device="cuda", adapter_specs=[delta_spec]) as model:
             torch.testing.assert_close(model.head.weight.cpu(), physical + 1.0)
             assert model.optional.weight.is_meta
@@ -495,12 +494,11 @@ def test_cache_composition_preserves_mappings_through_switching_and_exception(tm
             assert model.optional.weight.is_meta
             torch.testing.assert_close(model.head.weight.cpu(), physical)
         with cache.lease(value_spec) as captured:
-            assert file_slice(captured.targets["optional.weight"].backing.make_cpu_param()) is not None
+            assert captured.targets["optional.weight"].backing.make_cpu_param().data_ptr() == ext_weight.data_ptr()
     finally:
         cache.clear()
-    assert path.read_bytes() == original_file
     for actual, expected in (
-        (mapped, source), (mapped_physical, physical), (a, torch.ones(1, 3)), (b, torch.ones(2, 1)),
+        (ext_weight, source), (ext_physical, physical), (a, torch.ones(1, 3)), (b, torch.ones(2, 1)),
     ):
         torch.testing.assert_close(actual, expected)
 
@@ -647,17 +645,19 @@ def test_composition_failure_releases_activation_and_preserves_rounding_rng(monk
     torch.testing.assert_close(source, torch.ones(2, 3))
 
 
-def test_permanent_composition_preserves_mapped_value_and_delta(tmp_path):
+def test_permanent_composition_preserves_file_value_and_delta(tmp_path):
     path = tmp_path / "sources.safetensors"
     source = torch.arange(6, dtype=torch.float32).reshape(2, 3).clone()
     dense = torch.full((2, 3), 0.25)
     _write_safetensors(Path(path), {"value": source, "delta": dense})
     before = path.read_bytes()
-    with MappedCheckpoint(path) as checkpoint:
-        mapped_value = checkpoint.get_tensor("value")
-        mapped_delta = checkpoint.get_tensor("delta")
-    value = Adapter.from_state_dict({"weight": mapped_value}, scale_parameter_values=True)
-    update = ParameterDelta.from_tensors(dense=mapped_delta)
+    manifest = CheckpointManifest.open(path)
+    file_value = manifest["value"]
+    file_delta = manifest["delta"]
+    assert isinstance(file_value, FileTensor)
+    assert isinstance(file_delta, FileTensor)
+    value = Adapter.from_entries({"weight": file_value}, scale_parameter_values=True)
+    update = ParameterDelta.from_entries(dense=file_delta)
     delta = Adapter({"weight": update, "optional": update}, allow_partial_targets=True)
     for strength in (0.5, -1.0):
         model = nn.Linear(3, 2, bias=False, device="meta").requires_grad_(False)
@@ -665,11 +665,9 @@ def test_permanent_composition_preserves_mapped_value_and_delta(tmp_path):
         assert merge_adapter(model, [(delta, strength), (value, 0.5)]) == 1
         torch.testing.assert_close(model.weight, source * 0.5 + strength * dense)
         assert model.optional.is_meta
-        assert file_slice(model.weight) is None
-    assert file_slice(mapped_value) is not None
-    assert file_slice(mapped_delta) is not None
-    torch.testing.assert_close(mapped_value, source)
-    torch.testing.assert_close(mapped_delta, dense)
+        assert model.weight.untyped_storage().resizable()
+    torch.testing.assert_close(file_value.read_cpu(), source)
+    torch.testing.assert_close(file_delta.read_cpu(), dense)
     assert path.read_bytes() == before
 
 

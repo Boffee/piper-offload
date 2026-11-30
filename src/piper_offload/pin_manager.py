@@ -18,11 +18,11 @@ one-shot resident upload leases it pageable.
 
 Storage without checkpoint file provenance registers in place using whole
 storage byte ranges (rounded up to whole pages; distinct overlapping raw
-storages are unsupported). Storage that wraps a checkpoint :class:`FileTensor`
-or records a mapped :func:`file_slice` is never pinned in place: file backing
-stays unmodified while Tier 2a allocates a page-aligned span inside a pre-pinned
-``HostSlabArena`` filled via ``DirectFileReader`` (``O_DIRECT`` /
-``FILE_FLAG_NO_BUFFERING`` with buffered fallback). Evicting an idle Tier 2a
+storages are unsupported). Handle-free :class:`FileTensor` descriptors are
+never pinned in place: file backing stays unmodified while Tier 2a allocates a
+page-aligned span inside a pre-pinned ``HostSlabArena`` filled via
+``DirectFileReader`` (``O_DIRECT`` / ``FILE_FLAG_NO_BUFFERING`` with buffered
+fallback). Evicting an idle Tier 2a
 copy under pin pressure demotes it to a Tier 2b private pageable
 ``HostSlabArena`` when ``max_private_bytes`` allows, and a later pinning
 acquisition promotes it back in RAM without re-reading disk. Entries stay
@@ -76,7 +76,6 @@ from ._pin_stores import (
     _page_rounded,
     _PreparedFileCopy,
 )
-from .checkpoint import file_slice
 from .file_tensor import FileSlice, FileTensor, open_verified_file_ref
 from .host_arena import (
     DEFAULT_BOUNCE_SLOT_BYTES,
@@ -517,7 +516,7 @@ class PinManager:
             pointer = storage.data_ptr()
             req = requests.get(pointer)
             if req is None:
-                requests[pointer] = _Request(storage.nbytes(), storage, file_slice(storage), [item])
+                requests[pointer] = _Request(storage.nbytes(), storage, None, [item])
             elif req.size != storage.nbytes():
                 raise ValueError("Overlapping host storage ranges must use views of one storage")
             else:
@@ -526,16 +525,12 @@ class PinManager:
 
     def _entry_locked(self, key: EntryKey) -> _InPlaceEntry | _FileEntry | None:
         if isinstance(key, int):
-            entry = self._in_place.entries.get(key)
-            if entry is not None:
-                return entry
+            return self._in_place.entries.get(key)
         return self._file_cache.entries.get(key)
 
     def _pinned_entry_locked(self, key: EntryKey) -> _InPlaceEntry | _FileEntry | None:
         if isinstance(key, int):
-            entry = self._in_place.entries.get(key)
-            if entry is not None:
-                return entry
+            return self._in_place.entries.get(key)
         cand = self._file_cache.entries.get(key)
         return cand if cand is not None and cand.tier is Tier.PINNED else None
 
@@ -544,7 +539,6 @@ class PinManager:
             if not isinstance(key, int):
                 continue
             self._in_place.validate_size(key, req.size)
-            self._file_cache.validate_size(key, req.size)
             pageable = self._pageable.get(key)
             if pageable is not None and pageable[0] != req.size:
                 raise ValueError("Overlapping host storage ranges must use views of one storage")
@@ -613,6 +607,8 @@ class PinManager:
         held_private: dict[FileKey, _FileEntry],
     ) -> None:
         for key in keys:
+            if isinstance(key, int):
+                continue
             entry = self._file_cache.entries.get(key)
             req = requests[key]
             if entry is not None and entry.tier is Tier.PRIVATE and entry.size == req.size:
@@ -778,6 +774,8 @@ class PinManager:
         built: dict[int, torch.Tensor] = {}
         try:
             for key, req in state.requests.items():
+                if isinstance(key, int):
+                    continue
                 pinned = state.held_pinned.get(key)
                 entry = pinned if isinstance(pinned, _FileEntry) else state.held_private.get(key)
                 if not isinstance(entry, _FileEntry):
@@ -788,6 +786,7 @@ class PinManager:
                     if tid in built:
                         continue
                     cached_view = state.prebuilt_views.get(tid)
+                    assert isinstance(source, FileTensor)
                     built[tid] = (
                         cached_view if cached_view is not None else _alloc_view_for_source(alloc, source)
                     )
@@ -1114,8 +1113,7 @@ class PinManager:
             state.pageable_keys.append(key)
             if pageable_count > 1 or self._max_pinned_bytes == 0:
                 continue
-            if req.source_slice is None:
-                assert isinstance(key, int)
+            if isinstance(key, int):
                 state.in_place_misses.append((key, req))
             elif isinstance(entry, _FileEntry) and entry.tier is Tier.PRIVATE and entry.leases == 0:
                 entry.leases += 1
@@ -1260,6 +1258,7 @@ class PinManager:
             for source in req.tensors:
                 tid = id(source)
                 if tid not in built_for_item:
+                    assert isinstance(source, FileTensor)
                     built_for_item[tid] = _alloc_view_for_source(new_2a, source)
             with self._lock:
                 events = self._clear_in_flight_locked((priv.key,))
@@ -1319,7 +1318,7 @@ class PinManager:
             if alloc_2a is not None:
                 assert req.source_slice is not None
                 state.prepared_cold.append(
-                    _PreparedFileCopy(key, req.size, req.storage, req.source_slice, alloc_2a, req.tensors)
+                    _PreparedFileCopy(key, req.size, req.source_slice, alloc_2a, req.tensors)
                 )
                 continue
             drop_keys = [key, *(k for k, _ in state.cold_misses[idx + 1 :])] if cap_out else [key]
@@ -1340,6 +1339,7 @@ class PinManager:
             for source in item.tensors:
                 tid = id(source)
                 if tid not in built:
+                    assert isinstance(source, FileTensor)
                     built[tid] = _alloc_view_for_source(item.alloc, source)
         return built
 
@@ -1367,7 +1367,7 @@ class PinManager:
                         state.prepared_cold.pop(0)
                         continue
                     entry = self._file_cache.commit_entry_locked(
-                        item.key, item.size, item.alloc, item.storage, tier=Tier.PINNED
+                        item.key, item.size, item.alloc, tier=Tier.PINNED
                     )
                     self._hold_pinned_locked(entry, state.held_pinned, clear_drop_on_idle=True)
                     state.created.append(entry)
@@ -1625,9 +1625,7 @@ class PinManager:
                 if is_pinned:
                     transfer_priority.copy_host_to_device(destination, view)
                     return
-                if not self._transfer_unpinned_cuda(
-                    destination, view, from_private=(view is not source), non_blocking=True
-                ):
+                if not self._transfer_unpinned_cuda(destination, view, non_blocking=True):
                     transfer_priority.copy_host_to_device(destination, view)
                 return
 
@@ -1642,7 +1640,7 @@ class PinManager:
                 cand.leases += 1
                 self._pinned_lru.pop(key, None)
             return cand
-        if from_private:
+        if from_private and not isinstance(key, int):
             priv = self._file_cache.entries.get(key)
             if priv is not None and priv.tier is Tier.PRIVATE:
                 priv.leases += 1
@@ -1661,7 +1659,7 @@ class PinManager:
 
     def _acquire_transfer_hold_locked(
         self, source: HostSource, *, asynchronous: bool
-    ) -> tuple[torch.Tensor | None, ArenaAllocation | None, bool, bool, _InPlaceEntry | _FileEntry | None]:
+    ) -> tuple[torch.Tensor | None, ArenaAllocation | None, bool, _InPlaceEntry | _FileEntry | None]:
         is_file = isinstance(source, FileTensor)
         key: EntryKey = _file_range_key(source) if is_file else source.untyped_storage().data_ptr()
         source_size = source.nbytes if is_file else source.untyped_storage().nbytes()
@@ -1671,7 +1669,7 @@ class PinManager:
             view, _count, is_pinned = leased
             from_private = not is_pinned and view is not source
             held = self._acquire_leased_hold_locked(key, is_pinned=is_pinned, from_private=from_private)
-            return view, None, is_pinned, from_private, held
+            return view, None, is_pinned, held
 
         entry = self._entry_locked(key)
         if isinstance(entry, _InPlaceEntry):
@@ -1679,20 +1677,20 @@ class PinManager:
             entry.leases += 1
             self._pinned_lru.pop(key, None)
             assert isinstance(source, torch.Tensor)
-            return source, None, True, False, entry
+            return source, None, True, entry
 
         if entry is not None:
             if entry.tier is Tier.PINNED:
                 self._require_pin_lease_for_async(entry, asynchronous=asynchronous)
                 entry.leases += 1
                 self._pinned_lru.pop(key, None)
-                return None, entry.alloc, True, False, entry
+                return None, entry.alloc, True, entry
             if entry.size == source_size and (not entry.drop_on_idle or entry.leases > 0):
                 entry.leases += 1
-                self._private_lru.pop(key, None)
-                return None, entry.alloc, False, True, entry
+                self._private_lru.pop(entry.key, None)
+                return None, entry.alloc, False, entry
 
-        return (None if is_file else source), None, False, False, None
+        return (None if is_file else source), None, False, None
 
     def _transfer_locked_fallback(
         self,
@@ -1708,10 +1706,11 @@ class PinManager:
         held_entry: _InPlaceEntry | _FileEntry | None = None
         try:
             with self._lock:
-                view, source_alloc, is_pinned, from_private, held_entry = (
-                    self._acquire_transfer_hold_locked(source, asynchronous=asynchronous)
+                view, source_alloc, is_pinned, held_entry = self._acquire_transfer_hold_locked(
+                    source, asynchronous=asynchronous
                 )
             if view is None and source_alloc is not None:
+                assert isinstance(source, FileTensor)
                 view = _alloc_view_for_source(source_alloc, source)
             if view is None:
                 assert isinstance(source, FileTensor)
@@ -1727,9 +1726,7 @@ class PinManager:
                     destination.copy_(view, non_blocking=non_blocking)
                 return
 
-            if to_cuda and self._transfer_unpinned_cuda(
-                destination, view, from_private=from_private, non_blocking=non_blocking
-            ):
+            if to_cuda and self._transfer_unpinned_cuda(destination, view, non_blocking=non_blocking):
                 return
             if asynchronous:
                 transfer_priority.copy_host_to_device(destination, view)
@@ -1852,17 +1849,12 @@ class PinManager:
         ring: PinnedBounceRing,
         destination: torch.Tensor,
         source_slice: FileSlice,
-        *,
-        view_offset_bytes: int = 0,
-        view_nbytes: int | None = None,
     ) -> bool:
         try:
             return ring.stream_file_slice_to_device(
                 destination,
                 source_slice,
                 reader=self._reader,
-                view_offset_bytes=view_offset_bytes,
-                view_nbytes=view_nbytes,
             )
         except BaseException:
             if torch.cuda.is_available():
@@ -1940,7 +1932,6 @@ class PinManager:
         destination: torch.Tensor,
         source: torch.Tensor,
         *,
-        from_private: bool,
         non_blocking: bool,
     ) -> bool:
         if not is_bounce_transfer_eligible(destination, source, min_bounce_bytes=self._min_bounce_bytes):
@@ -1948,23 +1939,10 @@ class PinManager:
         ring = self._get_or_create_bounce_ring()
         if ring is None:
             return False
-        source_file = None if from_private else file_slice(source)
         with ring.use() as ok:
             if not ok:
                 return False
-            used = False
-            if source_file is not None and not getattr(source_file.file, "closed", False):
-                view_offset_bytes = int(source.storage_offset()) * source.element_size()
-                if view_offset_bytes + source.nbytes <= source_file.length:
-                    used = self._stream_file_slice_with_ring(
-                        ring,
-                        destination,
-                        source_file,
-                        view_offset_bytes=view_offset_bytes,
-                        view_nbytes=source.nbytes,
-                    )
-            if not used:
-                used = ring.copy_pageable_to_device(destination, source)
+            used = ring.copy_pageable_to_device(destination, source)
             if used and not non_blocking:
                 torch.cuda.current_stream(destination.device).synchronize()
             return used
