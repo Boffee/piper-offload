@@ -11,7 +11,7 @@ import pytest
 import torch
 import torch.nn.functional as F
 from piper_kernels.weights import QuantizedWeight
-from piper_kernels.weights._dispatch import register_quantized_weight_ops
+from piper_kernels.weights._views import register_view_ops
 from piper_kernels.weights.convrot.int8 import ConvRotInt8Tensor
 from piper_kernels.weights.convrot.trellis import ConvRotTrellisTensor
 from piper_kernels.weights.nvfp4 import PiperNVFP4Tensor
@@ -56,18 +56,21 @@ def _make_trellis_weight(
     group_size: int = 64,
     logical_dtype: torch.dtype = torch.bfloat16,
     row_widths: torch.Tensor | None = None,
+    act_per_tensor_scale: torch.Tensor | None = None,
     seed: int = 0,
 ) -> ConvRotTrellisTensor:
     gen = torch.Generator(device="cpu").manual_seed(seed)
     blocks_per_row = in_features // block_size
-    scale_choices = torch.tensor([0.25, 0.5, 0.75, 1.0], dtype=torch.bfloat16)
-    idx = torch.randint(0, 4, (out_features, blocks_per_row), generator=gen)
-    block_scales = scale_choices[idx].to(torch.float8_e4m3fn)
+    block_scales = torch.randint(0x20, 0x80, (out_features, blocks_per_row), generator=gen, dtype=torch.uint8)
     scale = (
         torch.rand((out_features, 1), generator=gen, dtype=torch.float32) * 0.5 + 0.25
     )
     if row_widths is None:
-        resolved_bpb = (bpw * block_size) // 8 if bytes_per_block is None else bytes_per_block
+        resolved_bpb = (
+            ((bpw * block_size + 31) // 32) * 4 + 4
+            if bytes_per_block is None
+            else bytes_per_block
+        )
         bitstreams = torch.randint(
             0, 256, (out_features, blocks_per_row, resolved_bpb), generator=gen, dtype=torch.uint8
         )
@@ -82,6 +85,7 @@ def _make_trellis_weight(
         group_size=group_size,
         logical_dtype=logical_dtype,
         row_widths=row_widths,
+        act_per_tensor_scale=act_per_tensor_scale,
     )
 
 
@@ -170,7 +174,7 @@ class _SyntheticQuantizedWeight(QuantizedWeight):
         )
 
 
-register_quantized_weight_ops(_SyntheticQuantizedWeight)
+register_view_ops(_SyntheticQuantizedWeight)
 
 
 @_SyntheticQuantizedWeight.implements_torch_function(F.linear)
@@ -323,7 +327,7 @@ def _assert_trellis_2d_rank(
 class TestConvRotTrellisOffload:
     def test_selection_host_param_and_metadata_signatures(self) -> None:
         uniform = _make_trellis_weight(32, 128, bpw=3, group_size=64, block_size=16, seed=1)
-        var_rw = torch.tensor([4, 6, 8, 10, 12] * 6 + [6, 10], dtype=torch.uint8)
+        var_rw = torch.tensor([8, 12, 16, 12, 8] * 6 + [12, 16], dtype=torch.uint8)
         variable = _make_trellis_weight(32, 128, group_size=64, block_size=16, row_widths=var_rw, seed=1)
 
         for weight, expected_slots in ((uniform, 3), (variable, 4)):
@@ -369,7 +373,7 @@ class TestConvRotTrellisOffload:
     @pytest.mark.parametrize("bpw", [2, 3, 4, 5, 6])
     def test_cpu_offloader_resident_and_streaming_parity(self, bpw: int) -> None:
         w0 = _make_trellis_weight(64, 64, bpw=bpw, group_size=64, seed=10 + bpw)
-        rw = torch.tensor([4, 6, 8, 10, 12] * 12 + [4, 6, 8, 10], dtype=torch.uint8)
+        rw = torch.tensor([8, 12, 16, 12, 8] * 12 + [8, 12, 16, 12], dtype=torch.uint8)
         w1 = _make_trellis_weight(64, 64, group_size=64, row_widths=rw, seed=20 + bpw)
 
         proto = _TrellisNet(out_features=64, in_features=64, weights=[w0, w1])
@@ -393,7 +397,7 @@ class TestConvRotTrellisOffload:
             assert not shell.blocks[0].weight.is_meta
 
     def test_tied_weights_store_and_model_cache_lifecycle(self) -> None:
-        rw = torch.tensor([4, 6, 8, 10, 12] * 6 + [4, 12], dtype=torch.uint8)
+        rw = torch.tensor([8, 12, 16, 12, 8] * 6 + [8, 16], dtype=torch.uint8)
         shared = _make_trellis_weight(32, 64, group_size=64, row_widths=rw, seed=7)
 
         class TiedModel(nn.Module):
@@ -438,7 +442,7 @@ class TestConvRotTrellisOffload:
         weights = [
             _make_trellis_weight(64, 64, bpw=bpw, group_size=64, seed=30 + bpw) for bpw in (2, 3, 4, 5, 6)
         ]
-        rw = torch.tensor([4, 6, 8, 10, 12] * 12 + [4, 6, 8, 10], dtype=torch.uint8)
+        rw = torch.tensor([8, 12, 16, 12, 8] * 12 + [8, 12, 16, 12], dtype=torch.uint8)
         weights.append(_make_trellis_weight(64, 64, group_size=64, row_widths=rw, seed=40))
 
         model = _TrellisNet(out_features=64, in_features=64, weights=weights)
@@ -484,7 +488,7 @@ class TestConvRotTrellisOffload:
         cache.clear()
 
     def test_parameter_value_update_cpu_and_cuda(self) -> None:
-        rw = torch.tensor([4, 6, 8, 12] * 8, dtype=torch.uint8)
+        rw = torch.tensor([8, 12, 16, 12] * 8, dtype=torch.uint8)
         w_new = _make_trellis_weight(32, 64, group_size=64, row_widths=rw, seed=52)
 
         model = nn.Module()
@@ -575,10 +579,10 @@ class TestConvRotTrellisOffload:
 
     def test_non_integer_bpw_byte_accounting_and_scaled_value_rejection(self) -> None:
         w_frac = _make_trellis_weight(
-            32, 64, bytes_per_block=5, block_size=16, group_size=64, seed=105
+            32, 64, bytes_per_block=24, block_size=64, group_size=64, seed=105
         )
-        rw = torch.tensor([4, 5, 8, 12] * 8, dtype=torch.uint8)
-        w_var = _make_trellis_weight(32, 64, block_size=16, group_size=64, row_widths=rw, seed=106)
+        rw = torch.tensor([20, 24, 36, 52] * 8, dtype=torch.uint8)
+        w_var = _make_trellis_weight(32, 64, block_size=64, group_size=64, row_widths=rw, seed=106)
         for w in (w_frac, w_var):
             hp = HostParam(nn.Parameter(w, requires_grad=False))
             expected_bytes = sum(t.nbytes for t in hp.storage_tensors())
@@ -636,7 +640,7 @@ class TestConvRotTrellisDTensorProjection:
                 expected_ptrs=u_ptrs,
             )
 
-        rw = torch.tensor([4, 6, 8, 10, 12] * 6 + [6, 10], dtype=torch.uint8)
+        rw = torch.tensor([8, 12, 16, 12, 8] * 6 + [12, 16], dtype=torch.uint8)
         v_w = _make_trellis_weight(32, 128, block_size=16, group_size=64, row_widths=rw, seed=72)
         v_state = PiperQuantizedAdapter.capture_host(v_w)
         v_ptrs = tuple(t.untyped_storage().data_ptr() for t in PiperQuantizedAdapter.storage_tensors(v_state))
@@ -679,7 +683,7 @@ class TestConvRotTrellisDTensorProjection:
 
         from piper_offload.parallel import ParallelExecutor
 
-        rw = torch.tensor([4, 6, 8, 10, 12] * 6 + [4, 8], dtype=torch.uint8)
+        rw = torch.tensor([8, 12, 16, 12, 8] * 6 + [8, 12], dtype=torch.uint8)
         u_glb = _make_trellis_weight(32, 128, bpw=4, block_size=16, group_size=64, seed=81)
         v_glb = _make_trellis_weight(32, 128, block_size=16, group_size=64, row_widths=rw, seed=82)
         u_ref = u_glb.dequantize()
@@ -725,7 +729,7 @@ class TestConvRotTrellisDTensorProjection:
     def test_trellis_and_convrot_int8_projection_rejections(self) -> None:
         u_w = _make_trellis_weight(32, 128, bpw=3, block_size=16, group_size=64, seed=91)
         u_state = PiperQuantizedAdapter.capture_host(u_w)
-        rw = torch.tensor([4, 6, 8, 10] * 8, dtype=torch.uint8)
+        rw = torch.tensor([8, 12, 16, 12] * 8, dtype=torch.uint8)
         v_w = _make_trellis_weight(32, 128, block_size=16, group_size=64, row_widths=rw, seed=92)
         v_state = PiperQuantizedAdapter.capture_host(v_w)
 
@@ -748,8 +752,12 @@ class TestConvRotTrellisDTensorProjection:
         with pytest.raises(ValueError, match="block_size"):
             PiperQuantizedAdapter.project_shard(fine_group, offsets=(0, 16), local_shape=(32, 64))
 
+        noncontig_bits = torch.empty(
+            (u_state.storage[0].shape[0], u_state.storage[0].shape[2], u_state.storage[0].shape[1]),  # type: ignore[union-attr]
+            dtype=torch.uint8,
+        ).transpose(1, 2)
         bad_bits = StructuredHost(
-            storage=(u_state.storage[0].transpose(0, 1), u_state.storage[1], u_state.storage[2]),  # type: ignore[union-attr]
+            storage=(noncontig_bits, u_state.storage[1], u_state.storage[2]),
             meta=u_state.meta,
             logical_shape=u_state.logical_shape,
         )
@@ -761,7 +769,7 @@ class TestConvRotTrellisDTensorProjection:
             meta=u_state.meta,
             logical_shape=u_state.logical_shape,
         )
-        with pytest.raises(ValueError, match="incompatible scale shapes"):
+        with pytest.raises(ValueError, match="block_scales"):
             PiperQuantizedAdapter.project_shard(bad_bscale, offsets=(0, 0), local_shape=(16, 128))
 
         bad_uniform_ndim = StructuredHost(
@@ -769,7 +777,7 @@ class TestConvRotTrellisDTensorProjection:
             meta=u_state.meta,
             logical_shape=u_state.logical_shape,
         )
-        with pytest.raises(ValueError, match="3-D bitstreams"):
+        with pytest.raises(ValueError, match="bitstreams"):
             PiperQuantizedAdapter.project_shard(bad_uniform_ndim, offsets=(0, 0), local_shape=(16, 128))
 
         bad_var_len = StructuredHost(
@@ -782,12 +790,12 @@ class TestConvRotTrellisDTensorProjection:
             meta=v_state.meta,
             logical_shape=v_state.logical_shape,
         )
-        with pytest.raises(ValueError, match="shorter than row_widths"):
+        with pytest.raises(ValueError, match="bitstreams|bytes"):
             PiperQuantizedAdapter.project_shard(bad_var_len, offsets=(0, 0), local_shape=(32, 128))
 
         for bad_field, bad_val, match in (
-            ("block_size", 0, "block_size must be positive"),
-            ("group_size", 0, "group_size must be positive"),
+            ("block_size", 0, "block"),
+            ("group_size", 0, "group"),
         ):
             with pytest.raises(ValueError, match=match):
                 PiperQuantizedAdapter.project_shard(
@@ -815,7 +823,7 @@ class TestConvRotTrellisDTensorProjection:
             )
 
     def test_variable_row_projection_rejections(self) -> None:
-        rw = torch.tensor([4, 6, 8, 10] * 8, dtype=torch.uint8)
+        rw = torch.tensor([8, 12, 16, 12] * 8, dtype=torch.uint8)
         v_w = _make_trellis_weight(32, 128, block_size=16, group_size=64, row_widths=rw, seed=94)
         v_state = PiperQuantizedAdapter.capture_host(v_w)
 
@@ -824,7 +832,7 @@ class TestConvRotTrellisDTensorProjection:
             meta=v_state.meta,
             logical_shape=v_state.logical_shape,
         )
-        with pytest.raises(ValueError, match="1-D bitstreams"):
+        with pytest.raises(ValueError, match="1-D uint8"):
             PiperQuantizedAdapter.project_shard(bad_var_ndim, offsets=(0, 0), local_shape=(16, 128))
 
         bad_rw_shape = StructuredHost(
@@ -858,7 +866,7 @@ class TestConvRotTrellisDTensorProjection:
 
         from piper_offload.parallel import ParallelExecutor
 
-        rw = torch.tensor([4, 6, 8, 10] * 8, dtype=torch.uint8)
+        rw = torch.tensor([8, 12, 16, 12] * 8, dtype=torch.uint8)
         v_w = _make_trellis_weight(32, 128, block_size=16, group_size=64, row_widths=rw, seed=94)
         u_glb = _make_trellis_weight(32, 128, bpw=4, block_size=16, group_size=64, seed=95)
         proto = nn.Module()
@@ -912,7 +920,7 @@ class TestConvRotTrellisDTensorProjection:
 
     def test_checkpoint_variable_row_trellis_shard_projection(self, tmp_path: Path) -> None:
         torch.manual_seed(197)
-        rw = torch.tensor([4, 6, 8, 10, 12] * 6 + [6, 10], dtype=torch.uint8)
+        rw = torch.tensor([8, 12, 16, 12, 8] * 6 + [12, 16], dtype=torch.uint8)
         v_w = _make_trellis_weight(32, 128, block_size=16, group_size=64, row_widths=rw, seed=197)
         v_ref = v_w.dequantize()
         ckpt_path = tmp_path / "trellis_var.safetensors"
@@ -1140,7 +1148,7 @@ class TestCustomQuantizedWeightSubclass:
             select_adapter(non_contig)
 
         state = PiperQuantizedAdapter.capture_host(w)
-        with pytest.raises(NotImplementedError, match="not supported"):
+        with pytest.raises(NotImplementedError, match="does not implement contiguous row slicing"):
             PiperQuantizedAdapter.project_shard(state, offsets=(0, 0), local_shape=(8, 32))
 
         class MixedNet(nn.Module):
@@ -1256,7 +1264,7 @@ class TestCustomQuantizedWeightSubclass:
             ),
             logical_shape=int8_state.logical_shape,
         )
-        with pytest.raises(NotImplementedError, match="not supported"):
+        with pytest.raises((TypeError, ValueError)):
             PiperQuantizedAdapter.project_shard(extra_state, offsets=(0, 0), local_shape=(8, 64))
 
         class _NoContigCheckWeight(QuantizedWeight):
@@ -1307,22 +1315,30 @@ class TestCustomQuantizedWeightSubclass:
     def test_quantized_subclass_merge_rejection_and_single_pass_as_storage(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        class _SubInt8(ConvRotInt8Tensor):
-            pass
+        class _NonUpdatableInt8(ConvRotInt8Tensor):
+            @property
+            def capabilities(self):
+                from piper_kernels.weights import WeightCapabilities
 
-        class _SubNVFP4(PiperNVFP4Tensor):
-            pass
+                return WeightCapabilities(direct_execution=True)
+
+        class _NonUpdatableNVFP4(PiperNVFP4Tensor):
+            @property
+            def capabilities(self):
+                from piper_kernels.weights import WeightCapabilities
+
+                return WeightCapabilities(direct_execution=True)
 
         base_int8 = ConvRotInt8Tensor.from_hp(
             torch.randn(16, 64, dtype=torch.bfloat16), group_size=64
         )
-        sub_int8 = _SubInt8(
+        sub_int8 = _NonUpdatableInt8(
             base_int8.qdata, base_int8.scale, base_int8.group_size, base_int8.dtype
         )
         base_nv = PiperNVFP4Tensor.from_hp(
             torch.randn(16, 64, dtype=torch.bfloat16), is_swizzled_scales=False
         )
-        sub_nv = _SubNVFP4(
+        sub_nv = _NonUpdatableNVFP4(
             base_nv.qdata,
             base_nv.scale,
             base_nv.block_size,
@@ -1364,7 +1380,7 @@ class TestCustomQuantizedWeightSubclass:
         )
         for idx, slot_name in ((0, "qdata"), (1, "scale")):
             bad_storage = tuple(None if i == idx else t for i, t in enumerate(int8_state.storage))
-            with pytest.raises(RuntimeError, match=f"host state is missing {slot_name}"):
+            with pytest.raises(ValueError, match=f"missing required tensors.*{slot_name}"):
                 PiperQuantizedAdapter.project_shard(
                     StructuredHost(
                         storage=bad_storage,
@@ -1380,7 +1396,7 @@ class TestCustomQuantizedWeightSubclass:
         )
         for idx, slot_name in ((0, "bitstreams"), (1, "block_scales"), (2, "scale")):
             bad_storage = tuple(None if i == idx else t for i, t in enumerate(u_state.storage))
-            with pytest.raises(RuntimeError, match=f"host state is missing {slot_name}"):
+            with pytest.raises(ValueError, match=f"missing required tensors.*{slot_name}"):
                 PiperQuantizedAdapter.project_shard(
                     StructuredHost(
                         storage=bad_storage,

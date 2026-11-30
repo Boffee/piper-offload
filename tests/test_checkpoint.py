@@ -19,7 +19,7 @@ from piper_offload import (
     CheckpointManifest,
     FileRef,
     FileTensor,
-    GgufEntry,
+    QuantizedEntry,
 )
 
 _TAGS = {dtype: tag for tag, dtype in checkpoint_module._DTYPES.items()}
@@ -228,22 +228,29 @@ def test_public_exports_include_manifest_and_exclude_legacy_mmap_symbols() -> No
         "CheckpointManifest",
         "FileRef",
         "FileTensor",
-        "GgufEntry",
+        "QuantizedEntry",
     } <= top_all
-    assert "MappedCheckpoint" not in top_all
-    assert "FileSlice" not in top_all
-    assert not hasattr(piper_offload, "FileSlice")
+    for removed in (
+        "MappedCheckpoint",
+        "FileSlice",
+        "file_slice",
+        "GgufEntry",
+        "GgufParameter",
+        "TrellisEntry",
+        "TrellisParameter",
+    ):
+        assert removed not in top_all
+        assert not hasattr(piper_offload, removed)
     assert "FileSlice" not in checkpoint_module.__all__
-    assert "file_slice" not in top_all
-    assert not hasattr(piper_offload, "MappedCheckpoint")
-    assert not hasattr(piper_offload, "file_slice")
     assert "MappedCheckpoint" not in checkpoint_module.__all__
     assert "TensorSlice" not in checkpoint_module.__all__
     assert "file_slice" not in checkpoint_module.__all__
+    assert "GgufEntry" not in checkpoint_module.__all__
+    assert "TrellisEntry" not in checkpoint_module.__all__
     assert piper_offload.CheckpointManifest is CheckpointManifest
     assert piper_offload.FileRef is FileRef
     assert piper_offload.FileTensor is FileTensor
-    assert piper_offload.GgufEntry is GgufEntry
+    assert piper_offload.QuantizedEntry is QuantizedEntry
 
 
 def test_manifest_single_safetensors_mapping_metadata_and_reads(sample) -> None:

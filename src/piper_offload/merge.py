@@ -49,9 +49,9 @@ logger = logging.getLogger(__name__)
 __all__ = ["merge_adapter"]
 
 
-def _validate_permanent_update(adapter: object) -> None:
+def _validate_permanent_update(adapter: object, target: object = None) -> None:
     if isinstance(adapter, PermanentUpdateValidationTensorAdapter):
-        adapter.validate_permanent_update()
+        adapter.validate_permanent_update(target)
 
 
 @dataclass(slots=True, frozen=True)
@@ -70,12 +70,12 @@ class _MergeOp:
             )
         if self.plan.update is not None:
             if self.plan.source is not None:
-                _validate_permanent_update(self.plan.source.adapter)
+                _validate_permanent_update(self.plan.source.adapter, self.plan.source.host_state)
             else:
                 representation = param_representation(self.param)
-                _validate_permanent_update(select_adapter(representation))
+                _validate_permanent_update(select_adapter(representation), representation)
                 if (inner := local_shard(representation)) is not representation:
-                    _validate_permanent_update(select_adapter(inner))
+                    _validate_permanent_update(select_adapter(inner), inner)
         self.plan.validate_parameter(self.param)
 
         return self.plan.source.clone_cpu_param() if self.plan.source is not None else _writable_parameter(self.param)

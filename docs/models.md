@@ -166,7 +166,7 @@ preserve tied aliases, and leaves the model on MPS when deactivated. See its
 
 Capture flat host backing once with `ModelStore.from_module(model)` or assemble a
 handle-free entry store from `CheckpointManifest`, `FileTensor`,
-`QuantizedEntry`, `TrellisEntry`, `GgufEntry`, and plain CPU tensors with
+`QuantizedEntry`, and plain CPU tensors with
 `ModelStore.from_entries(entries)` without eagerly reading weights from disk.
 Inspect `store.entry_names` or `store.schema()` (mapping each entry key to an
 `EntrySchema(shape, dtype, cache_bytes, representation)`) to build compatible

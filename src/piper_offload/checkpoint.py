@@ -3,8 +3,8 @@
 ``CheckpointManifest`` validates safetensors, sharded safetensors index, and
 GGUF v2/v3 headers, captures immutable :class:`FileRef` fingerprints, and
 closes every OS file descriptor before returning. Entries are exposed raw as
-:class:`FileTensor` or :class:`GgufEntry` descriptors, and bounded inspection
-reads open, verify, read, and close immediately.
+:class:`FileTensor` or :class:`QuantizedEntry` descriptors, and bounded
+inspection reads open, verify, read, and close immediately.
 """
 
 import contextlib
@@ -20,11 +20,12 @@ from typing import Any, NoReturn, Self, TypeGuard, cast
 
 import torch
 from piper_kernels.gguf import GGUF_QUANT_SIZES, GGUFQuantizationType
+from piper_kernels.weights import QuantizedWeight
+from piper_kernels.weights.gguf import GgufTensor
 
 from ._host_region import _validate_int
-from .entries import QuantizedEntry, TrellisEntry
-from .file_tensor import FileRef, FileTensor, _validate_exact_int
-from .gguf_parameter import GGUF_COMPUTE_DTYPE, GgufParameter
+from .entries import QuantizedEntry
+from .file_tensor import FileRef, FileTensor
 
 _DTYPES: dict[str, torch.dtype] = {
     "BF16": torch.bfloat16,
@@ -81,107 +82,10 @@ class _UnsupportedGgufShape:
     shape: tuple[int, ...]
 
 
-@dataclass(frozen=True, slots=True, weakref_slot=True)
-class GgufEntry:
-    """Handle-free descriptor for a quantized 2-D GGUF weight matrix.
-
-    ``data`` holds the contiguous packed ``uint8`` block rows via a
-    :class:`FileTensor`. :meth:`slice_rows` slices logical matrix rows without
-    disk I/O, and :meth:`read_cpu` reads exact packed bytes into a
-    :class:`GgufParameter`.
-    """
-
-    data: FileTensor
-    quant_type: int
-    logical_shape: tuple[int, int]
-
-    def __post_init__(self) -> None:
-        if not isinstance(self.data, FileTensor):
-            raise TypeError(f"GgufEntry.data must be a FileTensor, got {type(self.data).__name__}.")
-        if self.data.dtype is not torch.uint8:
-            raise ValueError(f"GgufEntry.data must have dtype torch.uint8, got {self.data.dtype}.")
-        _validate_exact_int(self.quant_type, "GgufEntry.quant_type")
-        try:
-            quant_enum = GGUFQuantizationType(int(self.quant_type))
-        except ValueError:
-            raise ValueError(f"Unsupported GGUF quantization type {self.quant_type!r}.") from None
-        if quant_enum not in GGUF_QUANT_SIZES:
-            raise ValueError(f"Unsupported GGUF quantization type {self.quant_type!r}.")
-        object.__setattr__(self, "quant_type", int(quant_enum))
-
-        if not isinstance(self.logical_shape, tuple):
-            raise TypeError(
-                f"GgufEntry.logical_shape must be a 2-tuple of ints, got {type(self.logical_shape).__name__}."
-            )
-        if len(self.logical_shape) != 2:
-            raise ValueError(f"GgufEntry.logical_shape must be 2-D (rows, cols), got {self.logical_shape!r}.")
-        rows, cols = self.logical_shape
-        _validate_exact_int(rows, "GgufEntry.logical_shape[0]")
-        _validate_exact_int(cols, "GgufEntry.logical_shape[1]")
-        if rows < 0:
-            raise ValueError(f"GgufEntry rows must be >= 0, got {rows}.")
-        if cols <= 0:
-            raise ValueError(f"GgufEntry cols must be > 0, got {cols}.")
-        block_size, type_size = GGUF_QUANT_SIZES[quant_enum]
-        if cols % block_size != 0:
-            raise ValueError(
-                f"GgufEntry cols {cols} must be divisible by {quant_enum.name} block size {block_size}."
-            )
-        row_bytes = (cols // block_size) * type_size
-        expected_shape = (rows, row_bytes)
-        if self.data.shape != expected_shape or self.data.nbytes != rows * row_bytes:
-            raise ValueError(
-                f"GgufEntry.data shape {self.data.shape} ({self.data.nbytes} bytes) does not match "
-                f"logical_shape {self.logical_shape} for {quant_enum.name}: expected {expected_shape} "
-                f"({rows * row_bytes} bytes)."
-            )
-        try:
-            torch.empty(self.logical_shape, dtype=GGUF_COMPUTE_DTYPE, device="meta")
-        except (RuntimeError, TypeError, OverflowError) as error:
-            raise ValueError(
-                f"GgufEntry.logical_shape {self.logical_shape} cannot be represented by PyTorch: {error}"
-            ) from None
-
-    @property
-    def shape(self) -> tuple[int, int]:
-        """Logical 2-D matrix shape ``(rows, cols)``."""
-        return self.logical_shape
-
-    @property
-    def nbytes(self) -> int:
-        """Exact packed byte size of the quantized payload."""
-        return self.data.nbytes
-
-    @property
-    def file_ref(self) -> FileRef:
-        """The immutable :class:`FileRef` backing this entry."""
-        return self.data.file_ref
-
-    def slice_rows(self, start: int, end: int) -> GgufEntry:
-        """Return a metadata-only logical row slice ``[start, end)`` without I/O."""
-        _validate_exact_int(start, "start")
-        _validate_exact_int(end, "end")
-        rows = self.logical_shape[0]
-        if start < 0 or end < start or end > rows:
-            raise ValueError(f"slice_rows bounds [{start}, {end}) out of range for row count {rows}.")
-        sliced_data = self.data.slice_dim0(start, end)
-        return GgufEntry(
-            data=sliced_data,
-            quant_type=self.quant_type,
-            logical_shape=(end - start, self.logical_shape[1]),
-        )
-
-    def read_cpu(self, *, max_bytes: int | None = None) -> GgufParameter:
-        """Read exact packed bytes into CPU memory and wrap them in a :class:`GgufParameter`."""
-        packed = self.data.read_cpu(max_bytes=max_bytes)
-        with torch.inference_mode(False):
-            return GgufParameter(packed, quant_type=self.quant_type)
+type _StoredManifestEntry = FileTensor | QuantizedEntry | _UnsupportedTensor | _UnsupportedGgufShape
 
 
-type _StoredManifestEntry = FileTensor | GgufEntry | _UnsupportedTensor | _UnsupportedGgufShape
-
-
-class CheckpointManifest(Mapping[str, FileTensor | GgufEntry]):
+class CheckpointManifest(Mapping[str, FileTensor | QuantizedEntry]):
     """Handle-free, raw manifest of tensors in a safetensors, sharded index, or GGUF checkpoint.
 
     :meth:`open` validates checkpoint headers, captures immutable
@@ -197,10 +101,10 @@ class CheckpointManifest(Mapping[str, FileTensor | GgufEntry]):
       in other shards), and record per-shard metadata in :meth:`shard_metadata`.
     - ``.gguf`` files parse v2/v3 headers through buffered file reads (never
       ``mmap.mmap``), skip tokenizer metadata, emit :class:`FileTensor` for
-      plain floats (``F32``, ``F16``, ``BF16``) and :class:`GgufEntry` for
-      supported 2-D quantized matrices, and defer unsupported encodings or
-      non-matrix quantized shapes until entry access so selective loads can
-      skip them.
+      plain floats (``F32``, ``F16``, ``BF16``) and :class:`QuantizedEntry`
+      (wrapping :class:`~piper_kernels.weights.gguf.GgufTensor`) for supported
+      2-D quantized matrices, and defer unsupported encodings or non-matrix
+      quantized shapes until entry access so selective loads can skip them.
 
     Bounded inspection reads (:meth:`read_bytes` and :meth:`read_tensor`)
     always require an explicit ``max_bytes`` cap enforced before allocation,
@@ -325,9 +229,13 @@ class CheckpointManifest(Mapping[str, FileTensor | GgufEntry]):
                         dtype=torch.uint8,
                         shape=raw.packed_shape,
                     )
-                    entries[name] = GgufEntry(
-                        data=packed,
-                        quant_type=raw.quant_type,
+                    entries[name] = QuantizedEntry(
+                        GgufTensor,
+                        storage={"packed": packed},
+                        metadata={
+                            "quant_type": GGUFQuantizationType(raw.quant_type),
+                            "dtype": torch.bfloat16,
+                        },
                         logical_shape=(raw.shape[0], raw.shape[1]),
                     )
             else:
@@ -353,7 +261,7 @@ class CheckpointManifest(Mapping[str, FileTensor | GgufEntry]):
     def close(self) -> None:
         """No-op: ``CheckpointManifest`` retains no open file descriptors."""
 
-    def __getitem__(self, name: str) -> FileTensor | GgufEntry:
+    def __getitem__(self, name: str) -> FileTensor | QuantizedEntry:
         try:
             entry = self._entries[name]
         except KeyError:
@@ -405,10 +313,18 @@ class CheckpointManifest(Mapping[str, FileTensor | GgufEntry]):
     def read_bytes(self, name: str, *, max_bytes: int) -> bytes:
         """Read exact raw payload bytes for ``name``, enforcing ``nbytes <= max_bytes`` before allocation."""
         entry = self[name]
-        source = entry.data if isinstance(entry, GgufEntry) else entry
-        return source.read_bytes(max_bytes=max_bytes)
+        if isinstance(entry, QuantizedEntry):
+            if len(entry.storage) != 1:
+                raise CheckpointError(
+                    f"read_bytes requires a single-slot entry; {name!r} has {len(entry.storage)} slots."
+                )
+            slot = next(iter(entry.storage.values()))
+            if not isinstance(slot, FileTensor):
+                raise CheckpointError(f"Entry {name!r} is not backed by a FileTensor.")
+            return slot.read_bytes(max_bytes=max_bytes)
+        return entry.read_bytes(max_bytes=max_bytes)
 
-    def read_tensor(self, name: str, *, max_bytes: int) -> torch.Tensor | GgufParameter:
+    def read_tensor(self, name: str, *, max_bytes: int) -> torch.Tensor | QuantizedWeight:
         """Read ``name`` into CPU memory, enforcing ``nbytes <= max_bytes`` before allocation."""
         _validate_int(max_bytes, "max_bytes", minimum=0)
         entry = self[name]
@@ -699,7 +615,7 @@ def _gguf_entry(
             raise CheckpointError(f"GGUF tensor {name!r} has rows that are not whole {block_size}-value blocks")
         packed_shape = (*shape[:-1], shape[-1] // block_size * type_size)
         try:
-            torch.empty(shape, dtype=GGUF_COMPUTE_DTYPE, device="meta")
+            torch.empty(shape, dtype=torch.bfloat16, device="meta")
             packed_meta = torch.empty(packed_shape, dtype=torch.uint8, device="meta")
         except (RuntimeError, TypeError, OverflowError) as error:
             raise CheckpointError(f"GGUF tensor {name!r} has a shape PyTorch cannot represent: {error}") from None
@@ -907,7 +823,5 @@ __all__ = [
     "CheckpointManifest",
     "FileRef",
     "FileTensor",
-    "GgufEntry",
     "QuantizedEntry",
-    "TrellisEntry",
 ]

@@ -59,8 +59,8 @@ class Adapter:
     """Reusable immutable host-backed model adapter resource.
 
     Build once with :meth:`from_entries` from frozen PyTorch tensors and/or
-    handle-free checkpoint entries (``FileTensor``, ``QuantizedEntry``,
-    ``TrellisEntry``, ``GgufEntry``) without reading weight payloads at capture
+    handle-free checkpoint entries (``FileTensor`` and ``QuantizedEntry``)
+    without reading weight payloads at capture
     time; :meth:`from_state_dict` is the same constructor for in-memory state
     dicts. Exact
     LoRA and delta suffixes identify low-rank factors and full-rank additive
@@ -147,8 +147,7 @@ class Adapter:
         bias. Factors and deltas are plain tensors or :class:`FileTensor`
         entries. Every other key is an exact model parameter name whose entry
         is the complete dense or supported prequantized value for a meta
-        parameter: a tensor, :class:`FileTensor`, ``QuantizedEntry``,
-        ``TrellisEntry``, or ``GgufEntry``.
+        parameter: a tensor, :class:`FileTensor`, or :class:`QuantizedEntry`.
         ``scale_parameter_values=True`` multiplies those complete values by
         an active adapter's strength; by default they remain unchanged.
         A zero-strength adapter remains inactive.

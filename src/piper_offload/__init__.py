@@ -16,9 +16,8 @@
 - :class:`Adapter` holds reusable model updates; :func:`merge_adapter` applies
   them permanently.
 - :class:`CheckpointManifest`, :class:`FileRef`, :class:`FileTensor`,
-  :class:`GgufEntry`, :class:`QuantizedEntry`, :class:`TrellisEntry`, and
-  :data:`host_pin_manager` provide handle-free checkpoint backing and host
-  transfer controls.
+  :class:`QuantizedEntry`, and :data:`host_pin_manager` provide handle-free
+  checkpoint backing and host transfer controls.
 - :class:`TensorAdapter` and :func:`register_adapter` integrate tensor formats.
 - :class:`MpsWeights` materializes frozen CPU models on Apple MPS.
 
@@ -36,7 +35,6 @@ from .block_compile import BlockCompileConfig
 from .checkpoint import (
     CheckpointError,
     CheckpointManifest,
-    GgufEntry,
 )
 from .device_transfer import DeviceTransferContext
 from .dual_arena import (
@@ -44,10 +42,9 @@ from .dual_arena import (
     SlotSchema,
     Uint8DualArena,
 )
-from .entries import QuantizedEntry, TrellisEntry
+from .entries import QuantizedEntry
 from .expert_slab_pool import ExpertPoolStats, ExpertSlabPool, ExpertWave
 from .file_tensor import FileRef, FileTensor
-from .gguf_parameter import GgufParameter
 from .kv_chunk_pool import KvBatch, KvChunkPool, KvPoolStats
 from .lora import LoRAFactor, ScaledLoRAFactor
 from .merge import merge_adapter
@@ -89,7 +86,6 @@ from .tensor_adapters import (
     TensorAdapter,
     transfer_,
 )
-from .trellis_parameter import TrellisParameter
 from .vram_budget import (
     VramBudget,
     VramBudgetExhaustedError,
@@ -118,8 +114,6 @@ __all__ = [
     "ExpertWave",
     "FileRef",
     "FileTensor",
-    "GgufEntry",
-    "GgufParameter",
     "HostRegistrationError",
     "KvBatch",
     "KvChunkPool",
@@ -156,8 +150,6 @@ __all__ = [
     "ScaledParameterValue",
     "SlotSchema",
     "TensorAdapter",
-    "TrellisEntry",
-    "TrellisParameter",
     "Uint8DualArena",
     "VramBudget",
     "VramBudgetExhaustedError",

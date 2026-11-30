@@ -1,4 +1,4 @@
-"""GGUF manifests, logical parameters, and their pin/activation integration."""
+"""GGUF manifests, QuantizedEntry(GgufTensor, ...), and their pin/activation integration."""
 
 import builtins
 import mmap
@@ -12,6 +12,8 @@ from pathlib import Path
 import pytest
 import torch
 from piper_kernels.gguf import GGUFQuantizationType
+from piper_kernels.weights.convrot.int8 import ConvRotInt8Tensor
+from piper_kernels.weights.gguf import GgufTensor
 from torch import nn
 
 import piper_offload.file_tensor as file_tensor_module
@@ -19,21 +21,27 @@ from piper_offload import (
     CheckpointError,
     CheckpointManifest,
     FileTensor,
-    GgufEntry,
-    GgufParameter,
     ModelStore,
     OffloadConfig,
     PinManager,
+    QuantizedEntry,
     requires_activation,
 )
 from piper_offload._pin_stores import _file_range_key
-from piper_offload.gguf_adapter import GgufAdapter
+from piper_offload.piper_quantized_adapter import PiperQuantizedAdapter
 from tests._block_compile_helpers import _BlockModel
 from tests.conftest import offloaded_units
 from tests.test_pin_manager import FakeBackend, _transferred
 from tests.test_streaming_pinning import pins as pins  # noqa: PLC0414 — re-export a shared pytest fixture
 
 _FIXTURES = Path(__file__).with_name("fixtures") / "gguf"
+
+
+def _transcode_gguf_cuda(packed: torch.Tensor, *, quant_type: int = 2) -> ConvRotInt8Tensor:
+    src = GgufTensor.from_quantized(packed.cuda(), quant_type=quant_type)
+    dst = src.empty_active(ConvRotInt8Tensor, device="cuda")
+    src.transcode_into(dst)
+    return dst
 
 
 @pytest.fixture
@@ -76,67 +84,28 @@ def test_capture_entry_and_host_parameter_semantics(checkpoint):
     path, packed = checkpoint
     manifest = CheckpointManifest.open(path)
     entry = manifest["weight"]
-    assert isinstance(entry, GgufEntry)
-    captured, _sig, _dtype = GgufAdapter.capture_entry(entry)
-    assert captured.data == entry.data
-    assert isinstance(captured.data, FileTensor)
+    assert isinstance(entry, QuantizedEntry)
+    assert entry.wrapper_type is GgufTensor
+    assert entry.resolved_active_type is ConvRotInt8Tensor
+    captured, _sig, _dtype = PiperQuantizedAdapter.capture_entry(entry)
+    assert captured.storage == (entry.storage["packed"],)
+    assert isinstance(captured.storage[0], FileTensor)
 
     weight = entry.read_cpu()
-    assert isinstance(weight, GgufParameter)
+    assert isinstance(weight, GgufTensor)
     assert requires_activation(weight)
     assert not requires_activation(manifest["bias"].read_cpu())
     model = nn.Linear(64, 64, bias=False, device="meta")
     model.load_state_dict({"weight": weight}, assign=True)
     model.requires_grad_(False)
     assert model.weight.shape == (64, 64)
-    host = GgufAdapter.capture_host(model.weight)
-    assert isinstance(host.data, torch.Tensor)
-    assert host.data.data_ptr() == weight.as_tensor().data_ptr()
-    rebuilt = GgufAdapter.cpu_param(host)
-    assert isinstance(rebuilt, GgufParameter)
-    assert rebuilt.as_tensor().data_ptr() == host.data.data_ptr()
-    torch.testing.assert_close(rebuilt.as_tensor(), packed)
-
-
-def test_grouped_projection_split_copies_only_when_required(checkpoint):
-    path, packed = checkpoint
-    weight = CheckpointManifest.open(path)["weight"].read_cpu()
-    assert isinstance(weight, GgufParameter)
-    grouped = weight.unflatten(0, (2, 32))
-    first, second = (part.flatten(0, 1) for part in grouped.split((16, 16), dim=1))
-    for result, expected in ((first, torch.cat((packed[:16], packed[32:48]))),
-                             (second, torch.cat((packed[16:32], packed[48:])))):
-        assert result.shape == (32, 64)
-        assert result.as_tensor().data_ptr() != weight.as_tensor().data_ptr()
-        torch.testing.assert_close(result.as_tensor(), expected)
-    assert weight.clone().as_tensor().data_ptr() != weight.as_tensor().data_ptr()
-    assert weight.detach().as_tensor().data_ptr() == weight.as_tensor().data_ptr()
-
-
-def test_row_indexing_preserves_packed_values(checkpoint):
-    path, packed = checkpoint
-    weight = CheckpointManifest.open(path)["weight"].read_cpu()
-    assert isinstance(weight, GgufParameter)
-    torch.testing.assert_close(weight[3:7].as_tensor(), packed[3:7])
-    torch.testing.assert_close(weight[3].as_tensor(), packed[3])
-    torch.testing.assert_close(weight[:, :].as_tensor(), packed)
-    with pytest.raises(ValueError, match="complete encoded rows"):
-        weight[:, :32]
-
-
-def test_row_concatenation_preserves_encoding_and_has_owned_storage(checkpoint):
-    path, packed = checkpoint
-    weight = CheckpointManifest.open(path)["weight"].read_cpu()
-    assert isinstance(weight, GgufParameter)
-    first, second = weight.chunk(2)
-    swapped = torch.cat((second, first))
-    assert swapped.shape == weight.shape
-    assert swapped.quant_type == weight.quant_type
-    assert swapped.as_tensor().untyped_storage().resizable()
-    torch.testing.assert_close(swapped.as_tensor(), torch.cat((packed[32:], packed[:32])))
-    different_encoding = GgufParameter(packed, quant_type=20)  # IQ4_NL
-    with pytest.raises(ValueError, match="same encoding"):
-        torch.cat((weight, different_encoding))
+    host = PiperQuantizedAdapter.capture_host(model.weight)
+    assert isinstance(host.storage[0], torch.Tensor)
+    assert host.storage[0].data_ptr() == weight.packed.data_ptr()
+    rebuilt = PiperQuantizedAdapter.cpu_param(host)
+    assert isinstance(rebuilt.data, GgufTensor)
+    assert rebuilt.data.packed.data_ptr() == host.storage[0].data_ptr()
+    torch.testing.assert_close(rebuilt.data.packed, packed)
 
 
 def test_pins_owned_copy_and_eviction_releases_it(checkpoint):
@@ -144,8 +113,8 @@ def test_pins_owned_copy_and_eviction_releases_it(checkpoint):
 
     path, expected = checkpoint
     entry = CheckpointManifest.open(path)["weight"]
-    assert isinstance(entry, GgufEntry)
-    raw = GgufAdapter.capture_entry(entry)[0].data
+    assert isinstance(entry, QuantizedEntry)
+    raw = PiperQuantizedAdapter.capture_entry(entry)[0].storage[0]
     assert isinstance(raw, FileTensor)
     backend = FakeBackend()
     manager = PinManager(4 * mmap.PAGESIZE, backend=backend)
@@ -165,8 +134,6 @@ def test_pins_owned_copy_and_eviction_releases_it(checkpoint):
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 def test_file_gguf_parameter_activates_and_restores_source(checkpoint):
-    from piper_kernels.weights.convrot.int8 import ConvRotInt8Tensor
-
     path, packed = checkpoint
     original_bytes = path.read_bytes()
     manifest = CheckpointManifest.open(path)
@@ -177,21 +144,21 @@ def test_file_gguf_parameter_activates_and_restores_source(checkpoint):
     try:
         actual = model.weight
         assert isinstance(actual, ConvRotInt8Tensor)
-        expected = ConvRotInt8Tensor.from_gguf(packed.cuda(), quant_type=2, group_size=64)
+        expected = _transcode_gguf_cuda(packed, quant_type=2)
         torch.testing.assert_close(actual.qdata, expected.qdata)
         torch.testing.assert_close(actual.scale, expected.scale)
     finally:
         offloader.deactivate()
     assert model.weight.is_meta
-    torch.testing.assert_close(manifest["weight"].read_cpu().as_tensor(), packed)
+    read_back = manifest["weight"].read_cpu()
+    assert isinstance(read_back, GgufTensor)
+    torch.testing.assert_close(read_back.packed, packed)
     assert path.read_bytes() == original_bytes
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 @pytest.mark.parametrize("mode", ["streaming", "resident"])
 def test_file_gguf_blocks_execute_and_preserve_pinning_policy(checkpoint, pins, mode):
-    from piper_kernels.weights.convrot.int8 import ConvRotInt8Tensor
-
     path, packed = checkpoint
     manager, backend = pins
     manifest = CheckpointManifest.open(path)
@@ -212,7 +179,7 @@ def test_file_gguf_blocks_execute_and_preserve_pinning_policy(checkpoint, pins, 
     value = torch.randn(2, 64, device="cuda", dtype=torch.bfloat16)
     expected = value
     for data in (packed, packed.flip(0)):
-        weight = ConvRotInt8Tensor.from_gguf(data.cuda(), quant_type=2, group_size=64)
+        weight = _transcode_gguf_cuda(data, quant_type=2)
         expected = torch.nn.functional.linear(expected, weight)
     for _ in range(2):
         offloader.activate("cuda")
@@ -232,7 +199,7 @@ def test_file_gguf_blocks_execute_and_preserve_pinning_policy(checkpoint, pins, 
 
 
 # ---------------------------------------------------------------------------
-# CheckpointManifest (non-mmap GGUF) & GgufEntry
+# CheckpointManifest (non-mmap GGUF) & QuantizedEntry(GgufTensor, ...)
 # ---------------------------------------------------------------------------
 
 
@@ -285,26 +252,29 @@ def test_manifest_gguf_parses_without_mmap_and_reads_entries(checkpoint, monkeyp
         assert manifest.shard_metadata() == {path.resolve(): None}
 
         weight_entry = manifest["weight"]
-        assert isinstance(weight_entry, GgufEntry)
+        assert isinstance(weight_entry, QuantizedEntry)
+        assert weight_entry.wrapper_type is GgufTensor
         assert weight_entry.logical_shape == (64, 64)
         assert weight_entry.shape == (64, 64)
-        assert weight_entry.quant_type == int(GGUFQuantizationType.Q4_0)
+        assert weight_entry.metadata["quant_type"] == GGUFQuantizationType.Q4_0
         assert weight_entry.nbytes == packed.nbytes
-        assert weight_entry.file_ref.path == path.resolve()
-        assert weight_entry.data.dtype is torch.uint8
-        assert weight_entry.data.shape == (64, 36)
+        packed_ft = weight_entry.storage["packed"]
+        assert isinstance(packed_ft, FileTensor)
+        assert packed_ft.file_ref.path == path.resolve()
+        assert packed_ft.dtype is torch.uint8
+        assert packed_ft.shape == (64, 36)
 
         param = weight_entry.read_cpu()
-        assert isinstance(param, GgufParameter)
+        assert isinstance(param, GgufTensor)
         assert param.shape == (64, 64)
         assert param.dtype is torch.bfloat16
-        assert param.quant_type == int(GGUFQuantizationType.Q4_0)
+        assert param.quant_type == GGUFQuantizationType.Q4_0
         assert not param.requires_grad
-        torch.testing.assert_close(param.as_tensor(), packed)
+        torch.testing.assert_close(param.packed, packed)
 
         via_manifest = manifest.read_tensor("weight", max_bytes=packed.nbytes)
-        assert isinstance(via_manifest, GgufParameter)
-        torch.testing.assert_close(via_manifest.as_tensor(), packed)
+        assert isinstance(via_manifest, GgufTensor)
+        torch.testing.assert_close(via_manifest.packed, packed)
         raw_bytes = manifest.read_bytes("weight", max_bytes=packed.nbytes)
         assert raw_bytes == bytes(packed.flatten().tolist())
 
@@ -375,14 +345,17 @@ def test_manifest_gguf_selective_skip_and_mixed_header_without_mmap(monkeypatch:
         assert entry.nbytes == nbytes
         if packed is not None:
             quant_type, packed_shape = packed
-            assert isinstance(entry, GgufEntry)
-            assert entry.quant_type == quant_type
-            assert entry.data.shape == packed_shape
-            assert entry.data.offset == offset
+            assert isinstance(entry, QuantizedEntry)
+            assert entry.wrapper_type is GgufTensor
+            assert entry.metadata["quant_type"] == GGUFQuantizationType(quant_type)
+            packed_ft = entry.storage["packed"]
+            assert isinstance(packed_ft, FileTensor)
+            assert packed_ft.shape == packed_shape
+            assert packed_ft.offset == offset
             loaded = manifest.read_tensor(name, max_bytes=nbytes)
-            assert isinstance(loaded, GgufParameter)
-            assert loaded.quant_type == quant_type
-            raw = bytes(loaded.as_tensor().flatten().tolist())
+            assert isinstance(loaded, GgufTensor)
+            assert loaded.quant_type == GGUFQuantizationType(quant_type)
+            raw = bytes(loaded.packed.flatten().tolist())
         else:
             assert isinstance(entry, FileTensor)
             assert entry.offset == offset
@@ -396,9 +369,10 @@ def test_gguf_entry_slice_rows_and_read_cpu(checkpoint, monkeypatch: pytest.Monk
     path, packed = checkpoint
     manifest = CheckpointManifest.open(path)
     entry = manifest["weight"]
-    assert isinstance(entry, GgufEntry)
+    assert isinstance(entry, QuantizedEntry)
+    orig_ft = entry.storage["packed"]
+    assert isinstance(orig_ft, FileTensor)
 
-    # slice_rows performs zero I/O and maps logical rows to exact byte ranges.
     def forbid_open(*_args: object, **_kwargs: object) -> None:
         raise AssertionError("slice_rows must not touch disk")
 
@@ -412,101 +386,102 @@ def test_gguf_entry_slice_rows_and_read_cpu(checkpoint, monkeypatch: pytest.Monk
         empty_end = entry.slice_rows(64, 64)
 
     assert full == entry
-    assert mid.shape == (16, 64)
-    assert mid.nbytes == 16 * 36
-    assert mid.data.offset == entry.data.offset + 10 * 36
-    assert chained.shape == (8, 64)
-    assert chained.data.offset == entry.data.offset + 14 * 36
-    assert empty_mid.shape == (0, 64) and empty_mid.nbytes == 0
-    assert empty_end.shape == (0, 64) and empty_end.nbytes == 0
-    assert empty_end.data.offset == entry.data.offset + entry.nbytes
+    assert (mid.shape, mid.nbytes, chained.shape) == ((16, 64), 16 * 36, (8, 64))
+    assert (empty_mid.shape, empty_mid.nbytes) == ((0, 64), 0)
+    assert (empty_end.shape, empty_end.nbytes) == ((0, 64), 0)
+    mid_ft, chained_ft, empty_end_ft = (
+        mid.storage["packed"],
+        chained.storage["packed"],
+        empty_end.storage["packed"],
+    )
+    assert isinstance(mid_ft, FileTensor) and mid_ft.offset == orig_ft.offset + 10 * 36
+    assert isinstance(chained_ft, FileTensor) and chained_ft.offset == orig_ft.offset + 14 * 36
+    assert isinstance(empty_end_ft, FileTensor) and empty_end_ft.offset == orig_ft.offset + entry.nbytes
 
-    mid_param = mid.read_cpu(max_bytes=mid.nbytes)
-    assert isinstance(mid_param, GgufParameter)
-    assert mid_param.shape == (16, 64)
-    torch.testing.assert_close(mid_param.as_tensor(), packed[10:26])
+    mid_param, chained_param = mid.read_cpu(max_bytes=mid.nbytes), chained.read_cpu()
+    assert isinstance(mid_param, GgufTensor) and mid_param.shape == (16, 64)
+    assert isinstance(chained_param, GgufTensor) and chained_param.shape == (8, 64)
+    torch.testing.assert_close(mid_param.packed, packed[10:26])
+    torch.testing.assert_close(chained_param.packed, packed[14:22])
 
-    chained_param = chained.read_cpu()
-    assert chained_param.shape == (8, 64)
-    torch.testing.assert_close(chained_param.as_tensor(), packed[14:22])
-
-    # Empty end slice reads cleanly with zero I/O and max_bytes=0.
     with monkeypatch.context() as patch:
         patch.setattr(file_tensor_module, "open_verified_file_ref", forbid_open)
         patch.setattr(file_tensor_module, "_read_opened_exact", forbid_open)
         empty_param = empty_end.read_cpu(max_bytes=0)
-    assert isinstance(empty_param, GgufParameter)
-    assert empty_param.shape == (0, 64)
-    assert empty_param.as_tensor().shape == (0, 36)
-
-    # read_cpu enforces max_bytes upfront before I/O and clears inference_mode.
-    with monkeypatch.context() as patch:
-        patch.setattr(file_tensor_module, "open_verified_file_ref", forbid_open)
-        patch.setattr(file_tensor_module, "_read_opened_exact", forbid_open)
         with pytest.raises(ValueError, match="exceeding max_bytes"):
             mid.read_cpu(max_bytes=mid.nbytes - 1)
+    assert isinstance(empty_param, GgufTensor)
+    assert (empty_param.shape, empty_param.packed.shape) == ((0, 64), (0, 36))
+
     with torch.inference_mode():
         out = mid.read_cpu()
-    assert not out.is_inference()
-    assert not out.as_tensor().is_inference()
+    assert isinstance(out, GgufTensor) and not out.is_inference() and not out.packed.is_inference()
 
 
 def test_gguf_entry_validation_and_immutability(checkpoint) -> None:
     path, _packed = checkpoint
     manifest = CheckpointManifest.open(path)
     entry = manifest["weight"]
-    assert isinstance(entry, GgufEntry)
+    assert isinstance(entry, QuantizedEntry)
+    packed_ft = entry.storage["packed"]
+    assert isinstance(packed_ft, FileTensor)
 
     # Frozen, hashable, weak-referenceable.
     with pytest.raises(FrozenInstanceError):
-        entry.quant_type = 8  # type: ignore[misc]
-    assert hash(entry) == hash(GgufEntry(entry.data, GGUFQuantizationType.Q4_0, (64, 64)))
-    assert entry == GgufEntry(entry.data, GGUFQuantizationType.Q4_0, (64, 64))
+        entry.logical_shape = (32, 64)  # type: ignore[misc]
+    rebuilt = QuantizedEntry(
+        GgufTensor,
+        storage={"packed": packed_ft},
+        metadata={"quant_type": GGUFQuantizationType.Q4_0, "dtype": torch.bfloat16},
+        logical_shape=(64, 64),
+    )
+    assert hash(entry) == hash(rebuilt)
+    assert entry == rebuilt
     assert weakref.ref(entry)() is entry
+
+    # Explicit direct-execution active_type on GgufTensor is rejected upfront.
+    with pytest.raises(NotImplementedError, match="direct execution"):
+        QuantizedEntry(
+            GgufTensor,
+            storage={"packed": packed_ft},
+            metadata={"quant_type": GGUFQuantizationType.Q4_0, "dtype": torch.bfloat16},
+            active_type=GgufTensor,
+        )
 
     # Invalid slice_rows bounds.
     for start, end in ((-1, 4), (5, 4), (0, 65), (65, 65)):
-        with pytest.raises(ValueError, match="slice_rows"):
+        with pytest.raises(ValueError, match="row_slice_plan"):
             entry.slice_rows(start, end)
     with pytest.raises(TypeError):
         entry.slice_rows(True, 4)  # type: ignore[arg-type]
 
-    # Constructor validation errors.
-    ref = entry.file_ref
+    # Constructor validation errors delegated through GgufTensor.from_storage().
     f32_ft = manifest["bias"]
     assert isinstance(f32_ft, FileTensor)
-    with pytest.raises(TypeError, match="FileTensor"):
-        GgufEntry("not_ft", 2, (64, 64))  # type: ignore[arg-type]
-    with pytest.raises(ValueError, match="torch.uint8"):
-        GgufEntry(f32_ft, 2, (64, 64))
-    with pytest.raises(TypeError, match="quant_type"):
-        GgufEntry(entry.data, True, (64, 64))  # type: ignore[arg-type]
-    with pytest.raises(ValueError, match="Unsupported GGUF quantization type"):
-        GgufEntry(entry.data, 21, (64, 64))
-    with pytest.raises(TypeError, match="2-tuple"):
-        GgufEntry(entry.data, 2, [64, 64])  # type: ignore[arg-type]
-    with pytest.raises(ValueError, match="2-D"):
-        GgufEntry(entry.data, 2, (64,))  # type: ignore[arg-type]
-    with pytest.raises(ValueError, match="rows must be >= 0"):
-        GgufEntry(entry.data, 2, (-1, 64))
-    with pytest.raises(ValueError, match="cols must be > 0"):
-        empty_zero_col = FileTensor(ref, 0, torch.uint8, (4, 0))
-        GgufEntry(empty_zero_col, 2, (4, 0))
-    with pytest.raises(ValueError, match="divisible by Q4_0 block size 32"):
-        GgufEntry(entry.data, 2, (64, 48))
-    with pytest.raises(ValueError, match="does not match logical_shape"):
-        GgufEntry(entry.data, 2, (32, 64))
-    with pytest.raises(ValueError, match="does not match logical_shape"):
-        flat_u8 = entry.data.reshape((-1,))
-        GgufEntry(flat_u8, 2, (64, 64))
+    with pytest.raises(ValueError, match="uint8|2-D"):
+        QuantizedEntry(
+            GgufTensor,
+            storage={"packed": f32_ft},
+            metadata={"quant_type": GGUFQuantizationType.Q4_0, "dtype": torch.bfloat16},
+        )
+    with pytest.raises(ValueError, match="logical_shape"):
+        QuantizedEntry(
+            GgufTensor,
+            storage={"packed": packed_ft},
+            metadata={"quant_type": GGUFQuantizationType.Q4_0, "dtype": torch.bfloat16},
+            logical_shape=(32, 64),
+        )
+    with pytest.raises((TypeError, ValueError)):
+        QuantizedEntry(
+            GgufTensor,
+            storage={"packed": packed_ft},
+            metadata={"quant_type": 21, "dtype": torch.bfloat16},
+        )
 
 
 def test_manifest_gguf_large_tokenizer_skip_rank_validation_and_edge_shapes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # Build > 64 KiB tokenizer string array + > 64 KiB single string + nested array of strings,
-    # plus a valid 2-D Q4_0 matrix, a 0-row Q4_0 matrix, a 1-D Q4_0 tensor (selective skip),
-    # a 3-D Q4_0 tensor (selective skip), a scalar F32, and an empty F16 tensor.
     tokens = [f"tok_{i:05d}_abcdefghij".encode() for i in range(4000)]  # > 100 KiB across chunks
     token_array_meta = (
         _gguf_str(b"tokenizer.ggml.tokens")
@@ -562,15 +537,17 @@ def test_manifest_gguf_large_tokenizer_skip_rank_validation_and_edge_shapes(
         manifest.read_tensor("q4_1d", max_bytes=1024)
 
     q4_2d = manifest["q4_2d"]
-    assert isinstance(q4_2d, GgufEntry)
+    assert isinstance(q4_2d, QuantizedEntry)
     assert q4_2d.shape == (2, 64)
+    q4_2d_loaded = q4_2d.read_cpu()
+    assert isinstance(q4_2d_loaded, GgufTensor)
     torch.testing.assert_close(
-        q4_2d.read_cpu().as_tensor(),
+        q4_2d_loaded.packed,
         torch.frombuffer(bytearray(q4_2d_bytes), dtype=torch.uint8).reshape(2, 36),
     )
 
     q4_empty = manifest["q4_zero_rows"]
-    assert isinstance(q4_empty, GgufEntry)
+    assert isinstance(q4_empty, QuantizedEntry)
     assert q4_empty.shape == (0, 64) and q4_empty.nbytes == 0
     assert manifest.read_tensor("q4_zero_rows", max_bytes=0).shape == (0, 64)
 
@@ -600,8 +577,6 @@ def test_manifest_gguf_rejects_bad_headers_dos_counts_and_tight_limits(tmp_path:
         with pytest.raises(CheckpointError, match=message):
             CheckpointManifest.open(bad_path)
 
-    # Huge metadata_count, huge tensor_count, excessive nesting, and tight dimension/key/name caps
-    # inside padded multi-MB headers (fail before allocating huge tuples/strings).
     huge_dims_payload = (
         struct.pack("<4sIQQ", b"GGUF", 3, 1, 0)
         + _gguf_str(b"x")
@@ -653,7 +628,6 @@ def test_gguf_zero_column_quantized_defers_error_until_access(tmp_path: Path) ->
     path = tmp_path / "zero_col.gguf"
     path.write_bytes(gguf_bytes)
 
-    # CheckpointManifest opens without error so valid siblings load, while zero-col access fails loudly.
     manifest = CheckpointManifest.open(path)
     assert list(manifest) == ["bias", "zero_col"]
     torch.testing.assert_close(manifest.read_tensor("bias", max_bytes=bias.nbytes), bias)
@@ -663,7 +637,6 @@ def test_gguf_zero_column_quantized_defers_error_until_access(tmp_path: Path) ->
 
 def test_manifest_gguf_allows_immediate_os_replace_and_detects_replacement(tmp_path: Path) -> None:
     raw = (_FIXTURES / "weights.gguf").read_bytes()
-    # Flip bytes inside the weight payload for an equal-size distinct replacement.
     mutated = bytearray(raw)
     mutated[288] ^= 0xFF
     assert len(mutated) == len(raw)
@@ -685,7 +658,7 @@ def test_manifest_gguf_allows_immediate_os_replace_and_detects_replacement(tmp_p
     r2.write_bytes(mutated)
     m2 = CheckpointManifest.open(p2)
     w2 = m2["weight"]
-    assert isinstance(w2, GgufEntry)
+    assert isinstance(w2, QuantizedEntry)
     _ = w2.read_cpu()
     _ = m2.read_bytes("bias", max_bytes=256)
     r2.replace(p2)

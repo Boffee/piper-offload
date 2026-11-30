@@ -17,18 +17,18 @@ from typing import Any, Self, cast
 import torch
 from torch import nn
 
-from .checkpoint import GgufEntry
 from .dtensor_adapter import DTensorAdapter
-from .entries import QuantizedEntry, TrellisEntry
+from .entries import QuantizedEntry
 from .file_tensor import FileTensor
-from .gguf_adapter import GgufAdapter
 from .pin_manager import HostSource
 from .piper_quantized_adapter import PiperQuantizedAdapter
 from .tensor_adapter_registry import param_representation, select_adapter
 from .tensor_adapters import (
+    CpuActivationValidationTensorAdapter,
     LogicalShapeTensorAdapter,
     MaterializeCpuTensorAdapter,
     RegularAdapter,
+    TargetLayoutTensorAdapter,
     TensorAdapter,
     ValidationRepresentationTensorAdapter,
     accepts_bind_target,
@@ -37,9 +37,8 @@ from .tensor_adapters import (
 from .tensor_adapters import (
     gpu_target_bytes as _adapter_gpu_target_bytes,
 )
-from .trellis_adapter import TrellisAdapter
 
-type HostEntry = torch.Tensor | FileTensor | QuantizedEntry | TrellisEntry | GgufEntry
+type HostEntry = torch.Tensor | FileTensor | QuantizedEntry
 """One flat store or adapter entry accepted by :meth:`HostParam.from_entry`.
 
 Public as :data:`~piper_offload.model_store.ModelEntry` and
@@ -204,7 +203,7 @@ class HostParam:
         *,
         adapter: TensorAdapter[Any, Any],
         host_state: object,
-        layout_signature: tuple[object, ...],
+        target_layout: tuple[object, object],
         compute_dtype: torch.dtype,
         logical_shape: tuple[int, ...] | None = None,
     ) -> Self:
@@ -213,7 +212,7 @@ class HostParam:
             representation,
             adapter=adapter,
             host_state=host_state,
-            target_layout=(type(adapter), layout_signature),
+            target_layout=target_layout,
             compute_dtype=compute_dtype,
             logical_shape=logical_shape,
         )
@@ -221,7 +220,7 @@ class HostParam:
 
     @classmethod
     def from_entry(cls, entry: HostEntry) -> Self:
-        """Capture one raw tensor, :class:`FileTensor`, or quantized entry without disk I/O."""
+        """Capture one raw tensor, :class:`FileTensor`, or :class:`QuantizedEntry` without disk I/O."""
         if isinstance(entry, FileTensor):
             r_adapter = RegularAdapter()
             host_state = r_adapter.capture_file_tensor(entry)
@@ -231,46 +230,20 @@ class HostParam:
                 rep,
                 adapter=r_adapter,
                 host_state=host_state,
-                layout_signature=r_adapter.layout_signature_from_host(host_state),
+                target_layout=(type(r_adapter), r_adapter.layout_signature_from_host(host_state)),
                 compute_dtype=entry.dtype,
                 logical_shape=entry.shape,
             )
         if isinstance(entry, QuantizedEntry):
             q_adapter = PiperQuantizedAdapter()
-            host_state, sig, compute_dtype = q_adapter.capture_entry(entry)
+            host_state, target_layout, compute_dtype = q_adapter.capture_entry(entry)
             return cls._from_adapter_state(
                 q_adapter.validation_representation(host_state),
                 adapter=q_adapter,
                 host_state=host_state,
-                layout_signature=sig,
+                target_layout=target_layout,
                 compute_dtype=compute_dtype,
                 logical_shape=entry.shape,
-            )
-        if isinstance(entry, TrellisEntry):
-            t_adapter = TrellisAdapter()
-            host_state, sig, compute_dtype = t_adapter.capture_entry(entry)
-            with torch.inference_mode(False):
-                rep = torch.empty(entry.shape, dtype=compute_dtype, device="meta")
-            return cls._from_adapter_state(
-                rep,
-                adapter=t_adapter,
-                host_state=host_state,
-                layout_signature=sig,
-                compute_dtype=compute_dtype,
-                logical_shape=entry.shape,
-            )
-        if isinstance(entry, GgufEntry):
-            g_adapter = GgufAdapter()
-            host_state, sig, compute_dtype = g_adapter.capture_entry(entry)
-            with torch.inference_mode(False):
-                rep = torch.empty(entry.logical_shape, dtype=compute_dtype, device="meta")
-            return cls._from_adapter_state(
-                rep,
-                adapter=g_adapter,
-                host_state=host_state,
-                layout_signature=sig,
-                compute_dtype=compute_dtype,
-                logical_shape=entry.logical_shape,
             )
         if isinstance(entry, torch.Tensor):
             if entry.requires_grad:
@@ -284,8 +257,8 @@ class HostParam:
             )
             return cls(param)
         raise TypeError(
-            "Expected torch.Tensor, FileTensor, QuantizedEntry, TrellisEntry, or "
-            f"GgufEntry; got {type(entry).__name__}."
+            "Expected torch.Tensor, FileTensor, or QuantizedEntry; "
+            f"got {type(entry).__name__}."
         )
 
     def _init_from_host_state(
@@ -330,9 +303,11 @@ class HostParam:
         *,
         unresolved_meta: bool | None = None,
     ) -> tuple[object, object]:
-        signature: object = adapter.layout_signature(tensor)
         if unresolved_meta is None:
             unresolved_meta = tensor.is_meta
+        if not unresolved_meta and isinstance(adapter, TargetLayoutTensorAdapter):
+            return adapter.target_layout_for_tensor(tensor)
+        signature: object = adapter.layout_signature(tensor)
         if unresolved_meta:
             # Physical regular tensors are normalized to contiguous backing,
             # but meta parameters retain their declared layout while resting.
@@ -433,6 +408,13 @@ class HostParam:
             with torch.inference_mode(False):
                 return self.adapter.validation_representation(self.host_state)
         return param_representation(self.make_cpu_param())
+
+    def validate_cpu_activation(self) -> None:
+        """Validate that this host parameter can execute on CPU."""
+        if self.is_meta:
+            return
+        if isinstance(self.adapter, CpuActivationValidationTensorAdapter):
+            self.adapter.validate_cpu_activation(self.host_state)
 
     def materialize_cpu_param(self, *, clone: bool = False) -> nn.Parameter:
         """Return a CPU-resident :class:`nn.Parameter`, reading file backing on demand."""

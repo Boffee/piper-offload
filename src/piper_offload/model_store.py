@@ -8,11 +8,9 @@ from typing import Any, Self, cast
 import torch
 
 from . import tensor_adapter_registry as _registry
-from .checkpoint import GgufEntry
 from .dtensor_adapter import DTensorAdapter
-from .entries import QuantizedEntry, TrellisEntry
+from .entries import QuantizedEntry
 from .file_tensor import FileTensor
-from .gguf_adapter import GgufAdapter
 from .host_buffer import HostBuffer
 from .host_module import HostModuleStore
 from .host_param import HostEntry, HostParam
@@ -22,7 +20,6 @@ from .offload_config import OffloadConfig, resolve_offload_config
 from .piper_quantized_adapter import PiperQuantizedAdapter, _PiperQuantizedMeta
 from .structured_adapter import StructuredHost
 from .tensor_adapters import RegularAdapter, metadata_key, optional_tensor_id
-from .trellis_adapter import TrellisAdapter
 
 ModelEntry = HostEntry
 
@@ -39,8 +36,6 @@ class EntrySchema:
 
 _ADAPTER_REPRESENTATIONS: dict[type[object], str] = {
     RegularAdapter: "tensor",
-    TrellisAdapter: "TrellisParameter",
-    GgufAdapter: "GgufParameter",
     DTensorAdapter: "DTensor",
 }
 
@@ -73,35 +68,16 @@ def _entry_identity(entry: ModelEntry) -> tuple[object, ...] | None:
         return (
             "entry-quantized",
             entry.wrapper_type,
+            entry.resolved_active_type,
             tuple((key, optional_tensor_id(val)) for key, val in sorted(entry.storage.items())),
             tuple((key, metadata_key(val)) for key, val in sorted(entry.metadata.items())),
             entry.shape,
         )
-    if isinstance(entry, TrellisEntry):
-        return (
-            "entry-trellis",
-            optional_tensor_id(entry.bitstreams),
-            optional_tensor_id(entry.block_scales),
-            optional_tensor_id(entry.scale),
-            optional_tensor_id(entry.act_per_tensor_scale),
-            optional_tensor_id(entry.row_widths),
-            entry.block_size,
-            entry.group_size,
-            entry.dtype,
-            entry.shape,
-        )
-    if isinstance(entry, GgufEntry):
-        return (
-            "entry-gguf",
-            optional_tensor_id(entry.data),
-            entry.quant_type,
-            entry.logical_shape,
-        )
     if isinstance(entry, torch.Tensor):
         return _tensor_entry_identity(entry)
     raise TypeError(
-        "Expected torch.Tensor, FileTensor, QuantizedEntry, TrellisEntry, or "
-        f"GgufEntry; got {type(entry).__name__}."
+        "Expected torch.Tensor, FileTensor, or QuantizedEntry; "
+        f"got {type(entry).__name__}."
     )
 
 

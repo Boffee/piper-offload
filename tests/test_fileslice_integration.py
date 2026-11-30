@@ -19,8 +19,8 @@ from piper_offload import (
     ExpertSlabPool,
     FileRef,
     FileTensor,
-    GgufEntry,
     PinManager,
+    QuantizedEntry,
     SlotSchema,
     Uint8DualArena,
     transfer_,
@@ -391,17 +391,17 @@ def _prepare_gguf_slices(
 
     weight = manifest["weight"]
     bias = manifest["bias"]
-    assert isinstance(weight, GgufEntry)
+    assert isinstance(weight, QuantizedEntry)
     assert isinstance(bias, FileTensor)
 
-    expected_packed = weight.read_cpu().as_tensor()
+    expected_packed = weight.read_cpu().packed  # type: ignore[attr-defined]
     expected_bias = bias.read_cpu()
 
     row_ranges = ((0, 16), (16, 48), (48, 64))
     bias_ranges = ((0, 16), (16, 32), (48, 64))
     experts = [
         {
-            "qweight": weight.slice_rows(r0, r1).data,
+            "qweight": weight.slice_rows(r0, r1).storage["packed"],
             "bias": bias.slice_dim0(b0, b1),
         }
         for (r0, r1), (b0, b1) in zip(row_ranges, bias_ranges, strict=True)

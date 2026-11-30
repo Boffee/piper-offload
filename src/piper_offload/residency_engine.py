@@ -631,6 +631,13 @@ class ResidencyEngine:
         if first_error is not None:
             raise first_error
 
+    def _validate_cpu_activation(self) -> None:
+        for inst in (self._resident, *self._units):
+            if inst is None:
+                continue
+            for host in inst.params.values():
+                host.validate_cpu_activation()
+
     def _activate_cpu(
         self,
         active_device: torch.device,
@@ -639,6 +646,7 @@ class ResidencyEngine:
     ) -> None:
         if resident_overrides or any(bool(ovr) for ovr in per_unit_overrides):
             raise ValueError("Parameter overrides require CUDA activation.")
+        self._validate_cpu_activation()
         if not self._has_file_backed_state():
             if self._resident is not None:
                 self._resident.install_host()

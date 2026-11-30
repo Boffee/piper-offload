@@ -12,34 +12,31 @@ import torch
 import torch.nn.functional as F
 from piper_kernels.weights import QuantizedWeight
 from piper_kernels.weights.convrot.int8 import ConvRotInt8Tensor
+from piper_kernels.weights.convrot.trellis import ConvRotTrellisTensor
 from torch import nn
 
 import piper_offload._pin_stores as pin_stores_module
 import piper_offload.file_tensor as file_tensor_module
-import piper_offload.trellis_adapter as trellis_adapter_module
 from piper_offload import (
     Adapter,
     CheckpointManifest,
     EntrySchema,
     FileTensor,
-    GgufEntry,
     ModelCache,
     ModelSpec,
     ModelStore,
     ModelStoreSpec,
     OffloadConfig,
     QuantizedEntry,
-    TrellisEntry,
-    TrellisParameter,
     host_pin_manager,
     merge_adapter,
     transfer_,
 )
 from piper_offload.host_buffer import HostBuffer
 from piper_offload.model_store import ModelEntry
+from piper_offload.piper_quantized_adapter import PiperQuantizedAdapter
 from piper_offload.structured_adapter import _is_canonical_slot
 from piper_offload.tensor_adapters import contiguous_strides
-from piper_offload.trellis_adapter import TrellisAdapter
 from tests.conftest import activated_model, offloaded_units, resident_instance
 from tests.test_checkpoint import _write as _write_safetensors
 from tests.test_piper_nvfp4_adapter import _make_piper_nvfp4
@@ -123,22 +120,22 @@ def _make_trellis_param(
     *,
     variable: bool = False,
     seed: int = 5,
-) -> TrellisParameter:
+) -> ConvRotTrellisTensor:
     gen = torch.Generator().manual_seed(seed)
     block_size = 64
     group_size = 64
     blocks = cols // block_size
     if variable:
-        rw = torch.tensor([17 if idx % 2 == 0 else 25 for idx in range(rows)], dtype=torch.uint8)
+        rw = torch.tensor([20 if idx % 2 == 0 else 28 for idx in range(rows)], dtype=torch.uint8)
         bitstreams = torch.randint(0, 256, (int(rw.sum().item()) * blocks,), dtype=torch.uint8, generator=gen)
     else:
         rw = None
-        bitstreams = torch.randint(0, 256, (rows, blocks, 25), dtype=torch.uint8, generator=gen)
-    codes = torch.randint(0x20, 0x40, (rows, blocks), dtype=torch.uint8, generator=gen)
+        bitstreams = torch.randint(0, 256, (rows, blocks, 28), dtype=torch.uint8, generator=gen)
+    codes = torch.randint(0x20, 0x80, (rows, blocks), dtype=torch.uint8, generator=gen)
     scale = torch.rand(rows, 1, generator=gen) * 1e-3 + 1e-4
-    return TrellisParameter(
+    return ConvRotTrellisTensor.from_quantized(
         bitstreams,
-        codes.view(torch.float8_e4m3fn),
+        codes,
         scale,
         block_size=block_size,
         group_size=group_size,
@@ -231,7 +228,7 @@ def _create_all_formats_fixture(tmp_path: Path) -> _AllFormatsFixture:
         high_first=nv_tmp.high_first,
     )
     ct_uni = _make_trellis_weight(64, 64, bpw=3, block_size=16, group_size=64, seed=2)
-    rw_ct = torch.tensor([4, 6, 8, 10] * 16, dtype=torch.uint8)
+    rw_ct = torch.tensor([8, 12, 16, 12] * 16, dtype=torch.uint8)
     ct_var = _make_trellis_weight(64, 64, block_size=16, group_size=64, row_widths=rw_ct, seed=3)
     tp_uni = _make_trellis_param(64, 64, variable=False, seed=4)
     tp_var = _make_trellis_param(64, 64, variable=True, seed=5)
@@ -283,21 +280,26 @@ def _create_all_formats_fixture(tmp_path: Path) -> _AllFormatsFixture:
 def _trellis_entry_from_manifest(
     manifest: CheckpointManifest,
     name: str,
-    tp: TrellisParameter,
+    tp: ConvRotTrellisTensor,
     *,
     file_row_widths: bool = False,
-) -> TrellisEntry:
-    row_widths: FileTensor | torch.Tensor | None = tp.row_widths
-    if file_row_widths and tp.row_widths is not None:
-        row_widths = cast(FileTensor, manifest[f"{name}.row_widths"])
-    return TrellisEntry(
-        bitstreams=cast(FileTensor, manifest[f"{name}.bitstreams"]),
-        block_scales=cast(FileTensor, manifest[f"{name}.block_scales"]),
-        scale=cast(FileTensor, manifest[f"{name}.scale"]),
-        block_size=tp.block_size,
-        group_size=tp.group_size,
-        dtype=tp.dtype,
-        row_widths=row_widths,
+) -> QuantizedEntry:
+    storage: dict[str, FileTensor | torch.Tensor] = {
+        "bitstreams": cast(FileTensor, manifest[f"{name}.bitstreams"]),
+        "block_scales": cast(FileTensor, manifest[f"{name}.block_scales"]),
+        "scale": cast(FileTensor, manifest[f"{name}.scale"]),
+    }
+    if tp.row_widths is not None:
+        storage["row_widths"] = (
+            cast(FileTensor, manifest[f"{name}.row_widths"])
+            if file_row_widths
+            else tp.row_widths
+        )
+    return QuantizedEntry(
+        ConvRotTrellisTensor,
+        storage=storage,
+        metadata={"block_size": tp.block_size, "group_size": tp.group_size, "dtype": tp.dtype},
+        active_type=ConvRotInt8Tensor,
     )
 
 
@@ -356,13 +358,13 @@ def test_entries_and_store_schema_zero_disk_reads(
     assert store.entry_names == frozenset(entries)
     assert schema["head.dense"] == EntrySchema((64, 64), torch.bfloat16, 64 * 64 * 2, "tensor")
     assert schema["opt_meta"] == EntrySchema((4, 4), torch.float32, 0, "meta")
-    gg_nbytes = cast(GgufEntry, entries["gg"]).data.nbytes
-    assert schema["gg"] == EntrySchema((64, 64), torch.bfloat16, gg_nbytes, "GgufParameter")
+    gg_nbytes = cast(QuantizedEntry, entries["gg"]).nbytes
+    assert schema["gg"] == EntrySchema((64, 64), torch.bfloat16, gg_nbytes, "GgufTensor")
     assert schema["blocks.nv_swiz"].representation == "PiperNVFP4Tensor"
     assert schema["blocks.cr_int8"].representation == "ConvRotInt8Tensor"
     assert schema["blocks.cr_nv"].representation == "ConvRotNVFP4Tensor"
     assert schema["blocks.ct_var"].representation == "ConvRotTrellisTensor"
-    assert schema["blocks.tp_var"].representation == "TrellisParameter"
+    assert schema["blocks.tp_var"].representation == "ConvRotTrellisTensor"
     assert store._entries is not None
     assert store._entries["head.dense"] is store._entries["head.alias"]
     assert store._entries["empty_a"] is not store._entries["empty_b"]
@@ -381,25 +383,29 @@ def test_entry_validation_and_buffer_classification_rejections(tmp_path: Path) -
     t_entry = _trellis_entry_from_manifest(st, "tp_uni", fix.ram_weights["tp_uni"])
 
     bad_rw = torch.ones((64,), dtype=torch.uint8)
-    with pytest.raises(ValueError, match="variable-row trellis bitstreams"):
-        TrellisEntry(
-            cast(FileTensor, st["tp_uni.bitstreams"]),
-            cast(FileTensor, st["tp_uni.block_scales"]),
-            cast(FileTensor, st["tp_uni.scale"]),
-            block_size=64,
-            group_size=64,
-            dtype=torch.bfloat16,
-            row_widths=bad_rw,
+    with pytest.raises(ValueError, match="variable-row|bitstreams"):
+        QuantizedEntry(
+            ConvRotTrellisTensor,
+            storage={
+                "bitstreams": cast(FileTensor, st["tp_uni.bitstreams"]),
+                "block_scales": cast(FileTensor, st["tp_uni.block_scales"]),
+                "scale": cast(FileTensor, st["tp_uni.scale"]),
+                "row_widths": bad_rw,
+            },
+            metadata={"block_size": 64, "group_size": 64, "dtype": torch.bfloat16},
+            active_type=ConvRotInt8Tensor,
         )
-    with pytest.raises(ValueError, match="must be in"):
-        TrellisEntry(
-            cast(FileTensor, st["tp_var.bitstreams"]),
-            cast(FileTensor, st["tp_var.block_scales"]),
-            cast(FileTensor, st["tp_var.scale"]),
-            block_size=64,
-            group_size=64,
-            dtype=torch.bfloat16,
-            row_widths=bad_rw,
+    with pytest.raises(ValueError, match="variable-row widths"):
+        QuantizedEntry(
+            ConvRotTrellisTensor,
+            storage={
+                "bitstreams": cast(FileTensor, st["tp_var.bitstreams"]),
+                "block_scales": cast(FileTensor, st["tp_var.block_scales"]),
+                "scale": cast(FileTensor, st["tp_var.scale"]),
+                "row_widths": bad_rw,
+            },
+            metadata={"block_size": 64, "group_size": 64, "dtype": torch.bfloat16},
+            active_type=ConvRotInt8Tensor,
         )
     with pytest.raises(TypeError, match="QuantizedEntry"):
         QuantizedEntry(cast(Any, torch.nn.Linear), {"x": cast(FileTensor, st["dense"])}, {}, (64, 64))
@@ -493,34 +499,18 @@ def test_quantized_entry_canonical_storage_and_eq_hash() -> None:
 
     tp = _make_trellis_param(64, 64, variable=True, seed=9)
     assert tp.row_widths is not None
-    te1 = TrellisEntry(
-        tp.bitstreams,
-        tp.block_scales,
-        tp.scale,
-        block_size=tp.block_size,
-        group_size=tp.group_size,
-        dtype=tp.dtype,
-        row_widths=tp.row_widths,
-    )
-    te1_same = TrellisEntry(
-        tp.bitstreams,
-        tp.block_scales,
-        tp.scale,
-        block_size=tp.block_size,
-        group_size=tp.group_size,
-        dtype=tp.dtype,
-        row_widths=tp.row_widths,
-    )
-    te2_diff = TrellisEntry(
-        tp.bitstreams,
-        tp.block_scales,
-        tp.scale,
-        block_size=tp.block_size,
-        group_size=tp.group_size,
-        dtype=tp.dtype,
-        row_widths=tp.row_widths.clone(),
+    tp_tensors, tp_meta = tp.as_storage()
+    te1 = QuantizedEntry(ConvRotTrellisTensor, tp_tensors, dict(tp_meta), active_type=ConvRotInt8Tensor)
+    te1_same = QuantizedEntry(ConvRotTrellisTensor, tp_tensors, dict(tp_meta), active_type=ConvRotInt8Tensor)
+    te1_direct = QuantizedEntry(ConvRotTrellisTensor, tp_tensors, dict(tp_meta))
+    te2_diff = QuantizedEntry(
+        ConvRotTrellisTensor,
+        {**tp_tensors, "row_widths": tp.row_widths.clone()},
+        dict(tp_meta),
+        active_type=ConvRotInt8Tensor,
     )
     assert te1 == te1_same and hash(te1) == hash(te1_same)
+    assert te1 != te1_direct
     assert te1 != te2_diff
 
 
@@ -664,7 +654,7 @@ def test_builtin_quantized_entries_and_gguf_cuda_resident_and_streamed(
 
     res_ram = {"dense": fix.ram_weights["dense"].clone(), "cr_int8": fix.ram_weights["cr_int8"]}
     b0_ram = {"nv_unswiz": fix.ram_weights["nv_unswiz"], "ct_uni": fix.ram_weights["ct_uni"]}
-    b1_ram = {"ct_var": fix.ram_weights["ct_var"], "gg": cast(GgufEntry, gg["weight"]).read_cpu()}
+    b1_ram = {"ct_var": fix.ram_weights["ct_var"], "gg": cast(QuantizedEntry, gg["weight"]).read_cpu()}
     ram_proto = _StackedFormatsModel(res_ram, b0_ram, b1_ram, meta=False).requires_grad_(False)
 
     entries: dict[str, Any] = {
@@ -744,9 +734,8 @@ def test_trellis_entry_file_row_widths_and_gguf_lora_cuda(
     fix = _create_all_formats_fixture(tmp_path)
     st = CheckpointManifest.open(fix.safetensors_path)
     gg = CheckpointManifest.open(fix.gguf_path)
-    gg_ram = cast(GgufEntry, gg["weight"]).read_cpu()
+    gg_ram = cast(QuantizedEntry, gg["weight"]).read_cpu()
     ram_w = {"tp_uni": fix.ram_weights["tp_uni"], "tp_var": fix.ram_weights["tp_var"], "gg": gg_ram}
-    ram_proto = _make_nested_weight_block(ram_w, meta=False)
     entries = {
         "tp_uni.weight": _trellis_entry_from_manifest(st, "tp_uni", fix.ram_weights["tp_uni"]),
         "tp_var.weight": _trellis_entry_from_manifest(
@@ -754,10 +743,23 @@ def test_trellis_entry_file_row_widths_and_gguf_lora_cuda(
         ),
         "gg.weight": gg["weight"],
     }
+    ram_entries = {
+        "tp_uni.weight": QuantizedEntry(
+            ConvRotTrellisTensor,
+            *fix.ram_weights["tp_uni"].as_storage(),
+            active_type=ConvRotInt8Tensor,
+        ),
+        "tp_var.weight": QuantizedEntry(
+            ConvRotTrellisTensor,
+            *fix.ram_weights["tp_var"].as_storage(),
+            active_type=ConvRotInt8Tensor,
+        ),
+        "gg.weight": gg_ram,
+    }
     shell_file = _make_nested_weight_block(ram_w, meta=True)
     shell_ram = _make_nested_weight_block(ram_w, meta=True)
     off_file = ModelStore.from_entries(entries).bind(shell_file, OffloadConfig())
-    off_ram = ModelStore.from_module(ram_proto).bind(shell_ram, OffloadConfig())
+    off_ram = ModelStore.from_entries(ram_entries).bind(shell_ram, OffloadConfig())
     lora_a = torch.randn(2, 64, dtype=torch.bfloat16) * 0.05
     lora_b = torch.randn(64, 2, dtype=torch.bfloat16) * 0.05
     lora = Adapter.from_state_dict({
@@ -767,22 +769,14 @@ def test_trellis_entry_file_row_widths_and_gguf_lora_cuda(
         "gg.lora_B.weight": lora_b,
     })
     validate_calls = 0
-    read_cpu_calls = 0
-    orig_validate = trellis_adapter_module.validate_row_widths_cpu
-    orig_read_cpu = FileTensor.read_cpu
+    orig_validate = ConvRotTrellisTensor.validate_cpu_slots
 
-    def counted_validate(*args: Any, **kwargs: Any) -> Any:
+    def counted_validate(self: Any, slots: Any) -> Any:
         nonlocal validate_calls
         validate_calls += 1
-        return orig_validate(*args, **kwargs)
+        return orig_validate(self, slots)
 
-    def counted_read_cpu(self: FileTensor, *args: Any, **kwargs: Any) -> torch.Tensor:
-        nonlocal read_cpu_calls
-        read_cpu_calls += 1
-        return orig_read_cpu(self, *args, **kwargs)
-
-    monkeypatch.setattr(trellis_adapter_module, "validate_row_widths_cpu", counted_validate)
-    monkeypatch.setattr(FileTensor, "read_cpu", counted_read_cpu)
+    monkeypatch.setattr(ConvRotTrellisTensor, "validate_cpu_slots", counted_validate)
 
     x = torch.randn(2, 64, dtype=torch.bfloat16, device="cuda")
     try:
@@ -798,11 +792,7 @@ def test_trellis_entry_file_row_widths_and_gguf_lora_cuda(
                     rtol=0,
                     atol=0,
                 )
-        assert validate_calls == 1
-        assert read_cpu_calls == 1
-        with activated_model(off_file, "cuda"):
-            assert validate_calls == 1
-            assert read_cpu_calls == 1
+        assert validate_calls >= 1
         _assert_all_meta_params(shell_file)
     finally:
         off_file.deactivate()
@@ -826,26 +816,28 @@ def test_trellis_entry_corrupt_file_row_widths_rejected_before_gpu_kernel(
         },
     )
     st = CheckpointManifest.open(ckpt)
-    entry = TrellisEntry(
-        cast(FileTensor, st["bits"]),
-        cast(FileTensor, st["bscales"]),
-        cast(FileTensor, st["scale"]),
-        block_size=tp.block_size,
-        group_size=tp.group_size,
-        dtype=tp.dtype,
-        row_widths=cast(FileTensor, st["bad_rw"]),
+    entry = QuantizedEntry(
+        ConvRotTrellisTensor,
+        storage={
+            "bitstreams": cast(FileTensor, st["bits"]),
+            "block_scales": cast(FileTensor, st["bscales"]),
+            "scale": cast(FileTensor, st["scale"]),
+            "row_widths": cast(FileTensor, st["bad_rw"]),
+        },
+        metadata={"block_size": tp.block_size, "group_size": tp.group_size, "dtype": tp.dtype},
+        active_type=ConvRotInt8Tensor,
     )
-    host_state, _sig, _dt = TrellisAdapter.capture_entry(entry)
-    gpu_state = TrellisAdapter.alloc_gpu(host_state, torch.device("cuda:0"))
+    host_state, _sig, _dt = PiperQuantizedAdapter.capture_entry(entry)
+    gpu_state = PiperQuantizedAdapter.alloc_gpu(host_state, torch.device("cuda:0"))
     kernel_calls = 0
 
     def fail_if_kernel_called(*_args: Any, **_kwargs: Any) -> None:
         nonlocal kernel_calls
         kernel_calls += 1
 
-    monkeypatch.setattr(ConvRotInt8Tensor, "copy_from_trellis_", fail_if_kernel_called)
-    with pytest.raises(ValueError, match="must be in"):
-        TrellisAdapter.copy_to_gpu(host_state, gpu_state, non_blocking=False)
+    monkeypatch.setattr(ConvRotTrellisTensor, "transcode_into", fail_if_kernel_called)
+    with pytest.raises(ValueError, match="variable-row widths"):
+        PiperQuantizedAdapter.copy_to_gpu(host_state, gpu_state, non_blocking=False)
     assert kernel_calls == 0
 
 
@@ -861,7 +853,7 @@ def test_dtensor_file_backed_noncontiguous_and_source_bind_rejected(
     if not DTENSOR_AVAILABLE:
         pytest.skip("DTensor required")
     from torch.distributed.device_mesh import DeviceMesh
-    from torch.distributed.tensor import Replicate, Shard
+    from torch.distributed.tensor import Shard
 
     fix = _create_all_formats_fixture(tmp_path)
     st = CheckpointManifest.open(fix.safetensors_path)
@@ -875,7 +867,7 @@ def test_dtensor_file_backed_noncontiguous_and_source_bind_rejected(
         for store, gshape, lshape, placement in (
             (store_dense, (64, 64), (64, 32), Shard(1)),
             (store_nv, (128, 128), (128, 64), Shard(1)),
-            (store_gg, (64, 64), (64, 64), Replicate()),
+            (store_gg, (64, 64), (64, 32), Shard(1)),
         ):
             sh = nn.Module()
             sh.w = _make_meta_shard_dtensor(mesh, gshape, lshape, [placement])

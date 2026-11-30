@@ -1,82 +1,66 @@
-"""Tests for trellis-coded ConvRot INT8 offload."""
+"""Tests for transcoded ConvRotTrellisTensor -> ConvRotInt8Tensor offload via QuantizedEntry."""
 
 import pytest
 import torch
 import torch.nn.functional as F
+from piper_kernels.weights.convrot.int8 import ConvRotInt8Tensor
+from piper_kernels.weights.convrot.trellis import ConvRotTrellisTensor
 from torch import nn
 
 from piper_offload import (
     Adapter,
-    ModelOffloader,
     ModelStore,
     OffloadConfig,
-    TrellisParameter,
+    QuantizedEntry,
     merge_adapter,
 )
 from piper_offload.host_param import HostParam
 from piper_offload.lora import LoRATransform, ScaledLoRAFactor
-from piper_offload.tensor_adapter_registry import (
-    param_representation,
-    requires_activation,
-    select_adapter,
-)
-from piper_offload.trellis_adapter import TrellisAdapter
+from piper_offload.piper_quantized_adapter import PiperQuantizedAdapter
+from piper_offload.tensor_adapter_registry import param_representation
+from tests.conftest import resident_instance
+from tests.test_model_store import _write_safetensors
 
 CUDA = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA or ROCm required")
 ROWS = 64
 BLOCK_SIZE = 256
 GROUP_SIZE = 256
 
-VARIABLE_ROW_CUDA = CUDA
 
-
-def _supports_2bit_trellis() -> bool:
-    if not torch.cuda.is_available():
-        return False
-    try:
-        from piper_kernels.trellis import TrellisLayout
-
-        TrellisLayout(BLOCK_SIZE, 2 * BLOCK_SIZE)
-    except (ImportError, ValueError):
-        return False
-    return True
-
-
-TWO_BIT_VARIABLE_ROW_CUDA = pytest.mark.skipif(
-    not _supports_2bit_trellis(),
-    reason="CUDA/ROCm and piper-kernels 2-bit trellis support required",
-)
-
-
-def _weight(
+def _trellis_entry(
     seed: int,
     *,
     blocks: int = 1,
-    num_bytes: int = 143,
+    num_bytes: int = 148,
     act_scale: float | None = None,
     block_size: int = BLOCK_SIZE,
     group_size: int = GROUP_SIZE,
     rows: int = ROWS,
-) -> TrellisParameter:
-    """Arbitrary trellis storage: every bit pattern is a valid walk."""
+    active_type: type[torch.Tensor] | None = ConvRotInt8Tensor,
+) -> QuantizedEntry:
+    """Build a uniform ConvRotTrellisTensor QuantizedEntry (Trellis v3)."""
     generator = torch.Generator().manual_seed(seed)
     bitstreams = torch.randint(
         0, 256, (rows, blocks, num_bytes), dtype=torch.uint8, generator=generator
     )
-    # E4M3 codes 0x20-0x3F are finite scales from 0.125 to 1.875.
-    codes = torch.randint(0x20, 0x40, (rows, blocks), dtype=torch.uint8, generator=generator)
+    codes = torch.randint(0x20, 0x80, (rows, blocks), dtype=torch.uint8, generator=generator)
     scale = torch.rand(rows, 1, generator=generator) * 1e-3 + 1e-4
-    return TrellisParameter(
-        bitstreams,
-        codes.view(torch.float8_e4m3fn),
-        scale,
-        block_size=block_size,
-        group_size=group_size,
-        act_per_tensor_scale=None if act_scale is None else torch.tensor(act_scale),
+    storage: dict[str, torch.Tensor] = {
+        "bitstreams": bitstreams,
+        "block_scales": codes,
+        "scale": scale,
+    }
+    if act_scale is not None:
+        storage["act_per_tensor_scale"] = torch.tensor(act_scale, dtype=torch.float32)
+    return QuantizedEntry(
+        ConvRotTrellisTensor,
+        storage=storage,
+        metadata={"block_size": block_size, "group_size": group_size, "dtype": torch.bfloat16},
+        active_type=active_type,
     )
 
 
-def _variable_row_weight(
+def _variable_row_entry(
     seed: int,
     *,
     blocks: int = 1,
@@ -85,515 +69,215 @@ def _variable_row_weight(
     extra_bytes: int = 0,
     block_size: int = BLOCK_SIZE,
     group_size: int = GROUP_SIZE,
-) -> TrellisParameter:
-    """Arbitrary variable-row trellis storage: every bit pattern is a valid walk."""
+    active_type: type[torch.Tensor] | None = ConvRotInt8Tensor,
+) -> QuantizedEntry:
+    """Build a variable-row ConvRotTrellisTensor QuantizedEntry (Trellis v3)."""
     generator = torch.Generator().manual_seed(seed)
     resolved_widths = (
-        [128] * (ROWS // 2) + [160] * (ROWS - ROWS // 2) if widths is None else widths
+        [132] * (ROWS // 2) + [164] * (ROWS - ROWS // 2) if widths is None else widths
     )
     row_widths = torch.tensor(resolved_widths, dtype=torch.uint8)
     rows = len(resolved_widths)
     total_bytes = int(row_widths.sum(dtype=torch.int64).item()) * blocks + extra_bytes
     bitstreams = torch.randint(0, 256, (total_bytes,), dtype=torch.uint8, generator=generator)
-    codes = torch.randint(0x20, 0x40, (rows, blocks), dtype=torch.uint8, generator=generator)
+    codes = torch.randint(0x20, 0x80, (rows, blocks), dtype=torch.uint8, generator=generator)
     scale = torch.rand(rows, 1, generator=generator) * 1e-3 + 1e-4
-    return TrellisParameter(
-        bitstreams,
-        codes.view(torch.float8_e4m3fn),
-        scale,
-        block_size=block_size,
-        group_size=group_size,
-        act_per_tensor_scale=None if act_scale is None else torch.tensor(act_scale),
-        row_widths=row_widths,
+    storage: dict[str, torch.Tensor] = {
+        "bitstreams": bitstreams,
+        "block_scales": codes,
+        "scale": scale,
+        "row_widths": row_widths,
+    }
+    if act_scale is not None:
+        storage["act_per_tensor_scale"] = torch.tensor(act_scale, dtype=torch.float32)
+    return QuantizedEntry(
+        ConvRotTrellisTensor,
+        storage=storage,
+        metadata={"block_size": block_size, "group_size": group_size, "dtype": torch.bfloat16},
+        active_type=active_type,
     )
 
 
-def _decode(weight: TrellisParameter) -> torch.Tensor:
-    from piper_kernels.weights.convrot.int8 import ConvRotInt8Tensor
-
-    if weight.row_widths is None:
-        return ConvRotInt8Tensor.from_trellis(
-            weight.bitstreams.cuda(),
-            weight.block_scales.cuda(),
-            weight.scale.cuda(),
-            block_size=weight.block_size,
-            group_size=weight.group_size,
-        )
-    return ConvRotInt8Tensor.from_trellis(
-        weight.bitstreams.cuda(),
-        weight.block_scales.cuda(),
-        weight.scale.cuda(),
-        block_size=weight.block_size,
-        group_size=weight.group_size,
-        row_widths=weight.row_widths.cuda(),
+def _decode(entry: QuantizedEntry) -> ConvRotInt8Tensor:
+    weight = entry.read_cpu()
+    assert isinstance(weight, ConvRotTrellisTensor)
+    tensors, metadata = weight.as_storage()
+    cuda_weight = ConvRotTrellisTensor.from_storage(
+        {name: t.cuda() for name, t in tensors.items()},
+        metadata,
     )
+    target = cuda_weight.empty_active(ConvRotInt8Tensor, device="cuda")
+    cuda_weight.transcode_into(target)
+    return target
 
 
-class TestTrellisSource:
-    def test_parameter_presents_the_logical_weight(self) -> None:
-        weight = _weight(0, blocks=2)
+class TestTrellisTranscodeSource:
+    def test_entry_presents_logical_weight_and_transcoded_target_layout(self) -> None:
+        entry = _trellis_entry(0, blocks=2, act_scale=0.05)
+        assert entry.shape == (ROWS, 2 * BLOCK_SIZE)
+        assert entry.resolved_active_type is ConvRotInt8Tensor
+        assert entry.nbytes == ROWS * 2 * 148 + ROWS * 2 + ROWS * 4 + 4
 
-        assert weight.shape == (ROWS, 2 * BLOCK_SIZE)
-        assert weight.dtype is torch.bfloat16
-        assert weight.row_widths is None
-        assert weight.storage_tensors() == (weight.bitstreams, weight.block_scales, weight.scale)
-        assert "block_size=256" in repr(weight)
-        assert "bytes_per_block=143" in repr(weight)
-        assert requires_activation(weight)
-        assert isinstance(select_adapter(weight), TrellisAdapter)
+        host = HostParam.from_entry(entry)
+        assert host.logical_shape == (ROWS, 2 * BLOCK_SIZE)
+        assert host.compute_dtype is torch.bfloat16
+        assert host.cache_bytes == entry.nbytes
+        assert host.gpu_target_bytes == ROWS * (2 * BLOCK_SIZE) + ROWS * 4 + 4
 
-    def test_variable_row_parameter_presents_logical_weight(self) -> None:
-        weight = _variable_row_weight(0, blocks=2)
-        with_act_scale = _variable_row_weight(0, blocks=2, act_scale=0.05)
-
-        assert weight.shape == (ROWS, 2 * BLOCK_SIZE)
-        assert weight.dtype is torch.bfloat16
-        assert weight.row_widths is not None
-        assert weight.storage_tensors() == (
-            weight.bitstreams,
-            weight.block_scales,
-            weight.scale,
-            weight.row_widths,
+    def test_entry_equality_and_model_store_distinguish_active_type(self) -> None:
+        storage = _trellis_entry(1).storage
+        meta = {"block_size": BLOCK_SIZE, "group_size": GROUP_SIZE, "dtype": torch.bfloat16}
+        direct = QuantizedEntry(ConvRotTrellisTensor, storage=storage, metadata=meta)
+        transcoded = QuantizedEntry(
+            ConvRotTrellisTensor,
+            storage=storage,
+            metadata=meta,
+            active_type=ConvRotInt8Tensor,
         )
-        assert with_act_scale.storage_tensors() == (
-            with_act_scale.bitstreams,
-            with_act_scale.block_scales,
-            with_act_scale.scale,
-            with_act_scale.row_widths,
-            with_act_scale.act_per_tensor_scale,
-        )
-        assert "variable_rows=True" in repr(weight)
-        assert f"total_bytes={weight.bitstreams.numel()}" in repr(weight)
-        assert requires_activation(weight)
-        assert isinstance(select_adapter(weight), TrellisAdapter)
+        assert direct.resolved_active_type is ConvRotTrellisTensor
+        assert transcoded.resolved_active_type is ConvRotInt8Tensor
+        assert direct != transcoded
 
-    @pytest.mark.parametrize(
-        ("variable_rows", "act_scale"),
-        [(False, 0.05), (True, None), (True, 0.05)],
-    )
-    def test_detach_shares_and_clone_copies_storage(
-        self, variable_rows: bool, act_scale: float | None
-    ) -> None:
-        weight = (
-            _variable_row_weight(1, act_scale=act_scale)
-            if variable_rows
-            else _weight(1, act_scale=act_scale)
-        )
-
-        detached, cloned = weight.detach(), weight.clone()
-
-        for copy, shares in ((detached, True), (cloned, False)):
-            assert isinstance(copy, TrellisParameter)
-            assert copy.shape == weight.shape
-            assert (copy.row_widths is not None) is variable_rows
-            assert (copy.act_per_tensor_scale is not None) is (act_scale is not None)
-            for a, b in zip(copy.storage_tensors(), weight.storage_tensors(), strict=True):
-                assert (a.data_ptr() == b.data_ptr()) is shares
-                assert torch.equal(a.reshape(-1).view(torch.uint8), b.reshape(-1).view(torch.uint8))
-
-        with pytest.raises(ValueError, match="storage tensors"):
-            weight.rebuild(weight.storage_tensors()[:-1])
-
-    def test_other_operations_require_split_storage_or_activation(self) -> None:
-        with pytest.raises(NotImplementedError, match="split checkpoint storage"):
-            _weight(2)[:8]
-
-    @pytest.mark.parametrize("bad_block_size", [0, 8, 512])
-    def test_parameter_rejects_out_of_range_block_size(self, bad_block_size: int) -> None:
-        weight = _weight(3)
-        with pytest.raises(ValueError, match="block_size"):
-            TrellisParameter(
-                weight.bitstreams,
-                weight.block_scales,
-                weight.scale,
-                block_size=bad_block_size,
-                group_size=GROUP_SIZE,
-            )
-
-    def test_parameter_rejects_bool_block_size(self) -> None:
-        weight = _weight(3)
-        with pytest.raises(TypeError, match="block_size"):
-            TrellisParameter(
-                weight.bitstreams,
-                weight.block_scales,
-                weight.scale,
-                block_size=True,
-                group_size=GROUP_SIZE,
-            )
-
-    def test_parameter_accepts_supports_index_block_size(self) -> None:
-        class _Index:
-            def __index__(self) -> int:
-                return BLOCK_SIZE
-
-        weight = _weight(3)
-        wrapped = TrellisParameter(
-            weight.bitstreams,
-            weight.block_scales,
-            weight.scale,
-            block_size=_Index(),  # type: ignore[arg-type]
-            group_size=GROUP_SIZE,
-        )
-        assert wrapped.block_size == BLOCK_SIZE
-        assert type(wrapped.block_size) is int
-
-    @pytest.mark.parametrize(
-        ("change", "message"),
-        [
-            ({"bitstreams": torch.zeros(ROWS, 1, 143)}, "uint8"),
-            ({"bitstreams": torch.zeros((ROWS, 0, 143), dtype=torch.uint8)}, "at least one block"),
-            ({"block_scales": torch.zeros(ROWS, 2, dtype=torch.float8_e4m3fn)}, "block_scales"),
-            ({"scale": torch.zeros(ROWS)}, "scale must be float32"),
-            ({"act_per_tensor_scale": torch.tensor(1, dtype=torch.int32)}, "strided float32 scalar"),
-            ({"act_per_tensor_scale": torch.ones(1, dtype=torch.float32)}, "strided float32 scalar"),
-            ({"scale": torch.zeros((ROWS, 1), dtype=torch.float32, device="meta")}, "mix meta"),
-        ],
-    )
-    def test_parameter_rejects_inconsistent_storage(
-        self, change: dict[str, torch.Tensor], message: str
-    ) -> None:
-        weight = _weight(3)
-        tensors = {
-            "bitstreams": weight.bitstreams,
-            "block_scales": weight.block_scales,
-            "scale": weight.scale,
-        } | change
-
-        with pytest.raises(ValueError, match=message):
-            TrellisParameter(**tensors, block_size=BLOCK_SIZE, group_size=GROUP_SIZE)
-
-    def test_parameter_rejects_sparse_storage(self) -> None:
-        weight = _weight(3)
-        sparse = torch.zeros(ROWS * 128, dtype=torch.uint8).to_sparse()
-        with pytest.raises(ValueError, match="strided layout"):
-            TrellisParameter(
-                sparse,
-                weight.block_scales,
-                weight.scale,
-                block_size=BLOCK_SIZE,
-                group_size=GROUP_SIZE,
-                row_widths=torch.full((ROWS,), 128, dtype=torch.uint8),
-            )
-
-    @pytest.mark.parametrize(
-        ("change", "message"),
-        [
-            (
-                {"bitstreams": torch.zeros((ROWS, 1), dtype=torch.uint8)},
-                "1-D uint8",
-            ),
-            (
-                {"bitstreams": torch.zeros(ROWS * 128, dtype=torch.int8)},
-                "1-D uint8",
-            ),
-            (
-                {"block_scales": torch.zeros(ROWS, dtype=torch.float8_e4m3fn)},
-                "2-D float8_e4m3fn",
-            ),
-            (
-                {"block_scales": torch.zeros((ROWS, 0), dtype=torch.float8_e4m3fn)},
-                "at least one block",
-            ),
-            (
-                {"block_scales": torch.zeros((ROWS, 1), dtype=torch.float32)},
-                "2-D float8_e4m3fn",
-            ),
-            (
-                {"row_widths": torch.full((ROWS,), 128, dtype=torch.int16)},
-                "row_widths must be uint8",
-            ),
-            (
-                {"row_widths": torch.full((ROWS - 1,), 128, dtype=torch.uint8)},
-                "row_widths must be uint8",
-            ),
-            (
-                {"row_widths": torch.empty((ROWS,), dtype=torch.uint8, device="meta")},
-                "mix meta",
-            ),
-            (
-                {"row_widths": torch.tensor([63] + [128] * (ROWS - 1), dtype=torch.uint8)},
-                r"must be in \[64, 192\]",
-            ),
-            (
-                {"row_widths": torch.tensor([193] + [128] * (ROWS - 1), dtype=torch.uint8)},
-                r"must be in \[64, 192\]",
-            ),
-            (
-                {"bitstreams": torch.zeros(32 * (128 + 160) - 1, dtype=torch.uint8)},
-                "is smaller than row_widths sum",
-            ),
-        ],
-    )
-    def test_variable_row_parameter_rejects_invalid_storage(
-        self, change: dict[str, torch.Tensor], message: str
-    ) -> None:
-        weight = _variable_row_weight(3)
-        assert weight.row_widths is not None
-        tensors = {
-            "bitstreams": weight.bitstreams,
-            "block_scales": weight.block_scales,
-            "scale": weight.scale,
-            "row_widths": weight.row_widths,
-        } | change
-
-        with pytest.raises(ValueError, match=message):
-            TrellisParameter(**tensors, block_size=BLOCK_SIZE, group_size=GROUP_SIZE)
-
-    def test_variable_row_accepts_two_bit_floor_across_block_sizes(self) -> None:
-        w256 = _variable_row_weight(2, widths=[64] * (ROWS // 2) + [192] * (ROWS - ROWS // 2))
-        assert w256.row_widths is not None
-        assert int(w256.row_widths.min().item()) == 64
-
-        w16 = _variable_row_weight(
-            20,
-            widths=[4] * (ROWS // 2) + [12] * (ROWS - ROWS // 2),
-            block_size=16,
-            group_size=16,
-        )
-        assert w16.row_widths is not None
-        assert int(w16.row_widths.min().item()) == 4
-
-        with pytest.raises(ValueError, match=r"must be in \[4, 12\]"):
-            _variable_row_weight(
-                21,
-                widths=[3] + [4] * (ROWS - 1),
-                block_size=16,
-                group_size=16,
-            )
-
-    def test_variable_row_accepts_padded_bitstreams(self) -> None:
-        padded = _variable_row_weight(3, extra_bytes=7)
-        assert padded.shape == (ROWS, BLOCK_SIZE)
-        assert padded.bitstreams.numel() == 32 * (128 + 160) + 7
-
-    def test_variable_row_empty_rows_handled_without_content_crash(self) -> None:
-        valid = TrellisParameter(
-            torch.zeros(0, dtype=torch.uint8),
-            torch.zeros((0, 1), dtype=torch.float8_e4m3fn),
-            torch.zeros((0, 1), dtype=torch.float32),
-            block_size=BLOCK_SIZE,
-            group_size=GROUP_SIZE,
-            row_widths=torch.zeros((0,), dtype=torch.uint8),
-        )
-        assert valid.shape == (0, BLOCK_SIZE)
-        padded = TrellisParameter(
-            torch.zeros(1, dtype=torch.uint8),
-            torch.zeros((0, 1), dtype=torch.float8_e4m3fn),
-            torch.zeros((0, 1), dtype=torch.float32),
-            block_size=BLOCK_SIZE,
-            group_size=GROUP_SIZE,
-            row_widths=torch.zeros((0,), dtype=torch.uint8),
-        )
-        assert padded.shape == (0, BLOCK_SIZE)
-
-    def test_cpu_param_and_detach_skip_row_width_rescan(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        import piper_offload.trellis_parameter as tp
-
-        weight = _variable_row_weight(4)
-        state = TrellisAdapter.capture_host(weight)
-
-        def _fail(*args: object, **kwargs: object) -> None:
-            raise AssertionError("unexpected row_widths validation")
-
-        monkeypatch.setattr(tp, "validate_row_widths_cpu", _fail)
-        rebuilt = TrellisAdapter.cpu_param(state)
-        detached = weight.detach()
-        assert isinstance(rebuilt, TrellisParameter)
-        assert isinstance(detached, TrellisParameter)
-
-        with pytest.raises(AssertionError, match="unexpected row_widths"):
-            weight.rebuild(weight.storage_tensors())
-
-    def test_model_store_distinguishes_negated_row_widths_sharing_storage(self) -> None:
-        class _Pair(nn.Module):
-            def __init__(self, first: TrellisParameter, second: TrellisParameter) -> None:
-                super().__init__()
-                self.first = nn.Linear(BLOCK_SIZE, 2, bias=False)
-                self.first.weight = first
-                self.second = nn.Linear(BLOCK_SIZE, 2, bias=False)
-                self.second.weight = second
-
-        # (-112) mod 256 == 144 and (-144) mod 256 == 112: lazy unsigned negation flips the rows.
-        base_widths = torch.tensor([112, 144], dtype=torch.uint8)
-        neg_widths = base_widths.neg()
-        assert torch.equal(neg_widths, torch.tensor([144, 112], dtype=torch.uint8))
-
-        bitstreams = torch.arange(256, dtype=torch.uint8)
-        block_scales = torch.full((2, 1), 0x3C, dtype=torch.uint8).view(torch.float8_e4m3fn)
-        scale = torch.ones((2, 1), dtype=torch.float32)
-
-        first = TrellisParameter(
-            bitstreams, block_scales, scale, block_size=BLOCK_SIZE, group_size=GROUP_SIZE,
-            row_widths=base_widths,
-        )
-        second = TrellisParameter(
-            bitstreams, block_scales, scale, block_size=BLOCK_SIZE, group_size=GROUP_SIZE,
-            row_widths=neg_widths,
-        )
-        proto = _Pair(first, second)
-        store = ModelStore.from_module(proto)
-
+        # ModelStore.from_entries must not coalesce distinct active_types over identical storage.
         shell = nn.Module()
-        shell.first = nn.Linear(BLOCK_SIZE, 2, bias=False, device="meta")
-        shell.second = nn.Linear(BLOCK_SIZE, 2, bias=False, device="meta")
+        shell.a = nn.Linear(BLOCK_SIZE, ROWS, bias=False, device="meta")
+        shell.b = nn.Linear(BLOCK_SIZE, ROWS, bias=False, device="meta")
         shell.requires_grad_(False)
-        store.bind(shell)
+        store = ModelStore.from_entries({"a.weight": direct, "b.weight": transcoded})
+        inst = resident_instance(store.bind(shell))
+        assert inst.params["a.weight"] is not inst.params["b.weight"]
+        assert inst.params["a.weight"].gpu_target_bytes != inst.params["b.weight"].gpu_target_bytes
 
-        assert shell.first.weight.row_widths is not None
-        assert shell.second.weight.row_widths is not None
-        assert torch.equal(shell.first.weight.row_widths, torch.tensor([112, 144], dtype=torch.uint8))
-        assert torch.equal(shell.second.weight.row_widths, torch.tensor([144, 112], dtype=torch.uint8))
+    def test_transcoded_target_layout_matches_across_rates_block_sizes_and_variable_rows(self) -> None:
+        uniform = HostParam.from_entry(_trellis_entry(5, num_bytes=148))
+        other_rate = HostParam.from_entry(_trellis_entry(5, num_bytes=116))
+        other_block_size = HostParam.from_entry(_trellis_entry(5, blocks=2, block_size=128, num_bytes=76))
+        variable = HostParam.from_entry(_variable_row_entry(5))
+        other_group_size = HostParam.from_entry(_trellis_entry(5, group_size=64))
+        with_act_scale = HostParam.from_entry(_trellis_entry(5, act_scale=0.1))
 
-    def test_meta_variable_row_parameter_skips_content_readback(self) -> None:
-        weight = TrellisParameter(
-            torch.empty(128, dtype=torch.uint8, device="meta"),
-            torch.empty((ROWS, 1), dtype=torch.float8_e4m3fn, device="meta"),
-            torch.empty((ROWS, 1), dtype=torch.float32, device="meta"),
-            block_size=BLOCK_SIZE,
-            group_size=GROUP_SIZE,
-            row_widths=torch.empty((ROWS,), dtype=torch.uint8, device="meta"),
-        )
-        assert weight.is_meta
-        assert weight.shape == (ROWS, BLOCK_SIZE)
-        with pytest.raises(ValueError, match="physical storage"):
-            TrellisAdapter.capture_host(weight)
+        assert uniform.target_layout == other_rate.target_layout
+        assert uniform.target_layout == other_block_size.target_layout
+        assert uniform.target_layout == variable.target_layout
+        assert uniform.target_layout != other_group_size.target_layout
+        assert uniform.target_layout != with_act_scale.target_layout
 
-    def test_adapter_captures_packed_storage(self) -> None:
-        weight = _weight(4, act_scale=0.05)
+    def test_slice_rows_uniform_and_variable_row_preserves_active_type_and_act_scale(self) -> None:
+        uniform = _trellis_entry(6, blocks=2, num_bytes=148, act_scale=0.2)
+        u_slice = uniform.slice_rows(16, 48)
+        assert u_slice.shape == (32, 2 * BLOCK_SIZE)
+        assert u_slice.resolved_active_type is ConvRotInt8Tensor
+        assert "act_per_tensor_scale" in u_slice.storage
+        u_loaded = u_slice.read_cpu()
+        assert isinstance(u_loaded, ConvRotTrellisTensor)
+        assert u_loaded.shape == (32, 2 * BLOCK_SIZE)
+        assert u_loaded.act_per_tensor_scale is not None
+        assert float(u_loaded.act_per_tensor_scale) == pytest.approx(0.2)
 
-        state = TrellisAdapter.capture_host(weight)
+        variable = _variable_row_entry(7, blocks=2, act_scale=0.3)
+        v_slice = variable.slice_rows(16, 48)
+        assert v_slice.shape == (32, 2 * BLOCK_SIZE)
+        assert v_slice.resolved_active_type is ConvRotInt8Tensor
+        v_loaded = v_slice.read_cpu()
+        assert isinstance(v_loaded, ConvRotTrellisTensor)
+        assert v_loaded.row_widths is not None
+        assert v_loaded.row_widths.shape == (32,)
+        assert torch.equal(v_loaded.row_widths, torch.tensor([132] * 16 + [164] * 16, dtype=torch.uint8))
 
-        captured = TrellisAdapter.storage_tensors(state)
-        assert [t.data_ptr() for t in captured] == [t.data_ptr() for t in weight.storage_tensors()]
-        # Bitstreams, FP8 block scales, FP32 row scales, then the FP32 activation scale.
-        assert TrellisAdapter.cache_bytes(state) == ROWS * (143 + 1 + 4) + 4
-        first, second = TrellisAdapter.cpu_param(state), TrellisAdapter.cpu_param(state)
-        assert isinstance(first, TrellisParameter)
-        assert first is not second
-        assert [t.data_ptr() for t in first.storage_tensors()] == [t.data_ptr() for t in captured]
-        assert TrellisAdapter.logical_shape(weight) == (ROWS, BLOCK_SIZE)
-        assert TrellisAdapter.compute_dtype(weight) is torch.bfloat16
+    def test_upfront_rejects_corrupt_ram_row_widths(self) -> None:
+        bad_widths = torch.tensor([60] + [132] * (ROWS - 1), dtype=torch.uint8)
+        with pytest.raises(ValueError, match="variable-row widths"):
+            QuantizedEntry(
+                ConvRotTrellisTensor,
+                storage={
+                    "bitstreams": torch.zeros(ROWS * 132, dtype=torch.uint8),
+                    "block_scales": torch.full((ROWS, 1), 0x40, dtype=torch.uint8),
+                    "scale": torch.ones((ROWS, 1), dtype=torch.float32),
+                    "row_widths": bad_widths,
+                },
+                metadata={"block_size": BLOCK_SIZE, "group_size": GROUP_SIZE, "dtype": torch.bfloat16},
+                active_type=ConvRotInt8Tensor,
+            )
 
-    def test_variable_row_adapter_captures_packed_storage(self) -> None:
-        weight = _variable_row_weight(4, blocks=2, act_scale=0.05)
+    def test_cpu_activation_rejected_before_shell_mutation(self) -> None:
+        entry = _trellis_entry(8)
+        model = nn.Linear(BLOCK_SIZE, ROWS, bias=False, device="meta").requires_grad_(False)
+        store = ModelStore.from_entries({"weight": entry})
+        offloader = store.bind(model)
 
-        state = TrellisAdapter.capture_host(weight)
+        with pytest.raises(ValueError, match="requires CUDA activation"):
+            offloader.activate("cpu")
 
-        captured = TrellisAdapter.storage_tensors(state)
-        assert len(captured) == 5
-        assert [t.data_ptr() for t in captured] == [t.data_ptr() for t in weight.storage_tensors()]
-        # Bitstreams, FP8 block scales, FP32 row scales, uint8 row widths, then FP32 act scale.
-        assert (
-            TrellisAdapter.cache_bytes(state)
-            == weight.bitstreams.nbytes + ROWS * 2 + ROWS * 4 + ROWS + 4
-        )
-        first, second = TrellisAdapter.cpu_param(state), TrellisAdapter.cpu_param(state)
-        assert isinstance(first, TrellisParameter)
-        assert first is not second
-        assert [t.data_ptr() for t in first.storage_tensors()] == [t.data_ptr() for t in captured]
-        assert TrellisAdapter.logical_shape(weight) == (ROWS, 2 * BLOCK_SIZE)
-        assert TrellisAdapter.compute_dtype(weight) is torch.bfloat16
-
-    def test_tensor_id_and_layout_follow_storage_and_target(self) -> None:
-        weight = _weight(5)
-        other_rate = _weight(5, num_bytes=111)
-        other_block_size = _weight(5, blocks=2, block_size=128, num_bytes=72)
-        other_group_size = _weight(5, group_size=128)
-        with_act_scale = _weight(5, act_scale=0.1)
-
-        assert TrellisAdapter.tensor_id(weight) == TrellisAdapter.tensor_id(weight.detach())
-        assert TrellisAdapter.tensor_id(weight) != TrellisAdapter.tensor_id(weight.clone())
-        assert TrellisAdapter.tensor_id(weight) != TrellisAdapter.tensor_id(other_rate)
-        assert TrellisAdapter.layout_signature(weight) == TrellisAdapter.layout_signature(
-            weight.clone()
-        )
-        assert TrellisAdapter.layout_signature(weight) == TrellisAdapter.layout_signature(
-            other_rate
-        )
-        assert TrellisAdapter.layout_signature(weight) == TrellisAdapter.layout_signature(
-            other_block_size
-        )
-        assert TrellisAdapter.layout_signature(weight) != TrellisAdapter.layout_signature(
-            other_group_size
-        )
-        assert TrellisAdapter.layout_signature(weight) != TrellisAdapter.layout_signature(
-            with_act_scale
-        )
-
-    def test_variable_row_tensor_id_and_layout_signature(self) -> None:
-        first = _variable_row_weight(5, widths=[128] * 32 + [160] * 32)
-        permuted = _variable_row_weight(6, widths=[160] * 32 + [128] * 32)
-        other_total = _variable_row_weight(7, widths=[112] * 32 + [144] * 32)
-        uniform_equal = _weight(8, num_bytes=144)
-
-        assert first.bitstreams.numel() == permuted.bitstreams.numel() == uniform_equal.bitstreams.numel()
-        assert TrellisAdapter.tensor_id(first) == TrellisAdapter.tensor_id(first.detach())
-        assert TrellisAdapter.tensor_id(first) != TrellisAdapter.tensor_id(first.clone())
-        assert TrellisAdapter.tensor_id(first) != TrellisAdapter.tensor_id(permuted)
-        assert TrellisAdapter.tensor_id(first) != TrellisAdapter.tensor_id(uniform_equal)
-        assert TrellisAdapter.layout_signature(first) == TrellisAdapter.layout_signature(permuted)
-        assert TrellisAdapter.layout_signature(first) == TrellisAdapter.layout_signature(other_total)
-        assert TrellisAdapter.layout_signature(first) == TrellisAdapter.layout_signature(
-            uniform_equal
-        )
-
-    def test_rejects_permanent_merge(self) -> None:
+    def test_rejects_permanent_merge_for_direct_and_transcoded_trellis(self) -> None:
+        weight = _trellis_entry(9).read_cpu()
         model = nn.Sequential(nn.Linear(BLOCK_SIZE, ROWS, bias=False))
-        model[0].weight = _weight(6)
+        model[0].weight = nn.Parameter(weight, requires_grad=False)
         adapter = Adapter.from_state_dict(
             {
                 "0.lora_A.weight": torch.randn(4, BLOCK_SIZE),
                 "0.lora_B.weight": torch.randn(ROWS, 4),
             }
         )
-
-        with pytest.raises(ValueError, match="Permanent updates to trellis-coded"):
+        with pytest.raises(ValueError, match="does not support"):
             merge_adapter(model, [(adapter, 1.0)])
 
-    def test_model_store_bind_accepts_differing_rates_and_rejects_target_mismatches(
-        self,
-    ) -> None:
-        def _shell_with_weight(w: TrellisParameter) -> nn.Linear:
-            mod = nn.Linear(BLOCK_SIZE, ROWS, bias=False, device="meta")
-            mod.weight = w
-            return mod.requires_grad_(False)
+        # Transcoded entry as a scaled ParameterValue is also rejected for permanent merge.
+        meta_model = nn.Linear(BLOCK_SIZE, ROWS, bias=False, device="meta").requires_grad_(False)
+        scaled_adapter = Adapter.from_state_dict(
+            {"weight": _trellis_entry(9)},
+            scale_parameter_values=True,
+        )
+        with pytest.raises(ValueError, match="Permanent updates to transcoded ConvRotTrellisTensor"):
+            merge_adapter(meta_model, [(scaled_adapter, 0.5)])
+        assert meta_model.weight.is_meta
 
-        base = _weight(18, num_bytes=143)
-        store = ModelStore.from_module(_shell_with_weight(base))
+    def test_model_store_bind_accepts_differing_rates_and_rejects_target_mismatches(self) -> None:
+        base = _trellis_entry(18, num_bytes=148)
+        store = ModelStore.from_entries({"weight": base})
 
-        # Differing uniform bitrate and variable-row shells share the same target layout.
-        diff_rate = _shell_with_weight(_weight(19, num_bytes=111))
-        store.bind(diff_rate)
-        assert torch.equal(diff_rate.weight.bitstreams, base.bitstreams)
+        # Plain meta skeleton and matching ConvRotInt8Tensor shell bind cleanly.
+        meta_shell = nn.Linear(BLOCK_SIZE, ROWS, bias=False, device="meta").requires_grad_(False)
+        store.bind(meta_shell)
+        assert isinstance(param_representation(meta_shell.weight), ConvRotTrellisTensor)
 
-        diff_var = _shell_with_weight(_variable_row_weight(20))
-        store.bind(diff_var)
-        assert diff_var.weight.row_widths is None
-        assert torch.equal(diff_var.weight.bitstreams, base.bitstreams)
+        int8_shell = nn.Linear(BLOCK_SIZE, ROWS, bias=False).requires_grad_(False)
+        int8_shell.weight = nn.Parameter(
+            ConvRotInt8Tensor.from_quantized(
+                torch.zeros((ROWS, BLOCK_SIZE), dtype=torch.int8),
+                torch.ones((ROWS, 1), dtype=torch.float32),
+                group_size=GROUP_SIZE,
+            ),
+            requires_grad=False,
+        )
+        store.bind(int8_shell)
+        assert isinstance(param_representation(int8_shell.weight), ConvRotTrellisTensor)
 
-        # Differing target layout metadata still rejects bind.
+        # Differing target layout metadata rejects bind.
+        bad_group_shell = nn.Linear(BLOCK_SIZE, ROWS, bias=False).requires_grad_(False)
+        bad_group_shell.weight = nn.Parameter(
+            ConvRotInt8Tensor.from_quantized(
+                torch.zeros((ROWS, BLOCK_SIZE), dtype=torch.int8),
+                torch.ones((ROWS, 1), dtype=torch.float32),
+                group_size=64,
+            ),
+            requires_grad=False,
+        )
         with pytest.raises(ValueError, match="layout mismatch"):
-            store.bind(_shell_with_weight(_weight(21, group_size=128)))
-        with pytest.raises(ValueError, match="layout mismatch"):
-            store.bind(_shell_with_weight(_weight(22, act_scale=0.1)))
+            store.bind(bad_group_shell)
 
 
 class TestTrellisActivation:
     @CUDA
     def test_activation_decodes_into_convrot_int8(self) -> None:
-        from piper_kernels.weights.convrot.int8 import ConvRotInt8Tensor
-
-        weight = _weight(7)
-        model = nn.Linear(BLOCK_SIZE, ROWS, bias=False)
-        model.weight = weight
-        offloader = ModelOffloader.from_module(model)
+        entry = _trellis_entry(7)
+        model = nn.Linear(BLOCK_SIZE, ROWS, bias=False, device="meta").requires_grad_(False)
+        store = ModelStore.from_entries({"weight": entry})
+        offloader = store.bind(model)
 
         offloader.activate("cuda")
         try:
             actual = param_representation(model.weight)
-            expected = _decode(weight)
+            expected = _decode(entry)
             assert isinstance(actual, ConvRotInt8Tensor)
             assert actual.group_size == GROUP_SIZE
             assert torch.equal(actual.qdata, expected.qdata)
@@ -601,20 +285,20 @@ class TestTrellisActivation:
         finally:
             offloader.deactivate()
 
-        assert isinstance(model.weight, TrellisParameter)
+        assert isinstance(param_representation(model.weight), ConvRotTrellisTensor)
 
     @CUDA
     def test_refill_reuses_the_target_and_carries_the_activation_scale(self) -> None:
-        first = _weight(8, num_bytes=143, act_scale=0.05)
-        second = _weight(9, num_bytes=111, act_scale=0.25)
-        backing = HostParam(first)
+        first = _trellis_entry(8, num_bytes=148, act_scale=0.05)
+        second = _trellis_entry(9, num_bytes=116, act_scale=0.25)
+        backing = HostParam.from_entry(first)
         state = backing.allocate_gpu_storage(torch.device("cuda"))
         assert not hasattr(state, "staging")
         actual = param_representation(backing.make_gpu_param(state))
         backing.copy_to_gpu(state)
         qdata_pointer = actual.qdata.data_ptr()
 
-        HostParam(second).copy_to_gpu(state)
+        HostParam.from_entry(second).copy_to_gpu(state)
         torch.cuda.synchronize()
 
         expected = _decode(second)
@@ -625,15 +309,15 @@ class TestTrellisActivation:
 
     @CUDA
     def test_refill_reuses_target_across_different_block_sizes(self) -> None:
-        first = _weight(30, blocks=1, block_size=256, num_bytes=143)
-        second = _weight(31, blocks=2, block_size=128, num_bytes=72)
-        backing = HostParam(first)
+        first = _trellis_entry(30, blocks=1, block_size=256, num_bytes=148)
+        second = _trellis_entry(31, blocks=2, block_size=128, num_bytes=76)
+        backing = HostParam.from_entry(first)
         state = backing.allocate_gpu_storage(torch.device("cuda"))
         actual = param_representation(backing.make_gpu_param(state))
         backing.copy_to_gpu(state)
         qdata_pointer = actual.qdata.data_ptr()
 
-        HostParam(second).copy_to_gpu(state)
+        HostParam.from_entry(second).copy_to_gpu(state)
         torch.cuda.synchronize()
 
         expected = _decode(second)
@@ -643,11 +327,11 @@ class TestTrellisActivation:
 
     @CUDA
     def test_lora_merges_into_the_decoded_target(self) -> None:
-        weight = _weight(10)
-        backing = HostParam(weight)
+        entry = _trellis_entry(10)
+        backing = HostParam.from_entry(entry)
         a, b, strength = torch.randn(4, BLOCK_SIZE), torch.randn(ROWS, 4), 0.25
         transform = LoRATransform([ScaledLoRAFactor.from_tensors(a, b, strength)])
-        transform.validate_parameter(weight)
+        transform.validate_host_param(backing)
         state = backing.allocate_gpu_storage(torch.device("cuda"))
         active = backing.make_gpu_param(state)
         backing.copy_to_gpu(state)
@@ -655,7 +339,7 @@ class TestTrellisActivation:
         transform.apply_parameter(active)
 
         actual = param_representation(active)
-        expected = _decode(weight)
+        expected = _decode(entry)
         expected.addmm_(
             b.to(device="cuda", dtype=torch.bfloat16),
             a.to(device="cuda", dtype=torch.bfloat16),
@@ -665,60 +349,16 @@ class TestTrellisActivation:
         torch.testing.assert_close(actual.scale, expected.scale)
 
     @CUDA
-    def test_capture_host_rejects_invalid_gpu_row_widths_before_copying_bitstreams(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        import piper_offload.trellis_adapter as ta
-
-        bad_widths = torch.tensor([63] + [128] * (ROWS - 1), dtype=torch.uint8, device="cuda")
-        bitstreams = torch.zeros(32 * (128 + 160), dtype=torch.uint8, device="cuda")
-        block_scales = torch.full((ROWS, 1), 0x3C, dtype=torch.uint8, device="cuda").view(
-            torch.float8_e4m3fn
-        )
-        scale = torch.ones((ROWS, 1), dtype=torch.float32, device="cuda")
-        weight = TrellisParameter(
-            bitstreams, block_scales, scale, block_size=BLOCK_SIZE, group_size=GROUP_SIZE,
-            row_widths=bad_widths,
-        )
-
-        copied_ptrs: list[int] = []
-        real_capture = ta.capture_host_tensor
-
-        def _spy_capture(tensor: torch.Tensor, **kwargs: object) -> torch.Tensor:
-            copied_ptrs.append(tensor.data_ptr())
-            return real_capture(tensor, **kwargs)  # type: ignore[arg-type]
-
-        monkeypatch.setattr(ta, "capture_host_tensor", _spy_capture)
-        with pytest.raises(ValueError, match=r"must be in \[64, 192\]"):
-            TrellisAdapter.capture_host(weight)
-        assert copied_ptrs == [bad_widths.data_ptr()]
-
-    @CUDA
-    def test_uniform_mixed_physical_devices_capture_to_cpu(self) -> None:
-        weight = _weight(7)
-        mixed = TrellisParameter(
-            weight.bitstreams,
-            weight.block_scales.cuda(),
-            weight.scale.cuda(),
-            block_size=BLOCK_SIZE,
-            group_size=GROUP_SIZE,
-        )
-        state = TrellisAdapter.capture_host(mixed)
-        assert all(part.device.type == "cpu" for part in TrellisAdapter.storage_tensors(state))
-
-    @VARIABLE_ROW_CUDA
     def test_variable_row_activation_decodes_into_convrot_int8(self) -> None:
-        from piper_kernels.weights.convrot.int8 import ConvRotInt8Tensor
-
-        weight = _variable_row_weight(11, blocks=2, extra_bytes=7)
-        model = nn.Linear(2 * BLOCK_SIZE, ROWS, bias=False)
-        model.weight = weight
-        offloader = ModelOffloader.from_module(model)
+        entry = _variable_row_entry(11, blocks=2, extra_bytes=8)
+        model = nn.Linear(2 * BLOCK_SIZE, ROWS, bias=False, device="meta").requires_grad_(False)
+        store = ModelStore.from_entries({"weight": entry})
+        offloader = store.bind(model)
 
         offloader.activate("cuda")
         try:
             actual = param_representation(model.weight)
-            expected = _decode(weight)
+            expected = _decode(entry)
             assert isinstance(actual, ConvRotInt8Tensor)
             assert actual.group_size == GROUP_SIZE
             assert torch.equal(actual.qdata, expected.qdata)
@@ -726,25 +366,26 @@ class TestTrellisActivation:
         finally:
             offloader.deactivate()
 
-        assert isinstance(model.weight, TrellisParameter)
-        assert model.weight.row_widths is not None
+        resting = param_representation(model.weight)
+        assert isinstance(resting, ConvRotTrellisTensor)
+        assert resting.row_widths is not None
 
-    @VARIABLE_ROW_CUDA
+    @CUDA
     def test_variable_row_refill_reuses_target_across_different_row_distributions(self) -> None:
-        first = _variable_row_weight(
-            12, blocks=2, widths=[128] * 32 + [160] * 32, act_scale=0.05
+        first = _variable_row_entry(
+            12, blocks=2, widths=[132] * 32 + [164] * 32, act_scale=0.05
         )
-        second = _variable_row_weight(
-            13, blocks=2, widths=[112] * 32 + [144] * 32, act_scale=0.25
+        second = _variable_row_entry(
+            13, blocks=2, widths=[116] * 32 + [148] * 32, act_scale=0.25
         )
-        backing = HostParam(first)
+        backing = HostParam.from_entry(first)
         state = backing.allocate_gpu_storage(torch.device("cuda"))
         assert not hasattr(state, "staging")
         actual = param_representation(backing.make_gpu_param(state))
         backing.copy_to_gpu(state, non_blocking=True)
         qdata_pointer = actual.qdata.data_ptr()
 
-        HostParam(second).copy_to_gpu(state, non_blocking=True)
+        HostParam.from_entry(second).copy_to_gpu(state, non_blocking=True)
         torch.cuda.synchronize()
 
         expected = _decode(second)
@@ -753,11 +394,11 @@ class TestTrellisActivation:
         assert torch.equal(actual.scale, expected.scale)
         assert float(actual.act_per_tensor_scale) == pytest.approx(0.25)
 
-    @TWO_BIT_VARIABLE_ROW_CUDA
+    @CUDA
     def test_variable_row_two_bit_activation_and_refill_decode_into_convrot_int8(self) -> None:
-        first = _variable_row_weight(22, blocks=2, widths=[64] * 32 + [128] * 32)
-        second = _variable_row_weight(23, blocks=2, widths=[96] * 32 + [64] * 32)
-        backing = HostParam(first)
+        first = _variable_row_entry(22, blocks=2, widths=[68] * 32 + [132] * 32)
+        second = _variable_row_entry(23, blocks=2, widths=[100] * 32 + [68] * 32)
+        backing = HostParam.from_entry(first)
         state = backing.allocate_gpu_storage(torch.device("cuda"))
         actual = param_representation(backing.make_gpu_param(state))
 
@@ -767,23 +408,21 @@ class TestTrellisActivation:
         assert torch.equal(actual.qdata, expected_first.qdata)
         assert torch.equal(actual.scale, expected_first.scale)
 
-        HostParam(second).copy_to_gpu(state, non_blocking=True)
+        HostParam.from_entry(second).copy_to_gpu(state, non_blocking=True)
         torch.cuda.synchronize()
         expected_second = _decode(second)
         assert torch.equal(actual.qdata, expected_second.qdata)
         assert torch.equal(actual.scale, expected_second.scale)
 
-    @VARIABLE_ROW_CUDA
-    def test_variable_row_streaming_blocks_share_target_and_merge_lora(self) -> None:
+    @CUDA
+    def test_variable_row_and_uniform_streaming_blocks_share_target_and_merge_lora(self) -> None:
         class _BlockModel(nn.Module):
-            def __init__(self, weights: tuple[TrellisParameter, ...]) -> None:
+            def __init__(self, count: int) -> None:
                 super().__init__()
-                blocks = []
-                for w in weights:
-                    layer = nn.Linear(BLOCK_SIZE, ROWS, bias=False)
-                    layer.weight = w
-                    blocks.append(layer)
-                self.blocks = nn.ModuleList(blocks)
+                self.blocks = nn.ModuleList(
+                    [nn.Linear(BLOCK_SIZE, ROWS, bias=False, device="meta") for _ in range(count)]
+                )
+                self.requires_grad_(False)
 
             def forward(self, x: torch.Tensor) -> torch.Tensor:
                 out = self.blocks[0](x)
@@ -791,15 +430,18 @@ class TestTrellisActivation:
                     out = out + block(x)
                 return out
 
-        weights = (
-            _variable_row_weight(14, widths=[128] * 32 + [160] * 32),
-            _variable_row_weight(15, widths=[112] * 32 + [144] * 32),
-            _weight(16, num_bytes=143),
+        entries = (
+            _variable_row_entry(14, widths=[132] * 32 + [164] * 32),
+            _variable_row_entry(15, widths=[116] * 32 + [148] * 32),
+            _trellis_entry(16, num_bytes=148),
         )
-        model = _BlockModel(weights)
+        model = _BlockModel(len(entries))
+        store = ModelStore.from_entries(
+            {f"blocks.{idx}.weight": entry for idx, entry in enumerate(entries)}
+        )
 
         torch.manual_seed(17)
-        factors = [(torch.randn(4, BLOCK_SIZE), torch.randn(ROWS, 4)) for _ in weights]
+        factors = [(torch.randn(4, BLOCK_SIZE), torch.randn(ROWS, 4)) for _ in entries]
         adapter = Adapter.from_state_dict(
             {
                 key: tensor
@@ -813,8 +455,8 @@ class TestTrellisActivation:
 
         x = torch.randn(8, BLOCK_SIZE, device="cuda", dtype=torch.bfloat16)
         expected = torch.zeros((8, ROWS), device="cuda", dtype=torch.bfloat16)
-        for weight, (a, b) in zip(weights, factors, strict=True):
-            decoded = _decode(weight)
+        for entry, (a, b) in zip(entries, factors, strict=True):
+            decoded = _decode(entry)
             decoded.addmm_(
                 b.to(device="cuda", dtype=torch.bfloat16),
                 a.to(device="cuda", dtype=torch.bfloat16),
@@ -832,10 +474,7 @@ class TestTrellisActivation:
             for block in model.blocks
         ]
 
-        offloader = ModelOffloader.from_module(
-            model,
-            OffloadConfig(offload_paths=("blocks",)),
-        )
+        offloader = store.bind(model, OffloadConfig(offload_paths=("blocks",)))
         offloader.activate(
             "cuda",
             adapters=[adapter],
@@ -859,14 +498,12 @@ class TestTrellisActivation:
     @CUDA
     def test_mixed_rate_streaming_blocks_share_two_target_pool_and_merge_lora(self) -> None:
         class _BlockModel(nn.Module):
-            def __init__(self, weights: tuple[TrellisParameter, ...]) -> None:
+            def __init__(self, count: int) -> None:
                 super().__init__()
-                blocks = []
-                for w in weights:
-                    layer = nn.Linear(BLOCK_SIZE, ROWS, bias=False)
-                    layer.weight = w
-                    blocks.append(layer)
-                self.blocks = nn.ModuleList(blocks)
+                self.blocks = nn.ModuleList(
+                    [nn.Linear(BLOCK_SIZE, ROWS, bias=False, device="meta") for _ in range(count)]
+                )
+                self.requires_grad_(False)
 
             def forward(self, x: torch.Tensor) -> torch.Tensor:
                 out = self.blocks[0](x)
@@ -874,15 +511,18 @@ class TestTrellisActivation:
                     out = out + block(x)
                 return out
 
-        weights = (
-            _weight(24, num_bytes=111),
-            _weight(25, num_bytes=143),
-            _weight(26, num_bytes=175),
+        entries = (
+            _trellis_entry(24, num_bytes=116),
+            _trellis_entry(25, num_bytes=148),
+            _trellis_entry(26, num_bytes=180),
         )
-        model = _BlockModel(weights)
+        model = _BlockModel(len(entries))
+        store = ModelStore.from_entries(
+            {f"blocks.{idx}.weight": entry for idx, entry in enumerate(entries)}
+        )
 
         torch.manual_seed(27)
-        factors = [(torch.randn(4, BLOCK_SIZE), torch.randn(ROWS, 4)) for _ in weights]
+        factors = [(torch.randn(4, BLOCK_SIZE), torch.randn(ROWS, 4)) for _ in entries]
         adapter = Adapter.from_state_dict(
             {
                 key: tensor
@@ -896,8 +536,8 @@ class TestTrellisActivation:
 
         x = torch.randn(8, BLOCK_SIZE, device="cuda", dtype=torch.bfloat16)
         expected = torch.zeros((8, ROWS), device="cuda", dtype=torch.bfloat16)
-        for weight, (a, b) in zip(weights, factors, strict=True):
-            decoded = _decode(weight)
+        for entry, (a, b) in zip(entries, factors, strict=True):
+            decoded = _decode(entry)
             decoded.addmm_(
                 b.to(device="cuda", dtype=torch.bfloat16),
                 a.to(device="cuda", dtype=torch.bfloat16),
@@ -915,10 +555,7 @@ class TestTrellisActivation:
             for block in model.blocks
         ]
 
-        offloader = ModelOffloader.from_module(
-            model,
-            OffloadConfig(offload_paths=("blocks",)),
-        )
+        offloader = store.bind(model, OffloadConfig(offload_paths=("blocks",)))
         offloader.activate(
             "cuda",
             adapters=[adapter],
@@ -930,7 +567,6 @@ class TestTrellisActivation:
                 actual = model(x)
                 torch.cuda.synchronize()
             torch.testing.assert_close(actual, expected)
-            # Active + lookahead share a 2-target pool across mixed bitrates.
             assert len(seen_ptrs) == 3
             assert len(set(seen_ptrs)) == 2
             assert seen_ptrs[2] == seen_ptrs[0]
@@ -941,14 +577,11 @@ class TestTrellisActivation:
 
     @CUDA
     def test_resident_activation_retains_no_permanent_staging_vram(self) -> None:
-        weights = [_weight(100 + idx, rows=512, blocks=2, num_bytes=143) for idx in range(8)]
-        layers = []
-        for weight in weights:
-            layer = nn.Linear(512, 512, bias=False)
-            layer.weight = weight
-            layers.append(layer)
+        entries = [_trellis_entry(100 + idx, rows=512, blocks=2, num_bytes=148) for idx in range(8)]
+        layers = [nn.Linear(512, 512, bias=False, device="meta").requires_grad_(False) for _ in entries]
         model = nn.Sequential(*layers)
-        offloader = ModelOffloader.from_module(model)
+        store = ModelStore.from_entries({f"{idx}.weight": entry for idx, entry in enumerate(entries)})
+        offloader = store.bind(model)
 
         torch.cuda.synchronize()
         torch.cuda.empty_cache()
@@ -962,8 +595,40 @@ class TestTrellisActivation:
                 + param_representation(layer.weight).scale.nbytes
                 for layer in layers
             )
-            packed_bytes = sum(t.nbytes for w in weights for t in w.storage_tensors())
+            packed_bytes = sum(entry.nbytes for entry in entries)
             assert allocated <= target_bytes + 16 * 1024
             assert allocated < target_bytes + packed_bytes // 2
         finally:
             offloader.deactivate()
+
+    @CUDA
+    def test_file_backed_corrupt_row_widths_rejected_before_staging(self, tmp_path) -> None:
+        from piper_offload import CheckpointManifest
+
+        bad_widths = torch.tensor([60] + [132] * (ROWS - 1), dtype=torch.uint8)
+        st_path = tmp_path / "corrupt_trellis.safetensors"
+        _write_safetensors(
+            st_path,
+            {
+                "bitstreams": torch.zeros(ROWS * 132, dtype=torch.uint8),
+                "block_scales": torch.full((ROWS, 1), 0x40, dtype=torch.uint8),
+                "scale": torch.ones((ROWS, 1), dtype=torch.float32),
+                "row_widths": bad_widths,
+            },
+        )
+        manifest = CheckpointManifest.open(st_path)
+        entry = QuantizedEntry(
+            ConvRotTrellisTensor,
+            storage={
+                "bitstreams": manifest["bitstreams"],
+                "block_scales": manifest["block_scales"],
+                "scale": manifest["scale"],
+                "row_widths": manifest["row_widths"],
+            },
+            metadata={"block_size": BLOCK_SIZE, "group_size": GROUP_SIZE, "dtype": torch.bfloat16},
+            active_type=ConvRotInt8Tensor,
+        )
+        host = HostParam.from_entry(entry)
+        gpu_state = host.allocate_gpu_storage(torch.device("cuda"))
+        with pytest.raises(ValueError, match="variable-row widths"):
+            PiperQuantizedAdapter.copy_to_gpu(host.host_state, gpu_state)

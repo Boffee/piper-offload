@@ -71,7 +71,6 @@ from typing import Any, cast
 import torch
 from torch import nn
 
-from ._convrot_int8_source import ConvRotInt8SourceAdapter
 from ._dtensor import (
     Replicate,
     Shard,
@@ -88,12 +87,14 @@ from .pin_manager import HostSource
 from .seeding import derive_seed
 from .structured_adapter import _ProjectedStructuredShard
 from .tensor_adapters import (
+    CpuActivationValidationTensorAdapter,
     DenseMergeTensorAdapter,
     DenseMergeValidationTensorAdapter,
     LogicalShapeTensorAdapter,
     LoRAMergeTensorAdapter,
     LoRAMergeValidationTensorAdapter,
     MaterializeCpuTensorAdapter,
+    PermanentUpdateValidationTensorAdapter,
     ShardProjectionTensorAdapter,
     TensorAdapter,
     ValidationRepresentationTensorAdapter,
@@ -401,11 +402,6 @@ def _source_tensor_data(
     *,
     mode: str,
 ) -> torch.Tensor:
-    if isinstance(source_adapter, ConvRotInt8SourceAdapter):
-        raise NotImplementedError(
-            f"DTensor {mode} projection supports adapters whose local shard "
-            "reconstructs without an nn.Parameter subclass wrapper."
-        )
     source_cpu = source_adapter.cpu_param(source_state)
     if (
         issubclass(type(source_cpu), nn.Parameter)
@@ -482,7 +478,7 @@ def _project_replicated_host(
     target_local = local_shard(dt)
     active_source = _inner_validation_representation(source_adapter, source_state)
     inner_layout_signature = (
-        source_adapter.layout_signature(active_source)
+        _select(active_source).layout_signature(active_source)
         if source_layout_signature is None
         else source_layout_signature
     )
@@ -982,6 +978,23 @@ class DTensorAdapter:
         # Local shard bytes only — the DTensor's global numel would
         # over-account host memory by the world size.
         return state.inner.cache_bytes(state.inner_state)
+
+    @staticmethod
+    def validate_cpu_activation(state: _DTensorHost) -> None:
+        if isinstance(state.inner, CpuActivationValidationTensorAdapter):
+            state.inner.validate_cpu_activation(state.inner_state)
+
+    @staticmethod
+    def validate_permanent_update(target: object = None) -> None:
+        if isinstance(target, _DTensorHost):
+            if isinstance(target.inner, PermanentUpdateValidationTensorAdapter):
+                target.inner.validate_permanent_update(target.inner_state)
+            return
+        if isinstance(target, torch.Tensor) and is_dtensor(target):
+            local = local_shard(target)
+            inner = _select(local)
+            if isinstance(inner, PermanentUpdateValidationTensorAdapter):
+                inner.validate_permanent_update(local)
 
     @staticmethod
     def gpu_target_bytes(state: _DTensorHost) -> int:

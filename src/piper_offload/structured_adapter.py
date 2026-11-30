@@ -55,7 +55,6 @@ __all__ = [
     "StructuredSlot",
     "StructuredSnapshot",
     "StructuredTensorAdapter",
-    "_KernelMergeStructuredAdapter",
     "_ProjectedStructuredShard",
     "_ProjectedStructuredShardAdapter",
 ]
@@ -365,7 +364,8 @@ class _ProjectedStructuredShardAdapter:
         )
 
     @staticmethod
-    def validate_permanent_update() -> NoReturn:
+    def validate_permanent_update(target: object = None) -> NoReturn:
+        del target
         raise ValueError(
             "Permanent updates to projected quantized shards are unsupported; "
             "use activation-time adapter merge instead."
@@ -441,11 +441,16 @@ class _ProjectedStructuredShardAdapter:
 
 @dataclass(slots=True, frozen=True)
 class StructuredGpu:
-    """GPU state for a structured tensor: device storage only;
-    metadata lives in the originating :class:`StructuredHost`.
+    """GPU state for a structured tensor: device storage and optional active wrapper.
+
+    When ``target`` is populated (as in :class:`PiperQuantizedAdapter`),
+    :meth:`StructuredTensorAdapter.gpu_param` wraps it directly so pooled slots
+    preserve their active target identity across heterogeneous transcoded or
+    direct refills.
     """
 
     storage: tuple[torch.Tensor | None, ...]
+    target: torch.Tensor | None = None
 
 
 class StructuredTensorAdapter[MetaT](ABC):
@@ -459,8 +464,7 @@ class StructuredTensorAdapter[MetaT](ABC):
     ``_validate_layout`` when extra checks differ from ``_require``); it
     opts into capabilities beyond inference movement by defining the
     relevant methods (``project_shard``, ``merge_lora_``, or
-    ``merge_dense_``) itself or subclassing
-    :class:`_KernelMergeStructuredAdapter`.
+    ``merge_dense_``).
 
     ``_extract`` validates the wrapper once per call and returns a
     :class:`StructuredSnapshot` pairing each slot name with its physical
@@ -571,46 +575,6 @@ class StructuredTensorAdapter[MetaT](ABC):
             return cls._reconstruct(meta_storage, state.meta)
 
     @classmethod
-    def _finalize_projected_shard(
-        cls,
-        storage: tuple[StructuredSlot | None, ...],
-        meta: MetaT,
-        logical_shape: tuple[int, ...],
-        *,
-        target_shapes: tuple[tuple[int, ...] | None, ...] | None = None,
-    ) -> tuple[StructuredHost[MetaT], tuple[object, ...]]:
-        """Build zero-copy projected host state and its canonical layout signature.
-
-        Contiguous views matching their target buffer shapes stay native host
-        wrappers on CPU (or resting ``meta`` when file-backed); non-contiguous
-        or reshaped tile views populate ``target_shapes`` for contiguous
-        device allocation.
-        """
-        resolved_shapes = _resolve_target_shapes(storage, target_shapes)
-        canonical_host = all(
-            _is_canonical_slot(s, shape)
-            for s, shape in zip(storage, resolved_shapes, strict=True)
-        )
-        host = StructuredHost(
-            storage=storage,
-            meta=meta,
-            logical_shape=logical_shape,
-            target_shapes=None if canonical_host else resolved_shapes,
-        )
-        probe = (
-            cls._reconstruct(cast(tuple[torch.Tensor | None, ...], storage), meta)
-            if canonical_host and not _is_file_backed(host)
-            else cls._meta_representation(host)
-        )
-        cls._validate_layout(probe)
-        if tuple(probe.shape) != logical_shape:
-            raise ValueError(
-                f"{cls.__name__} projected logical shape {tuple(probe.shape)} "
-                f"does not match target shard shape {logical_shape}."
-            )
-        return host, cls.layout_signature(probe)
-
-    @classmethod
     def accepts_bind_target(
         cls,
         state: StructuredHost[MetaT],
@@ -625,7 +589,7 @@ class StructuredTensorAdapter[MetaT](ABC):
                 and target._adapter_cls is cls
                 and target._layout_signature == layout_signature
             )
-            or matches_layout_signature(cls, layout_signature, target)
+            or (not target.is_meta and matches_layout_signature(cls, layout_signature, target))
         )
 
     @staticmethod
@@ -717,6 +681,8 @@ class StructuredTensorAdapter[MetaT](ABC):
         host: StructuredHost[MetaT],
         gpu_state: StructuredGpu,
     ) -> nn.Parameter:
+        if gpu_state.target is not None:
+            return nn.Parameter(gpu_state.target, requires_grad=False)
         return nn.Parameter(
             cls._reconstruct(gpu_state.storage, host.meta),
             requires_grad=False,
@@ -761,72 +727,3 @@ class StructuredTensorAdapter[MetaT](ABC):
     def logical_shape(cls, t: torch.Tensor) -> tuple[int, ...]:
         """Dense shape carried directly by every supported structured wrapper."""
         return tuple(cls._require(t).shape)
-
-
-class _KernelMergeStructuredAdapter[MetaT](StructuredTensorAdapter[MetaT]):
-    """Structured adapter delegating in-place LoRA and dense merges to the wrapper."""
-
-    @staticmethod
-    @abstractmethod
-    def _require_matrix(t: torch.Tensor) -> Any:  # noqa: ANN401
-        """Validate that ``t`` is an updatable 2-D matrix wrapper."""
-
-    @classmethod
-    def merge_lora_(
-        cls,
-        target: torch.Tensor,
-        b: torch.Tensor,
-        a: torch.Tensor,
-        alpha: float,
-        *,
-        beta: float = 1.0,
-        rounding_seed: int | None = None,
-    ) -> None:
-        """Delegate a validated staged LoRA update to the target wrapper."""
-        cls._require_matrix(target).addmm_(
-            b,
-            a,
-            beta=beta,
-            alpha=alpha,
-            rounding_seed=rounding_seed,
-        )
-
-    @classmethod
-    def validate_lora_merge(
-        cls,
-        target: torch.Tensor,
-        *,
-        rounding_seed: int | None = None,
-    ) -> None:
-        """Validate target layout before staging or merging a LoRA update."""
-        del rounding_seed
-        cls._require_matrix(target)
-
-    @classmethod
-    def validate_dense_merge(
-        cls,
-        target: torch.Tensor,
-        *,
-        rounding_seed: int | None = None,
-    ) -> None:
-        """Validate target layout before staging or merging a dense update."""
-        del rounding_seed
-        cls._require_matrix(target)
-
-    @classmethod
-    def merge_dense_(
-        cls,
-        target: torch.Tensor,
-        update: torch.Tensor,
-        alpha: float,
-        *,
-        beta: float = 1.0,
-        rounding_seed: int | None = None,
-    ) -> None:
-        """Delegate a validated dense update to the target wrapper."""
-        cls._require_matrix(target).add_(
-            update,
-            alpha=alpha,
-            beta=beta,
-            rounding_seed=rounding_seed,
-        )
