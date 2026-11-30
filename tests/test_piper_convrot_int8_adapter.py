@@ -98,7 +98,7 @@ def test_package_import_does_not_require_torchao_or_numpy() -> None:
         "def import_without_optional("
         "name, globals=None, locals=None, fromlist=(), level=0):\n"
         "    top = name.split('.', 1)[0]\n"
-        "    if top in ('torchao', 'numpy'):\n"
+        "    if level == 0 and top in ('torchao', 'numpy'):\n"
         "        raise ModuleNotFoundError("
         "f'No module named {top}', name=top)\n"
         "    return real_import(name, globals, locals, fromlist, level)\n"

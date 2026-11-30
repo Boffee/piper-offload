@@ -10,12 +10,13 @@ import torch
 import torch.distributed as dist
 from torch import nn
 
+from piper_kernels.weights.convrot.trellis import ConvRotTrellisTensor
+from piper_kernels.weights.gguf import GgufTensor
+
 from piper_offload import (
-    GgufParameter,
     ModelOffloader,
     ModelStore,
     OffloadConfig,
-    TrellisParameter,
     host_module as host_module_mod,
     register_adapter,
 )
@@ -32,7 +33,7 @@ from piper_offload.host_module import (
 )
 from piper_offload.host_param import HostParam
 from piper_offload.tensor_adapters import is_plain_meta_placeholder, matches_layout_signature
-from tests._gguf_helpers import GGUFParameter, packed_q4_0
+from tests._gguf_helpers import packed_q4_0
 from tests.conftest import CallbackParameterTransform, activated_model
 
 
@@ -992,19 +993,21 @@ def _make_sparse_meta(shape: tuple[int, ...], *, dtype: torch.dtype = torch.floa
     )
 
 
-def _make_trellis_weight(seed: int = 0, *, variable_rows: bool = False) -> TrellisParameter:
+def _make_trellis_weight(seed: int = 0, *, variable_rows: bool = False) -> ConvRotTrellisTensor:
     generator = torch.Generator().manual_seed(seed)
     rows, blocks = 64, 1
-    codes = torch.randint(0x20, 0x40, (rows, blocks), dtype=torch.uint8, generator=generator)
+    codes = torch.randint(0x20, 0x80, (rows, blocks), dtype=torch.uint8, generator=generator)
     scale = torch.rand(rows, 1, generator=generator) * 1e-3 + 1e-4
     if not variable_rows:
-        bitstreams = torch.randint(0, 256, (rows, blocks, 143), dtype=torch.uint8, generator=generator)
-        return TrellisParameter(bitstreams, codes.view(torch.float8_e4m3fn), scale, block_size=256, group_size=256)
-    row_widths = torch.tensor([128] * 32 + [160] * 32, dtype=torch.uint8)
-    bitstreams = torch.randint(0, 256, (32 * (128 + 160),), dtype=torch.uint8, generator=generator)
-    return TrellisParameter(
+        bitstreams = torch.randint(0, 256, (rows, blocks, 148), dtype=torch.uint8, generator=generator)
+        return ConvRotTrellisTensor.from_quantized(
+            bitstreams, codes, scale, block_size=256, group_size=256
+        )
+    row_widths = torch.tensor([132] * 32 + [164] * 32, dtype=torch.uint8)
+    bitstreams = torch.randint(0, 256, (32 * (132 + 164),), dtype=torch.uint8, generator=generator)
+    return ConvRotTrellisTensor.from_quantized(
         bitstreams,
-        codes.view(torch.float8_e4m3fn),
+        codes,
         scale,
         block_size=256,
         group_size=256,
@@ -1164,37 +1167,34 @@ class TestQuantizedMetaPlaceholderBind:
 
     def test_binds_gguf_and_trellis_onto_plain_meta_skeleton(self) -> None:
         packed = packed_q4_0(8, 64)
-        for cls in (GgufParameter, GGUFParameter):
-            gguf_proto = nn.Module()
-            gguf_proto.weight = cls(packed, requires_grad=False, quant_type=2)
-            gguf_store = HostModuleStore.from_module(gguf_proto)
-            gguf_skeleton = nn.Linear(64, 8, bias=False, dtype=torch.float32, device="meta")
-            gguf_skeleton.weight.requires_grad_(False)
-            gguf_store.bind(gguf_skeleton)
-            assert isinstance(gguf_skeleton.weight, cls)
-            assert torch.equal(gguf_skeleton.weight.as_tensor().detach(), packed.view(torch.uint8))
+        gguf_proto = nn.Module()
+        gguf_proto.weight = nn.Parameter(GgufTensor.from_quantized(packed, quant_type=2), requires_grad=False)
+        gguf_store = HostModuleStore.from_module(gguf_proto)
+        gguf_skeleton = nn.Linear(64, 8, bias=False, dtype=torch.float32, device="meta")
+        gguf_skeleton.weight.requires_grad_(False)
+        gguf_store.bind(gguf_skeleton)
+        assert isinstance(gguf_skeleton.weight.data, GgufTensor)
+        assert torch.equal(gguf_skeleton.weight.data.packed, packed.view(torch.uint8))
 
         for variable_rows in (False, True):
             trellis = _make_trellis_weight(variable_rows=variable_rows)
             trellis_proto = nn.Module()
-            trellis_proto.weight = trellis
+            trellis_proto.weight = nn.Parameter(trellis, requires_grad=False)
             trellis_store = HostModuleStore.from_module(trellis_proto)
             trellis_skeleton = nn.Linear(256, 64, bias=False, dtype=torch.float32, device="meta")
             trellis_skeleton.weight.requires_grad_(False)
             trellis_store.bind(trellis_skeleton)
-            assert isinstance(trellis_skeleton.weight, TrellisParameter)
-            assert torch.equal(trellis_skeleton.weight.bitstreams, trellis.bitstreams)
-            assert torch.equal(
-                trellis_skeleton.weight.block_scales.view(torch.uint8),
-                trellis.block_scales.view(torch.uint8),
-            )
-            assert torch.equal(trellis_skeleton.weight.scale, trellis.scale)
+            bound = trellis_skeleton.weight.data
+            assert isinstance(bound, ConvRotTrellisTensor)
+            assert torch.equal(bound.bitstreams, trellis.bitstreams)
+            assert torch.equal(bound.block_scales, trellis.block_scales)
+            assert torch.equal(bound.scale, trellis.scale)
             if variable_rows:
-                assert trellis_skeleton.weight.row_widths is not None
+                assert bound.row_widths is not None
                 assert trellis.row_widths is not None
-                assert torch.equal(trellis_skeleton.weight.row_widths, trellis.row_widths)
+                assert torch.equal(bound.row_widths, trellis.row_widths)
             else:
-                assert trellis_skeleton.weight.row_widths is None
+                assert bound.row_widths is None
 
     def test_meta_host_param_accepts_bind_target_checks_stride_offset_dtype_and_layout(self) -> None:
         base = torch.empty(12, dtype=torch.bfloat16, device="meta")
@@ -1227,30 +1227,35 @@ class TestQuantizedMetaPlaceholderBind:
 
     def test_rejects_meta_gguf_and_trellis_wrappers_cleanly(self) -> None:
         packed = packed_q4_0(8, 64)
-        for cls in (GgufParameter, GGUFParameter):
-            gguf_proto = nn.Module()
-            gguf_proto.weight = cls(packed, requires_grad=False, quant_type=2)
-            gguf_store = HostModuleStore.from_module(gguf_proto)
+        gguf_proto = nn.Module()
+        gguf_proto.weight = nn.Parameter(GgufTensor.from_quantized(packed, quant_type=2), requires_grad=False)
+        gguf_store = HostModuleStore.from_module(gguf_proto)
 
-            meta_mod = nn.Module()
-            meta_mod.weight = cls(torch.empty_like(packed, device="meta"), requires_grad=False, quant_type=2)
-            assert not gguf_store.params["weight"].accepts_bind_target(meta_mod.weight)
-            with pytest.raises(ValueError, match="layout mismatch"):
-                gguf_store.bind(meta_mod)
+        meta_mod = nn.Module()
+        meta_mod.weight = nn.Parameter(
+            GgufTensor.from_quantized(torch.empty_like(packed, device="meta"), quant_type=2),
+            requires_grad=False,
+        )
+        assert not gguf_store.params["weight"].accepts_bind_target(meta_mod.weight)
+        with pytest.raises(ValueError, match="layout mismatch"):
+            gguf_store.bind(meta_mod)
 
         for variable_rows in (False, True):
             trellis_proto = nn.Module()
-            trellis_proto.weight = _make_trellis_weight(variable_rows=variable_rows)
+            trellis_proto.weight = nn.Parameter(_make_trellis_weight(variable_rows=variable_rows), requires_grad=False)
             trellis_store = HostModuleStore.from_module(trellis_proto)
 
             meta_trellis_mod = nn.Module()
-            meta_trellis_mod.weight = TrellisParameter(
-                torch.empty(32 * (128 + 160) if variable_rows else (64, 1, 143), dtype=torch.uint8, device="meta"),
-                torch.empty((64, 1), dtype=torch.float8_e4m3fn, device="meta"),
-                torch.empty((64, 1), dtype=torch.float32, device="meta"),
-                block_size=256,
-                group_size=256,
-                row_widths=torch.empty((64,), dtype=torch.uint8, device="meta") if variable_rows else None,
+            meta_trellis_mod.weight = nn.Parameter(
+                ConvRotTrellisTensor.from_quantized(
+                    torch.empty(32 * (132 + 164) if variable_rows else (64, 1, 148), dtype=torch.uint8, device="meta"),
+                    torch.empty((64, 1), dtype=torch.uint8, device="meta"),
+                    torch.empty((64, 1), dtype=torch.float32, device="meta"),
+                    block_size=256,
+                    group_size=256,
+                    row_widths=torch.empty((64,), dtype=torch.uint8, device="meta") if variable_rows else None,
+                ),
+                requires_grad=False,
             )
             assert not trellis_store.params["weight"].accepts_bind_target(meta_trellis_mod.weight)
             with pytest.raises(ValueError, match="layout mismatch"):

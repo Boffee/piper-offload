@@ -255,9 +255,9 @@ class TestPiperNvfp4Adapter:
             per_tensor_scale=torch.tensor([0.2, 0.4], dtype=torch.float32).view(2, 1, 1),
             is_swizzled_scales=True,
         )
-        with pytest.raises(ValueError, match="2-D weight"):
+        with pytest.raises(ValueError, match="does not support in-place"):
             PiperQuantizedAdapter.validate_lora_merge(w3)
-        with pytest.raises(ValueError, match="2-D weight"):
+        with pytest.raises(ValueError, match="does not support in-place"):
             PiperQuantizedAdapter.validate_dense_merge(w3)
 
         w2, _ = _make_piper_nvfp4(rows=16, cols=64, is_swizzled_scales=False)
@@ -295,26 +295,34 @@ class TestPiperNvfp4Adapter:
                 merge_adapter(model, [(adapter, 1.0)])
             torch.testing.assert_close(model.good.weight, torch.ones_like(model.good.weight), rtol=0, atol=0)
 
-    def test_preflight_rejects_non_canonical_flat_scale_atomically(self) -> None:
+    def test_flat_scale_update_parity_and_atomic_3d_rejection(self) -> None:
         piper_cls = _piper_cls()
         base, _ = _make_piper_nvfp4(rows=16, cols=64, is_swizzled_scales=False)
         flat_weight = piper_cls.from_quantized(
-            base.qdata,
-            base.scale.reshape(-1),
+            base.qdata.clone(),
+            base.scale.clone().reshape(-1),
             logical_dtype=base.dtype,
+            per_tensor_scale=None if base.per_tensor_scale is None else base.per_tensor_scale.clone(),
             is_swizzled_scales=False,
         )
         assert PiperQuantizedAdapter.matches(flat_weight)
-        with pytest.raises(ValueError, match="canonical 2-D scales"):
-            PiperQuantizedAdapter.validate_lora_merge(flat_weight)
-        with pytest.raises(ValueError, match="canonical 2-D scales"):
-            PiperQuantizedAdapter.validate_dense_merge(flat_weight)
+        PiperQuantizedAdapter.validate_lora_merge(flat_weight)
+        PiperQuantizedAdapter.validate_dense_merge(flat_weight)
+        delta = torch.randn(16, 64, dtype=base.dtype) * 0.05
+        PiperQuantizedAdapter.merge_dense_(base, delta, 1.0)
+        PiperQuantizedAdapter.merge_dense_(flat_weight, delta, 1.0)
+        torch.testing.assert_close(flat_weight.dequantize(), base.dequantize(), rtol=0, atol=0)
 
+        w3 = piper_cls.from_hp(
+            torch.randn(2, 16, 64, dtype=torch.bfloat16),
+            per_tensor_scale=torch.tensor([0.2, 0.4], dtype=torch.float32).view(2, 1, 1),
+            is_swizzled_scales=True,
+        )
         model = nn.Module()
         model.good = nn.Linear(16, 4, bias=False, dtype=torch.bfloat16).requires_grad_(False)
         model.good.weight.fill_(1.0)
-        model.bad = nn.Linear(64, 16, bias=False, dtype=torch.bfloat16).requires_grad_(False)
-        model.bad.weight = nn.Parameter(flat_weight, requires_grad=False)
+        model.bad = nn.Module()
+        model.bad.weight = nn.Parameter(w3, requires_grad=False)
         lora = Adapter.from_state_dict(
             {
                 "good.lora_A.weight": torch.ones(2, 16, dtype=torch.bfloat16),
@@ -326,11 +334,11 @@ class TestPiperNvfp4Adapter:
         dense = Adapter.from_state_dict(
             {
                 "good.delta.weight": torch.ones(4, 16, dtype=torch.bfloat16),
-                "bad.delta.weight": torch.ones(16, 64, dtype=torch.bfloat16),
+                "bad.delta.weight": torch.ones(2, 16, 64, dtype=torch.bfloat16),
             }
         )
         for adapter in (lora, dense):
-            with pytest.raises(ValueError, match="canonical 2-D scales"):
+            with pytest.raises(ValueError, match="does not support"):
                 merge_adapter(model, [(adapter, 1.0)])
             torch.testing.assert_close(model.good.weight, torch.ones_like(model.good.weight), rtol=0, atol=0)
 

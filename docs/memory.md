@@ -122,7 +122,7 @@ writes into a file mapping.**
 `.safetensors`, sharded `*.safetensors.index.json`, and `.gguf` headers without
 creating memory mappings and closes all OS file descriptors before returning.
 Backing checkpoint files must remain unchanged while live `FileTensor` or
-`GgufEntry` descriptors exist; reads verify file identity and metadata before
+`QuantizedEntry` descriptors exist; reads verify file identity and metadata before
 allocating host buffers or starting transfers.
 
 For a checkpoint whose keys match a `meta` model shell, pass manifest entries
@@ -138,15 +138,16 @@ store = ModelStore.from_entries({name: manifest[name] for name in manifest})
 offloader = store.bind(model)
 ```
 
-See [formats](formats.md) for `QuantizedEntry`, `TrellisEntry`, and `GgufEntry`
-handle-free loading, and [models](models.md#reusable-model-stores) for caching
-and binding reusable `ModelStore` instances.
+See [formats](formats.md) for `QuantizedEntry` handle-free loading, and
+[models](models.md#reusable-model-stores) for caching and binding reusable
+`ModelStore` instances.
 
 - **Bounded synchronous reads:** `CheckpointManifest.read_bytes(name, *, max_bytes=...)`,
   `CheckpointManifest.read_tensor(name, *, max_bytes=...)`, and
   `FileTensor.read_bytes(*, max_bytes=...)` require an explicit `max_bytes`
-  bound. `GgufEntry.slice_rows(start, end).data` returns a row-sliced
-  `FileTensor` without eagerly copying or mapping the checkpoint.
+  bound. `QuantizedEntry.slice_rows(start, end)` slices contiguous rows of
+  handle-free quantized entries (including GGUF checkpoints) in metadata without
+  eagerly copying or mapping the checkpoint.
 - **Leased streaming transfers:** Acquire a pageable transfer lease (reusing
   any existing Tier 2a/2b cache entries without requesting new pins) over
   `FileTensor` slices with `TransferLease.start(manager, tensors, device)`,

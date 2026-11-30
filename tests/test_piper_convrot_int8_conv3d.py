@@ -95,7 +95,7 @@ class TestConv3dWeight:
                 return PiperQuantizedAdapter.validate_dense_merge(weight)
             return PiperQuantizedAdapter.validate_lora_merge(weight)
 
-        with pytest.raises(NotImplementedError, match="updates require a 2-D weight"):
+        with pytest.raises(ValueError, match="does not support in-place"):
             validate()
 
     def test_offload_rejects_unrepresented_matrix_transpose(self):

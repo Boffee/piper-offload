@@ -11,18 +11,18 @@ from collections.abc import Callable
 from typing import Any
 
 import torch
+from piper_kernels.weights import QuantizedWeight
 from torch import nn
 
 from ._dtensor import local_shard
 from .dtensor_adapter import DTensorAdapter
-from .gguf_adapter import GgufAdapter
+from .entries import weight_capabilities
 from .piper_quantized_adapter import PiperQuantizedAdapter
 from .structured_adapter import (
     _ProjectedStructuredShard,
     _ProjectedStructuredShardAdapter,
 )
 from .tensor_adapters import RegularAdapter, TensorAdapter
-from .trellis_adapter import TrellisAdapter
 
 # DTensorAdapter is always checked before registered and built-in adapters: a
 # DTensor is an outer wrapper whose local shard is delegated back through this
@@ -34,8 +34,6 @@ from .trellis_adapter import TrellisAdapter
 # structured subclasses reach their dedicated adapter first.
 _BUILTIN_ADAPTERS: tuple[type[TensorAdapter[Any, Any]], ...] = (
     PiperQuantizedAdapter,
-    GgufAdapter,
-    TrellisAdapter,
     _ProjectedStructuredShardAdapter,
     RegularAdapter,
 )
@@ -128,9 +126,8 @@ def param_representation(param: torch.Tensor) -> torch.Tensor:
 
     For a plain :class:`nn.Parameter` (or bare tensor) this is ``param.data``
     — which for a quantized tensor wrapped inside a Parameter is the
-    wrapped subclass itself. A Parameter subclass (for example,
-    ``GgufParameter``) is passed directly so the adapter can inspect
-    representation metadata carried by the object.
+    wrapped subclass itself. A Parameter subclass is passed directly so the
+    adapter can inspect representation metadata carried by the object.
     """
     if type(param) is nn.Parameter or type(param) is torch.Tensor:
         return param.data
@@ -138,19 +135,25 @@ def param_representation(param: torch.Tensor) -> torch.Tensor:
 
 
 def requires_activation(tensor: torch.Tensor) -> bool:
-    """Whether a stored representation needs Offload conversion before module execution.
+    """Whether a stored representation needs Offload activation before module execution.
 
-    Packed GGUF and trellis-coded sources execute as ConvRot targets, and
-    resting non-canonical projected quantized shards materialize contiguously on
-    CUDA. Other supported tensors can execute in their stored representation
-    and do not need this conversion.
+    Storage-only quantized weights (``capabilities.direct_execution == False``,
+    such as ``GgufTensor``) and resting non-canonical projected quantized
+    shards require CUDA activation before execution. Other supported tensors
+    can execute directly in their stored representation.
     """
     representation = param_representation(tensor)
-    return (
-        GgufAdapter.matches(representation)
-        or TrellisAdapter.matches(representation)
-        or isinstance(local_shard(representation), _ProjectedStructuredShard)
-    )
+    local = local_shard(representation)
+    if isinstance(local, _ProjectedStructuredShard):
+        return True
+    if isinstance(local, QuantizedWeight):
+        default_active = local.default_active_type
+        return (
+            default_active is not None
+            and default_active is not type(local)
+            and not weight_capabilities(local).direct_execution
+        )
+    return False
 
 
 def param_tensor_id(param: nn.Parameter) -> tuple[Any, ...]:

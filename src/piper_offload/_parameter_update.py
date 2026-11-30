@@ -266,7 +266,8 @@ class _DenseMergeTransform:
                 "or structured target with dense merge support; "
                 f"got {type(target).__name__} on {target.device}."
             )
-        adapter = host.adapter
+        representation = host.validation_representation()
+        adapter = select_adapter(representation)
         if not isinstance(adapter, DenseMergeTensorAdapter):
             raise ValueError(
                 f"{adapter_name(adapter)} does not support dense parameter merge."
@@ -281,7 +282,7 @@ class _DenseMergeTransform:
             adapter=adapter,
             shape=host.logical_shape,
             dtype=dtype,
-            get_representation=host.validation_representation,
+            get_representation=lambda: representation,
         )
 
     def _build_dense_plan(

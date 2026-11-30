@@ -13,6 +13,7 @@ import pytest
 import torch
 import torch.nn.functional as F
 from piper_kernels.weights.convrot.int8 import ConvRotInt8Tensor
+from piper_kernels.weights.convrot.trellis import ConvRotTrellisTensor
 from torch import nn
 
 import piper_offload._pin_stores as pin_stores_module
@@ -24,16 +25,12 @@ from piper_offload import (
     AdapterSpec,
     CheckpointManifest,
     FileTensor,
-    GgufEntry,
-    GgufParameter,
     LoRAFactor,
     ModelStore,
     OffloadConfig,
     ParameterDelta,
     ParameterValue,
     QuantizedEntry,
-    TrellisEntry,
-    TrellisParameter,
     host_pin_manager,
     merge_adapter,
 )
@@ -93,17 +90,17 @@ def _spy_disk_reads(
     yield buffered_reads, direct_reads
 
 
-def _make_trellis_param(rows: int = 32, cols: int = 64, *, seed: int = 13) -> TrellisParameter:
+def _make_trellis_param(rows: int = 32, cols: int = 64, *, seed: int = 13) -> ConvRotTrellisTensor:
     gen = torch.Generator().manual_seed(seed)
     block_size, group_size = 64, 64
     blocks = cols // block_size
-    rw = torch.tensor([17 if idx % 2 == 0 else 25 for idx in range(rows)], dtype=torch.uint8)
+    rw = torch.tensor([20 if idx % 2 == 0 else 28 for idx in range(rows)], dtype=torch.uint8)
     bitstreams = torch.randint(0, 256, (int(rw.sum().item()) * blocks,), dtype=torch.uint8, generator=gen)
-    codes = torch.randint(0x20, 0x40, (rows, blocks), dtype=torch.uint8, generator=gen)
+    codes = torch.randint(0x20, 0x80, (rows, blocks), dtype=torch.uint8, generator=gen)
     scale = torch.rand(rows, 1, generator=gen) * 1e-3 + 1e-4
-    return TrellisParameter(
+    return ConvRotTrellisTensor.from_quantized(
         bitstreams,
-        codes.view(torch.float8_e4m3fn),
+        codes,
         scale,
         block_size=block_size,
         group_size=group_size,
@@ -120,7 +117,7 @@ class _AdapterDiskFixture:
     bcast_base: torch.Tensor
     opt_dense: torch.Tensor
     opt_cr: ConvRotInt8Tensor
-    opt_trellis: TrellisParameter
+    opt_trellis: ConvRotTrellisTensor
     lora1_a: torch.Tensor
     lora1_b: torch.Tensor
     lora2_a: torch.Tensor
@@ -225,16 +222,22 @@ def _cr_entry_from_manifest(fix: _AdapterDiskFixture) -> QuantizedEntry:
     return QuantizedEntry(ConvRotInt8Tensor, storage, meta, tuple(fix.opt_cr.shape))
 
 
-def _trellis_entry_from_manifest(fix: _AdapterDiskFixture) -> TrellisEntry:
+def _trellis_entry_from_manifest(fix: _AdapterDiskFixture) -> QuantizedEntry:
     am = fix.adapter_manifest
-    return TrellisEntry(
-        cast(FileTensor, am["opt_tr.bits"]),
-        cast(FileTensor, am["opt_tr.bscales"]),
-        cast(FileTensor, am["opt_tr.scale"]),
-        block_size=fix.opt_trellis.block_size,
-        group_size=fix.opt_trellis.group_size,
-        dtype=fix.opt_trellis.dtype,
-        row_widths=cast(FileTensor, am["opt_tr.rw"]),
+    return QuantizedEntry(
+        ConvRotTrellisTensor,
+        storage={
+            "bitstreams": cast(FileTensor, am["opt_tr.bits"]),
+            "block_scales": cast(FileTensor, am["opt_tr.bscales"]),
+            "scale": cast(FileTensor, am["opt_tr.scale"]),
+            "row_widths": cast(FileTensor, am["opt_tr.rw"]),
+        },
+        metadata={
+            "block_size": fix.opt_trellis.block_size,
+            "group_size": fix.opt_trellis.group_size,
+            "dtype": fix.opt_trellis.dtype,
+        },
+        active_type=ConvRotInt8Tensor,
     )
 
 
@@ -243,9 +246,6 @@ def _assert_invalid_entries_fail_without_disk_reads(
     fix: _AdapterDiskFixture,
 ) -> None:
     am = fix.adapter_manifest
-    gg_ft = cast(GgufEntry, fix.gguf_manifest["weight"]).data
-    bad_gg_ft = FileTensor(gg_ft.file_ref, gg_ft.offset, torch.uint8, (4, 48))
-    bad_gg = GgufEntry(bad_gg_ft, quant_type=30, logical_shape=(4, 24))
     alpha_ref = cast(FileTensor, am["l1.alpha"]).file_ref
     complex_alpha = FileTensor(alpha_ref, 0, torch.complex64, (1,))
 
@@ -298,7 +298,6 @@ def _assert_invalid_entries_fail_without_disk_reads(
         (ValueError, "Cannot cast FileTensor", {"x.delta.weight": am["l1.dense"]}, torch.float16),
         (ValueError, "Cannot cast FileTensor", {"x.weight": am["opt.dense"]}, torch.float16),
         (ValueError, "floating-point", {"x.delta.weight": am["bad_u8"]}, None),
-        (ValueError, "divisible by 16", {"x.weight": bad_gg}, None),
     ]
     with _spy_disk_reads(monkeypatch) as (buf_reads, dir_reads):
         for exc_type, match, payload, dt in bad_cases:
@@ -324,7 +323,7 @@ def test_adapter_from_entries_validation_and_bounded_alpha(
     am = fix.adapter_manifest
     cr_entry = _cr_entry_from_manifest(fix)
     tr_entry = _trellis_entry_from_manifest(fix)
-    gg_entry = cast(GgufEntry, fix.gguf_manifest["weight"])
+    gg_entry = cast(QuantizedEntry, fix.gguf_manifest["weight"])
     entries: dict[str, AdapterEntry] = {
         "base.lora_A.weight": cast(FileTensor, am["l1.a"]),
         "base.lora_B.weight": cast(FileTensor, am["l1.b"]),
@@ -353,7 +352,7 @@ def test_adapter_from_entries_validation_and_bounded_alpha(
         + cast(FileTensor, am["opt.dense"]).nbytes
         + cr_entry.nbytes
         + tr_entry.nbytes
-        + gg_entry.data.nbytes
+        + gg_entry.nbytes
     )
     assert adapter.cache_bytes == expected_bytes
 
@@ -443,10 +442,8 @@ def test_from_entries_rejects_invalid_in_memory_before_alpha_reads(
         "a.lora_B.weight": cast(FileTensor, am["l1.b"]),
         "a.alpha": cast(FileTensor, am["l1.alpha"]),
     }
-    bad_gg_param = GgufParameter(torch.zeros((4, 48), dtype=torch.uint8), quant_type=30)
     sparse_scalar = torch.sparse_coo_tensor(torch.tensor([[0]]), torch.tensor([1.0]), (1,))
     sparse_mat = torch.sparse_coo_tensor(torch.tensor([[0], [0]]), torch.tensor([1.0]), (4, 4))
-    bad_gg_scalar = GgufParameter(torch.zeros((1, 2), dtype=torch.uint8), quant_type=30)
     wrapped_cr = nn.Parameter(fix.opt_cr, requires_grad=False)
 
     cases: list[tuple[str, dict[str, AdapterEntry], torch.dtype | None]] = [
@@ -486,11 +483,10 @@ def test_from_entries_rejects_invalid_in_memory_before_alpha_reads(
                 **first_target,
                 "z.lora_A.weight": fix.lora2_a,
                 "z.lora_B.weight": fix.lora2_b,
-                "z.alpha": bad_gg_scalar,
+                "z.alpha": wrapped_cr,
             },
             None,
         ),
-        ("divisible by 16", {**first_target, "z.weight": bad_gg_param}, None),
         ("strided", {**first_target, "z.weight": sparse_mat}, None),
         ("strided", {**first_target, "z.delta.weight": sparse_mat}, None),
         (
@@ -523,9 +519,9 @@ def test_parameter_value_does_not_mutate_caller_parameter(tmp_path: Path) -> Non
     assert p_nc.data_ptr() == orig_ptr
     torch.testing.assert_close(val.backing.make_cpu_param().data, noncontig.contiguous())
 
-    bad_gg = GgufParameter(torch.zeros((4, 48), dtype=torch.uint8), quant_type=30)
-    with pytest.raises(ValueError, match="divisible by 16"):
-        Adapter.from_entries({"a.weight": p_nc, "z.weight": bad_gg})
+    sparse_mat = torch.sparse_coo_tensor(torch.tensor([[0], [0]]), torch.tensor([1.0]), (4, 4))
+    with pytest.raises(ValueError, match="strided"):
+        Adapter.from_entries({"a.weight": p_nc, "z.weight": sparse_mat})
     assert p_nc.stride() == orig_stride
     assert p_nc.data_ptr() == orig_ptr
 
@@ -619,7 +615,7 @@ def test_file_adapter_cuda_activation_resident_and_streamed(
 ) -> None:
     fix = _build_disk_fixture(tmp_path)
     bm, am = fix.base_manifest, fix.adapter_manifest
-    gg_entry = cast(GgufEntry, fix.gguf_manifest["weight"])
+    gg_entry = cast(QuantizedEntry, fix.gguf_manifest["weight"])
     gg_ram = gg_entry.read_cpu()
     cr_entry = _cr_entry_from_manifest(fix)
 
@@ -746,7 +742,10 @@ def test_file_adapter_trellis_entry_value_cuda(tmp_path: Path) -> None:
     off_ram = ModelStore.from_entries(meta_map).bind(make_shell(meta=True), OffloadConfig())
 
     ad_file = Adapter.from_entries({"weight": tr_entry})
-    ad_ram = Adapter.from_state_dict({"weight": fix.opt_trellis})
+    tr_tensors, tr_meta = fix.opt_trellis.as_storage()
+    ad_ram = Adapter.from_entries(
+        {"weight": QuantizedEntry(ConvRotTrellisTensor, tr_tensors, dict(tr_meta), active_type=ConvRotInt8Tensor)}
+    )
     x = torch.randn(2, 64, dtype=torch.bfloat16, device="cuda")
     try:
         with (
@@ -913,7 +912,7 @@ def test_file_adapter_merge_adapter_entry_values_and_rejections(
     am = fix.adapter_manifest
     cr_entry = _cr_entry_from_manifest(fix)
     tr_entry = _trellis_entry_from_manifest(fix)
-    gg_entry = cast(GgufEntry, fix.gguf_manifest["weight"])
+    gg_entry = cast(QuantizedEntry, fix.gguf_manifest["weight"])
     fp8_path = tmp_path / "fp8.safetensors"
     _write_safetensors(fp8_path, {"w": torch.randn(32, 64, dtype=torch.bfloat16).to(torch.float8_e4m3fn)})
     fp8_ft = cast(FileTensor, CheckpointManifest.open(fp8_path)["w"])
@@ -943,7 +942,7 @@ def test_file_adapter_merge_adapter_entry_values_and_rejections(
     assert isinstance(mf.w.weight.data, ConvRotInt8Tensor)
     torch.testing.assert_close(mf.w.weight.data.dequantize(), mr.w.weight.data.dequantize(), rtol=0, atol=0)
 
-    # GgufEntry, TrellisEntry, and float8 FileTensor permanent updates reject without disk reads.
+    # Transcoded GgufTensor/ConvRotTrellisTensor and float8 FileTensor permanent updates reject without disk reads.
     ft_a64 = FileTensor(cast(FileTensor, am["l1.a"]).file_ref, 0, torch.bfloat16, (2, 64))
     ft_b64 = FileTensor(cast(FileTensor, am["l1.a"]).file_ref, 0, torch.bfloat16, (64, 2))
     ad_lora64 = Adapter.from_entries({"w.lora_A.weight": ft_a64, "w.lora_B.weight": ft_b64})
@@ -953,8 +952,8 @@ def test_file_adapter_merge_adapter_entry_values_and_rejections(
     })
     with _spy_disk_reads(monkeypatch) as (buf_reads, dir_reads):
         for shape, val_entry, delta_ad, match in (
-            ((64, 64), gg_entry, ad_lora64, "packed GGUF"),
-            ((64, 64), tr_entry, ad_lora64, "trellis"),
+            ((64, 64), gg_entry, ad_lora64, "GgufTensor"),
+            ((64, 64), tr_entry, ad_lora64, "ConvRotTrellisTensor"),
             ((32, 64), fp8_ft, ad_lora32, "float8"),
         ):
             ad_val = Adapter.from_entries({"w.weight": val_entry})

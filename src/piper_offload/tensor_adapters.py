@@ -42,6 +42,7 @@ __all__ = [
     "BindTargetTensorAdapter",
     "BroadcastMergeTensorAdapter",
     "BufferSpec",
+    "CpuActivationValidationTensorAdapter",
     "DenseMergeTensorAdapter",
     "DenseMergeValidationTensorAdapter",
     "GpuAllocator",
@@ -54,6 +55,7 @@ __all__ = [
     "PermanentUpdateValidationTensorAdapter",
     "ShardProjectionTensorAdapter",
     "SliceableTensorAdapter",
+    "TargetLayoutTensorAdapter",
     "TensorAdapter",
     "ValidationRepresentationTensorAdapter",
     "accepts_bind_target",
@@ -329,8 +331,28 @@ class PermanentUpdateValidationTensorAdapter(Protocol):
     """
 
     @staticmethod
-    def validate_permanent_update() -> None:
+    def validate_permanent_update(target: object = None) -> None:
         """Raise when the resting representation cannot be updated in place."""
+        ...
+
+
+@runtime_checkable
+class CpuActivationValidationTensorAdapter[HostStateT](Protocol):
+    """Optional preflight rejecting CPU activation for formats requiring GPU transcoding."""
+
+    @staticmethod
+    def validate_cpu_activation(state: HostStateT) -> None:
+        """Raise when ``state`` cannot execute on CPU."""
+        ...
+
+
+@runtime_checkable
+class TargetLayoutTensorAdapter(Protocol):
+    """Optional hook exposing an active GPU pool key different from ``(type(adapter), sig)``."""
+
+    @staticmethod
+    def target_layout_for_tensor(t: torch.Tensor) -> tuple[object, object]:
+        """Return ``(target_adapter_type, layout_signature)`` for an in-memory tensor."""
         ...
 
 

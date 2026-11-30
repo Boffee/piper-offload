@@ -365,7 +365,8 @@ class _ProjectedStructuredShardAdapter:
         )
 
     @staticmethod
-    def validate_permanent_update() -> NoReturn:
+    def validate_permanent_update(target: object = None) -> NoReturn:
+        del target
         raise ValueError(
             "Permanent updates to projected quantized shards are unsupported; "
             "use activation-time adapter merge instead."
@@ -441,11 +442,16 @@ class _ProjectedStructuredShardAdapter:
 
 @dataclass(slots=True, frozen=True)
 class StructuredGpu:
-    """GPU state for a structured tensor: device storage only;
-    metadata lives in the originating :class:`StructuredHost`.
+    """GPU state for a structured tensor: device storage and optional active wrapper.
+
+    When ``target`` is populated (as in :class:`PiperQuantizedAdapter`),
+    :meth:`StructuredTensorAdapter.gpu_param` wraps it directly so pooled slots
+    preserve their active target identity across heterogeneous transcoded or
+    direct refills.
     """
 
     storage: tuple[torch.Tensor | None, ...]
+    target: torch.Tensor | None = None
 
 
 class StructuredTensorAdapter[MetaT](ABC):
@@ -625,7 +631,7 @@ class StructuredTensorAdapter[MetaT](ABC):
                 and target._adapter_cls is cls
                 and target._layout_signature == layout_signature
             )
-            or matches_layout_signature(cls, layout_signature, target)
+            or (not target.is_meta and matches_layout_signature(cls, layout_signature, target))
         )
 
     @staticmethod
@@ -717,6 +723,8 @@ class StructuredTensorAdapter[MetaT](ABC):
         host: StructuredHost[MetaT],
         gpu_state: StructuredGpu,
     ) -> nn.Parameter:
+        if gpu_state.target is not None:
+            return nn.Parameter(gpu_state.target, requires_grad=False)
         return nn.Parameter(
             cls._reconstruct(gpu_state.storage, host.meta),
             requires_grad=False,

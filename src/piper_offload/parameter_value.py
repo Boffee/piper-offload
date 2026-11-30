@@ -7,11 +7,8 @@ from typing import Any, cast
 import torch
 from torch import nn
 
-from .checkpoint import GgufEntry
-from .entries import QuantizedEntry, TrellisEntry
+from .entries import QuantizedEntry
 from .file_tensor import FileTensor
-from .gguf_adapter import _convrot_group_size
-from .gguf_parameter import GGUF_COMPUTE_DTYPE
 from .host_param import HostEntry, HostParam
 from .tensor_adapter_registry import param_representation, select_adapter
 from .tensor_adapters import (
@@ -100,20 +97,12 @@ def _validate_value_entry(
     if isinstance(source, torch.Tensor):
         _validate_value_tensor(source, dtype=dtype)
         return
-    if isinstance(source, (FileTensor, QuantizedEntry, TrellisEntry)):
+    if isinstance(source, (FileTensor, QuantizedEntry)):
         compute_dtype = source.dtype
-    elif isinstance(source, GgufEntry):
-        if len(source.logical_shape) != 2:
-            raise ValueError(
-                "GGUF ConvRot sources must represent a matrix, got logical shape "
-                f"{source.logical_shape}"
-            )
-        _convrot_group_size(source.logical_shape[1])
-        compute_dtype = GGUF_COMPUTE_DTYPE
     else:
         raise TypeError(
-            "Parameter values must be torch.Tensor, FileTensor, or structured "
-            f"entries; got {type(source).__name__}."
+            "Parameter values must be torch.Tensor, FileTensor, or QuantizedEntry; "
+            f"got {type(source).__name__}."
         )
     if not compute_dtype.is_floating_point:
         raise ValueError(

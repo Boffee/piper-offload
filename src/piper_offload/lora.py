@@ -569,7 +569,8 @@ class LoRATransform:
             raise ValueError(
                 "Meta parameters can be populated only by parameter values; low-rank A/B factors are unsupported."
             )
-        adapter = host.adapter
+        representation = host.validation_representation()
+        adapter = select_adapter(representation)
         if not isinstance(adapter, LoRAMergeTensorAdapter):
             raise ValueError(f"{adapter_name(adapter)} does not support LoRA merge.")
         compute_dtype = host.compute_dtype
@@ -578,23 +579,17 @@ class LoRATransform:
         logical_shape = host.logical_shape
         rounding_seed = self._rounding_seed()
         _validate_factor_shapes(self._factors, logical_shape)
-        representation: torch.Tensor | None = None
         if any(factor.produced_shape != logical_shape for factor in self._factors):
             if not isinstance(adapter, BroadcastMergeTensorAdapter):
                 raise ValueError(
                     f"{adapter_name(adapter)} does not support broadcast additive merges; "
                     "updates must match the target's full logical shape."
                 )
-            representation = host.validation_representation()
             adapter.validate_broadcast_merge(representation)
         factors = _materialize_weight_factors(self._factors)
         if isinstance(adapter, MergeLocalityTensorAdapter):
-            if representation is None:
-                representation = host.validation_representation()
             factors = self._localize_weight_factors(representation, adapter, factors)
         if isinstance(adapter, LoRAMergeValidationTensorAdapter):
-            if representation is None:
-                representation = host.validation_representation()
             adapter.validate_lora_merge(representation, rounding_seed=rounding_seed)
         return _LoRAWeightPlan(
             adapter,

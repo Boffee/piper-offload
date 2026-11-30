@@ -1,35 +1,40 @@
-"""Tests for the shared behavior of sources that activate as ConvRot INT8."""
+"""Tests for packed scratch staging and transcode permanent-update guards."""
 
 import pytest
 import torch
+from piper_kernels.weights.convrot.int8 import ConvRotInt8Tensor
+from piper_kernels.weights.gguf import GgufTensor
 
-import piper_offload._convrot_int8_source as source_mod
-from piper_offload._convrot_int8_source import (
-    ConvRotInt8GpuTarget,
-    ConvRotInt8SourceAdapter,
-    _bucketed_scratch_bytes,
-    stage_packed_tensors,
-)
+import piper_offload.piper_quantized_adapter as pqa_mod
+from piper_offload import QuantizedEntry
 from piper_offload._transfer_priority import (
     _can_chunk,
     background_transfers,
     register_foreground_producer,
 )
-from piper_offload.gguf_adapter import GgufAdapter
-from piper_offload.trellis_adapter import TrellisAdapter
+from piper_offload.host_param import HostParam
+from piper_offload.piper_quantized_adapter import (
+    PiperQuantizedAdapter,
+    _bucketed_scratch_bytes,
+    _stage_packed_tensors,
+)
+from piper_offload.structured_adapter import StructuredGpu
+from tests.test_piper_quantized_adapter import _make_trellis_weight
 
 CUDA = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 
 
-@pytest.mark.parametrize(
-    ("adapter", "source_name"),
-    [(GgufAdapter, "packed GGUF"), (TrellisAdapter, "trellis-coded")],
-)
-def test_sources_reject_permanent_updates(
-    adapter: type[ConvRotInt8SourceAdapter], source_name: str
-) -> None:
-    with pytest.raises(ValueError, match=f"Permanent updates to {source_name} parameters"):
-        adapter.validate_permanent_update()
+def test_transcoded_sources_reject_permanent_updates() -> None:
+    gguf = GgufTensor.from_quantized(torch.zeros((8, 36), dtype=torch.uint8), quant_type=2)
+    with pytest.raises(ValueError, match="Permanent updates to GgufTensor parameters"):
+        PiperQuantizedAdapter.validate_permanent_update(gguf)
+
+    trellis = _make_trellis_weight(32, 64, block_size=16, group_size=64, seed=1)
+    tensors, meta = trellis.as_storage()
+    entry = QuantizedEntry(type(trellis), tensors, meta, active_type=ConvRotInt8Tensor)
+    host = HostParam.from_entry(entry)
+    with pytest.raises(ValueError, match="Permanent updates to transcoded ConvRotTrellisTensor"):
+        PiperQuantizedAdapter.validate_permanent_update(host.host_state)
 
 
 def test_bucketed_scratch_bytes_bounds_rounding() -> None:
@@ -55,7 +60,7 @@ def test_stage_packed_tensors_packs_aligned_views_via_transfer(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     calls: list[tuple[torch.Tensor, torch.Tensor, bool]] = []
-    real_transfer = source_mod.transfer_
+    real_transfer = pqa_mod.transfer_
 
     def _spy_transfer(
         dst: torch.Tensor, src: torch.Tensor, *, non_blocking: bool = False
@@ -63,13 +68,13 @@ def test_stage_packed_tensors_packs_aligned_views_via_transfer(
         calls.append((dst, src, non_blocking))
         real_transfer(dst, src, non_blocking=non_blocking)
 
-    monkeypatch.setattr(source_mod, "transfer_", _spy_transfer)
+    monkeypatch.setattr(pqa_mod, "transfer_", _spy_transfer)
 
     first = torch.arange(13, dtype=torch.uint8)
     empty = torch.empty((0, 3), dtype=torch.float32)
     second = torch.tensor([[1.25, -2.5], [3.5, 4.0]], dtype=torch.float32)
 
-    staged = stage_packed_tensors((first, empty, second), torch.device("cpu"), non_blocking=True)
+    staged = _stage_packed_tensors((first, empty, second), torch.device("cpu"), non_blocking=True)
 
     assert len(staged) == 3
     assert len(calls) == 3
@@ -87,17 +92,17 @@ def test_stage_packed_tensors_packs_aligned_views_via_transfer(
 
 
 def test_stage_packed_tensors_all_empty_and_rejects_non_contiguous() -> None:
-    empty = stage_packed_tensors((torch.empty(0, dtype=torch.uint8),), torch.device("cpu"))
+    empty = _stage_packed_tensors((torch.empty(0, dtype=torch.uint8),), torch.device("cpu"))
     assert empty[0].numel() == 0
 
     non_contig = torch.arange(16, dtype=torch.uint8).view(4, 4).t()
     with pytest.raises(ValueError, match="contiguous"):
-        stage_packed_tensors((non_contig,), torch.device("cpu"))
+        _stage_packed_tensors((non_contig,), torch.device("cpu"))
 
 
 def test_gpu_param_wraps_target_state() -> None:
     target = torch.zeros((4, 4), dtype=torch.float32)
-    param = ConvRotInt8SourceAdapter.gpu_param(object(), ConvRotInt8GpuTarget(target=target))
+    param = PiperQuantizedAdapter.gpu_param(object(), StructuredGpu(storage=(target,), target=target))
     assert param.data.data_ptr() == target.data_ptr()
     assert not param.requires_grad
 
@@ -107,7 +112,7 @@ def test_stage_packed_tensors_cuda_bucketing_and_background_chunking() -> None:
     nbytes = 2 * 1024 * 1024 + 512
     host = torch.randint(0, 256, (nbytes,), dtype=torch.uint8)
     with register_foreground_producer([torch.device("cuda")]), background_transfers():
-        staged = stage_packed_tensors((host,), torch.device("cuda"), non_blocking=True)
+        staged = _stage_packed_tensors((host,), torch.device("cuda"), non_blocking=True)
         assert _can_chunk(staged[0], host)
         assert staged[0].untyped_storage().nbytes() >= 3 * 1024 * 1024
         torch.cuda.synchronize()

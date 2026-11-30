@@ -28,7 +28,6 @@ from piper_offload import (
     OffloadConfig,
     ParameterDelta,
     QuantizedEntry,
-    TrellisEntry,
     host_pin_manager,
 )
 from piper_offload.file_tensor import narrow_file_tensor_contiguous
@@ -96,20 +95,21 @@ def _make_trellis_weight(
 ) -> ConvRotTrellisTensor:
     gen = torch.Generator().manual_seed(seed)
     blocks = cols // block_size
-    codes = torch.randint(0x20, 0x40, (rows, blocks), dtype=torch.uint8, generator=gen)
+    codes = torch.randint(0x20, 0x80, (rows, blocks), dtype=torch.uint8, generator=gen)
     scale = torch.rand(rows, 1, generator=gen) * 1e-3 + 1e-4
     if row_widths is None:
-        bitstreams = torch.randint(0, 256, (rows, blocks, 8), dtype=torch.uint8, generator=gen)
+        width = 12 if block_size == 16 else 28
+        bitstreams = torch.randint(0, 256, (rows, blocks, width), dtype=torch.uint8, generator=gen)
     else:
         total = int(row_widths.sum(dtype=torch.int64).item()) * blocks
         bitstreams = torch.randint(0, 256, (total,), dtype=torch.uint8, generator=gen)
-    return ConvRotTrellisTensor(
+    return ConvRotTrellisTensor.from_quantized(
         bitstreams=bitstreams,
-        block_scales=codes.view(torch.float8_e4m3fn),
+        block_scales=codes,
         scale=scale,
         block_size=block_size,
         group_size=group_size,
-        dtype=torch.bfloat16,
+        logical_dtype=torch.bfloat16,
         row_widths=row_widths,
     )
 
@@ -487,7 +487,7 @@ def test_dtensor_variable_row_convrot_trellis_entry_shard0_cpu_and_shard1_zero_r
     from torch.distributed.device_mesh import DeviceMesh
     from torch.distributed.tensor import Shard
 
-    rw = torch.tensor([4, 6, 8, 10] * 8, dtype=torch.uint8)
+    rw = torch.tensor([8, 12, 16, 12] * 8, dtype=torch.uint8)
     w = _make_trellis_weight(32, 128, block_size=16, group_size=64, row_widths=rw, seed=12)
     ref = w.dequantize()
     raw: dict[str, torch.Tensor] = {}
@@ -537,7 +537,7 @@ def test_dtensor_variable_row_convrot_trellis_entry_shard0_cuda(tmp_path: Path) 
     from torch.distributed.device_mesh import init_device_mesh
     from torch.distributed.tensor import Shard
 
-    rw = torch.tensor([17 if i % 2 == 0 else 25 for i in range(64)], dtype=torch.uint8)
+    rw = torch.tensor([20 if i % 2 == 0 else 28 for i in range(64)], dtype=torch.uint8)
     w = _make_trellis_weight(64, 128, block_size=64, group_size=64, row_widths=rw, seed=19)
     raw: dict[str, torch.Tensor] = {}
     _, km = _save_quant_slots("var_cu", w, raw)
@@ -583,19 +583,21 @@ def test_dtensor_file_entries_noncontiguous_and_source_rejections_zero_reads(
     if not DTENSOR_AVAILABLE:
         pytest.skip("DTensor required")
     from torch.distributed.device_mesh import DeviceMesh
-    from torch.distributed.tensor import Replicate, Shard
+    from torch.distributed.tensor import Shard
 
     manifest, _, entries, shapes = _create_multi_format_dtensor_fixture(tmp_path)
     gguf_path = tmp_path / "weights.gguf"
     gguf_path.write_bytes(_GGUF_FIXTURE.read_bytes())
     gg_entry = CheckpointManifest.open(gguf_path)["weight"]
-    tr_entry = TrellisEntry(
-        cast(FileTensor, manifest["tr_unif.bitstreams"]),
-        cast(FileTensor, manifest["tr_unif.block_scales"]),
-        cast(FileTensor, manifest["tr_unif.scale"]),
-        block_size=16,
-        group_size=64,
-        dtype=torch.bfloat16,
+    tr_entry = QuantizedEntry(
+        ConvRotTrellisTensor,
+        storage={
+            "bitstreams": cast(FileTensor, manifest["tr_unif.bitstreams"]),
+            "block_scales": cast(FileTensor, manifest["tr_unif.block_scales"]),
+            "scale": cast(FileTensor, manifest["tr_unif.scale"]),
+        },
+        metadata={"block_size": 16, "group_size": 64, "dtype": torch.bfloat16},
+        active_type=ConvRotInt8Tensor,
     )
     bad_cases: list[tuple[ModelStore, tuple[int, ...], tuple[int, ...], Any]] = [
         (ModelStore.from_entries({"w": entries["dense"]}), shapes["dense"], (64, 32), Shard(1)),
@@ -605,8 +607,8 @@ def test_dtensor_file_entries_noncontiguous_and_source_rejections_zero_reads(
         (ModelStore.from_entries({"w": entries["cr_int8"]}), shapes["cr_int8"], (64, 64), Shard(1)),
         (ModelStore.from_entries({"w": entries["cr_nvfp4"]}), shapes["cr_nvfp4"], (256, 64), Shard(1)),
         (ModelStore.from_entries({"w": entries["tr_unif"]}), shapes["tr_unif"], (64, 64), Shard(1)),
-        (ModelStore.from_entries({"w": gg_entry}), (64, 64), (64, 64), Replicate()),
-        (ModelStore.from_entries({"w": tr_entry}), (64, 128), (64, 128), Replicate()),
+        (ModelStore.from_entries({"w": gg_entry}), (64, 64), (64, 32), Shard(1)),
+        (ModelStore.from_entries({"w": tr_entry}), (64, 128), (64, 64), Shard(1)),
     ]
     direct_dense_host = HostParam.from_entry(entries["dense"])
     direct_gg_host = HostParam.from_entry(gg_entry)
@@ -621,12 +623,64 @@ def test_dtensor_file_entries_noncontiguous_and_source_rejections_zero_reads(
                 store.bind(sh)
         with pytest.raises(NotImplementedError, match="not yet supported"):
             HostParam.project_dtensor(direct_dense_host, _make_meta_dtensor_param(mesh, (64, 64), (64, 32), [Shard(1)]))
-        with pytest.raises(NotImplementedError, match="without an nn.Parameter subclass wrapper"):
-            HostParam.project_dtensor(direct_gg_host, _make_meta_dtensor_param(mesh, (64, 64), (64, 64), [Replicate()]))
+        with pytest.raises(NotImplementedError, match="does not support column"):
+            HostParam.project_dtensor(direct_gg_host, _make_meta_dtensor_param(mesh, (64, 64), (64, 32), [Shard(1)]))
 
     with ParallelExecutor(["cpu", "cpu"]) as ex, _spy_disk_reads(monkeypatch) as (buf_reads, dir_reads):
         ex.run(check_rank)
     assert not buf_reads and not dir_reads
+
+
+@CUDA
+def test_dtensor_gguf_entry_replicate_and_shard0_cuda(tmp_path: Path) -> None:
+    if not DTENSOR_AVAILABLE:
+        pytest.skip("DTensor required")
+    from torch.distributed.device_mesh import init_device_mesh
+    from torch.distributed.tensor import Replicate, Shard
+
+    gguf_path = tmp_path / "weights.gguf"
+    gguf_path.write_bytes(_GGUF_FIXTURE.read_bytes())
+    gg_entry = cast(QuantizedEntry, CheckpointManifest.open(gguf_path)["weight"])
+    file_store = ModelStore.from_entries({"w": gg_entry})
+    x = torch.randn(2, 64, dtype=torch.bfloat16, device="cuda:0")
+
+    def ref_slice(start: int, end: int) -> torch.Tensor:
+        w_cpu = gg_entry.slice_rows(start, end).read_cpu()
+        tensors, meta = w_cpu.as_storage()
+        w_cuda = type(w_cpu).from_storage({k: v.cuda() for k, v in tensors.items()}, meta)
+        dst = w_cuda.empty_active(ConvRotInt8Tensor, device="cuda:0")
+        w_cuda.transcode_into(dst)
+        return F.linear(x, dst).detach().cpu()
+
+    with SequentialExecutor("cuda:0") as ex:
+        def run_rank(rank: int) -> tuple[torch.Tensor, torch.Tensor]:
+            mesh = init_device_mesh("cuda", (2,))
+            sh_rep, sh_s0 = nn.Module(), nn.Module()
+            sh_rep.w = _make_meta_dtensor_param(mesh, (64, 64), (64, 64), [Replicate()])
+            sh_s0.w = _make_meta_dtensor_param(mesh, (64, 64), (32, 64), [Shard(0)])
+            sh_rep.eval().requires_grad_(False)
+            sh_s0.eval().requires_grad_(False)
+            off_rep, off_s0 = file_store.bind(sh_rep), file_store.bind(sh_s0)
+            try:
+                with (
+                    activated_model(off_rep, "cuda:0") as act_rep,
+                    activated_model(off_s0, "cuda:0") as act_s0,
+                    torch.inference_mode(),
+                ):
+                    return (
+                        F.linear(x, act_rep.w.to_local()).detach().cpu(),
+                        F.linear(x, act_s0.w.to_local()).detach().cpu(),
+                    )
+            finally:
+                off_rep.deactivate()
+                off_s0.deactivate()
+
+        (rep0, s0_0), (rep1, s0_1) = ex.run(run_rank)
+    expected_full = ref_slice(0, 64)
+    torch.testing.assert_close(rep0, expected_full, rtol=0, atol=0)
+    torch.testing.assert_close(rep1, expected_full, rtol=0, atol=0)
+    torch.testing.assert_close(s0_0, ref_slice(0, 32), rtol=0, atol=0)
+    torch.testing.assert_close(s0_1, ref_slice(32, 64), rtol=0, atol=0)
 
 
 def _local_shape_for_mesh(
@@ -795,7 +849,7 @@ def test_dtensor_variable_row_trellis_corrupt_row_widths_and_truncated_bitstream
     from torch.distributed.device_mesh import DeviceMesh
     from torch.distributed.tensor import Shard
 
-    rw = torch.tensor([4, 6, 8, 10] * 8, dtype=torch.uint8)
+    rw = torch.tensor([8, 12, 16, 12] * 8, dtype=torch.uint8)
     w = _make_trellis_weight(32, 128, block_size=16, group_size=64, row_widths=rw, seed=29)
     tensors, meta = w.as_storage()
     # Truncate bitstreams to fit rank 0 (first 16 rows) but NOT all 32 rows.

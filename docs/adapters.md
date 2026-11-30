@@ -3,8 +3,8 @@
 An `Adapter` is reusable host state containing LoRA factors, full-rank additive
 deltas, complete parameter values, or a combination. Construct one in memory with
 `Adapter.from_state_dict()`, or pass handle-free `FileTensor` and structured
-entries (`QuantizedEntry`, `TrellisEntry`, `GgufEntry`, or frozen PyTorch
-tensors, plain or structured, normalized to CPU) to `Adapter.from_entries()`
+entries (`QuantizedEntry` or frozen PyTorch tensors, plain or structured,
+normalized to CPU) to `Adapter.from_entries()`
 without reading weight payloads from disk. Apply it for one model use through
 `ModelCache`, or permanently with `merge_adapter()`.
 

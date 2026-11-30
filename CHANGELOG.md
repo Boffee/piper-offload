@@ -5,6 +5,29 @@ All notable changes to Piper Offload are documented here. Versions follow the po
 
 ## [Unreleased]
 
+### Breaking
+
+- Unified GGUF and Trellis offload onto `QuantizedEntry` and
+  `PiperQuantizedAdapter` over `piper-kernels`' `QuantizedWeight` contract
+  (`GgufTensor`, `ConvRotTrellisTensor`, `WeightCapabilities`,
+  `default_active_type`, `empty_active()`, `transcode_into()`,
+  `row_slice_plan()`, `cpu_validated_slots` / `validate_cpu_slots()`):
+  - Removed `GgufEntry`, `GgufParameter`, `GgufAdapter`, `TrellisEntry`,
+    `TrellisParameter`, `TrellisAdapter`, and `_convrot_int8_source.py`.
+  - `CheckpointManifest.open("*.gguf")` now returns
+    `QuantizedEntry(GgufTensor, ...)` for quantized tensors (and `FileTensor`
+    for plain floats); `QuantizedEntry.slice_rows(start, end)` provides
+    generic zero-I/O row slicing for any `QuantizedWeight` implementing
+    `row_slice_plan()`.
+  - `QuantizedEntry(..., active_type=...)` enables storage-to-active GPU
+    transcoding (e.g., `GgufTensor` defaulting to `ConvRotInt8Tensor`, or
+    opt-in `QuantizedEntry(ConvRotTrellisTensor, ..., active_type=ConvRotInt8Tensor)`
+    for activation-time LoRA/dense merges), sharing VRAM pool slots across
+    heterogeneous formats targeting the same active layout, and adding
+    `Replicate` / `Shard(0)` DTensor projection for `GgufTensor` entries.
+  - Requires a `piper-kernels` release including the `QuantizedWeight`
+    transcoding and `GgufTensor` contract (Boffee/piper-kernels#401).
+
 ### Added
 
 - Added entry-backed resource specs: `ModelSpec(entries=...)` binds
@@ -18,30 +41,29 @@ All notable changes to Piper Offload are documented here. Versions follow the po
   `ModelStore.entry_names`, `ModelStore.schema()`, `EntrySchema`,
   `Adapter.from_entries()`, `AdapterEntry`, `LoRAFactor.from_entries()`,
   `ParameterDelta.from_entries()`, `ParameterValue.from_entry()`,
-  `QuantizedEntry`, `TrellisEntry`, and `HostParam`-driven activation
-  planning): `ModelStore.from_entries()` and `Adapter.from_entries()`
-  construct reusable stores and adapters directly from `FileTensor`,
-  `QuantizedEntry`, `TrellisEntry`, `GgufEntry`, and frozen PyTorch tensor
-  entries (plain or structured) without retaining open file handles or reading
-  weight payloads at construction (reading only small `<= 16`-byte `.alpha`
-  scalars when present). `ModelStore.from_entries()` classifies parameters vs.
-  buffers at `bind()`, keeps file-backed base weights as lightweight resting
-  `meta` shells while preserving partial LoRAs and `ParameterValue` rejection
-  via `HostParam` availability checks, projects handle-free `FileTensor` and
-  `QuantizedEntry` weights onto all-`Replicate` and contiguous `Shard(0)`
-  `DTensor` shells without reading weight payloads at bind (including
-  variable-row `ConvRotTrellisTensor` `Shard(0)` via `row_widths`), validates
-  file-backed `TrellisEntry.row_widths` before GPU decoding, and supports
-  session-owned CPU materialization with full rollback to resting `meta` on
-  deactivation or mid-install read errors. `Adapter.from_entries()` stages
-  file-backed LoRA, dense delta, and value updates for CUDA activation
-  (including contiguous `Shard(0)` and rank-1 `Shard(1)` `DTensor` localization)
-  and permanent `merge_adapter()` (including broadcasts onto resting-`meta`
-  file-backed bases). Also fixed `PinManager._transfer_uncached_file_tensor()` to honor
+  `QuantizedEntry`, and `HostParam`-driven activation planning):
+  `ModelStore.from_entries()` and `Adapter.from_entries()` construct reusable
+  stores and adapters directly from `FileTensor`, `QuantizedEntry`, and frozen
+  PyTorch tensor entries (plain or structured) without retaining open file
+  handles or reading weight payloads at construction (reading only small
+  `<= 16`-byte `.alpha` scalars when present). `ModelStore.from_entries()`
+  classifies parameters vs. buffers at `bind()`, keeps file-backed base weights
+  as lightweight resting `meta` shells while preserving partial LoRAs and
+  `ParameterValue` rejection via `HostParam` availability checks, projects
+  handle-free `FileTensor` and `QuantizedEntry` weights onto all-`Replicate`
+  and contiguous `Shard(0)` `DTensor` shells without reading weight payloads at
+  bind (including `GgufTensor` and variable-row `ConvRotTrellisTensor`
+  `Shard(0)` via `row_widths`), validates file-backed `cpu_validated_slots`
+  (such as `row_widths`) before GPU decoding, and supports session-owned CPU
+  materialization with full rollback to resting `meta` on deactivation or
+  mid-install read errors. `Adapter.from_entries()` stages file-backed LoRA,
+  dense delta, and value updates for CUDA activation (including contiguous
+  `Shard(0)` and rank-1 `Shard(1)` `DTensor` localization) and permanent
+  `merge_adapter()` (including broadcasts onto resting-`meta` file-backed
+  bases). Also fixed `PinManager._transfer_uncached_file_tensor()` to honor
   destination inference mode across buffered and staged fallback copies.
 - Added handle-free checkpoint ingestion primitives `FileRef`, `FileTensor`,
-  `GgufEntry`, and `CheckpointManifest` (exported from top-level
-  `piper_offload`): `FileTensor(file, offset, dtype, shape)` describes a
+  and `CheckpointManifest` (exported from top-level `piper_offload`): `FileTensor(file, offset, dtype, shape)` describes a
   contiguous payload at `offset` in a `FileRef`, deriving `nbytes` from its
   shape and dtype and rejecting ranges outside `file.size`. `CheckpointManifest`
   parses single `.safetensors`, sharded `*.safetensors.index.json`

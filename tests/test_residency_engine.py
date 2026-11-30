@@ -13,6 +13,10 @@ import pytest
 import torch
 from torch import nn
 
+from piper_kernels.weights.convrot.int8 import ConvRotInt8Tensor
+from piper_kernels.weights.convrot.trellis import ConvRotTrellisTensor
+from piper_kernels.weights.gguf import GgufTensor
+
 from piper_offload import (
     Adapter,
     BlockCompileConfig,
@@ -21,11 +25,11 @@ from piper_offload import (
     ModelSpec,
     ModelStore,
     OffloadConfig,
-    TrellisParameter,
+    QuantizedEntry,
     auto_offload_paths,
     merge_adapter,
 )
-from piper_offload.host_module import HostModuleLoadPlan, HostModuleStore, HostModuleTarget
+from piper_offload.host_module import HostModuleLoadPlan, HostModuleTarget
 from piper_offload.host_param import HostParam
 from piper_offload.offload_config import _estimate_tensor_bytes
 from piper_offload.residency_engine import _ExecutionPredictor, _wait_for_prefetch
@@ -36,7 +40,7 @@ from piper_offload.vram_pool import (
     VramSlot,
     estimate_plan_gpu_bytes,
 )
-from tests._gguf_helpers import GGUFParameter, packed_q4_0
+from tests._gguf_helpers import packed_q4_0
 from tests.conftest import (
     Interrupt,
     activated_model,
@@ -1313,61 +1317,68 @@ class TestResidencyEngineCuda:
     def test_packed_adapters_report_exact_gpu_target_bytes(self) -> None:
         # GGUF Q4_0 (64, 64) -> host 2304 B, GPU ConvRot INT8 = 64*64 + 64*4 = 4352 B.
         packed = packed_q4_0(64, 64, generator=torch.Generator().manual_seed(0))
-        gguf_param = GGUFParameter(packed, requires_grad=False, quant_type=2)
+        gguf_param = nn.Parameter(GgufTensor.from_quantized(packed, quant_type=2), requires_grad=False)
         gguf_host = HostParam(gguf_param)
         assert gguf_host.cache_bytes == 2304
         assert gguf_host.gpu_target_bytes == 64 * 64 + 64 * 4
 
-        # Trellis 3-bpw (64, 256) with optional act_per_tensor_scale.
+        # Transcoded Trellis (64, 256) -> ConvRotInt8Tensor with optional act_per_tensor_scale.
         rows, cols = 64, 256
         gen = torch.Generator().manual_seed(1)
-        trellis_no_act = TrellisParameter(
-            torch.randint(0, 256, (rows, 1, 96), dtype=torch.uint8, generator=gen),
-            torch.randint(0x20, 0x40, (rows, 1), dtype=torch.uint8, generator=gen).view(
-                torch.float8_e4m3fn
-            ),
-            torch.rand(rows, 1, generator=gen) * 1e-3 + 1e-4,
-            block_size=256,
-            group_size=256,
+        bitstreams = torch.randint(0, 256, (rows, 1, 100), dtype=torch.uint8, generator=gen)
+        block_scales = torch.randint(0x20, 0x80, (rows, 1), dtype=torch.uint8, generator=gen)
+        scale = torch.rand(rows, 1, generator=gen) * 1e-3 + 1e-4
+        trellis_meta = {"block_size": 256, "group_size": 256, "dtype": torch.bfloat16}
+        trellis_no_act_entry = QuantizedEntry(
+            ConvRotTrellisTensor,
+            storage={"bitstreams": bitstreams, "block_scales": block_scales, "scale": scale},
+            metadata=trellis_meta,
+            active_type=ConvRotInt8Tensor,
         )
-        trellis_with_act = TrellisParameter(
-            trellis_no_act.bitstreams.clone(),
-            trellis_no_act.block_scales.clone(),
-            trellis_no_act.scale.clone(),
-            block_size=256,
-            group_size=256,
-            act_per_tensor_scale=torch.tensor(0.5),
+        trellis_with_act_entry = QuantizedEntry(
+            ConvRotTrellisTensor,
+            storage={
+                "bitstreams": bitstreams.clone(),
+                "block_scales": block_scales.clone(),
+                "scale": scale.clone(),
+                "act_per_tensor_scale": torch.tensor(0.5),
+            },
+            metadata=trellis_meta,
+            active_type=ConvRotInt8Tensor,
         )
-        t_host_no_act = HostParam(trellis_no_act)
-        t_host_with_act = HostParam(trellis_with_act)
+        t_host_no_act = HostParam.from_entry(trellis_no_act_entry)
+        t_host_with_act = HostParam.from_entry(trellis_with_act_entry)
         assert t_host_no_act.gpu_target_bytes == rows * cols + rows * 4
         assert t_host_no_act.gpu_target_bytes > t_host_no_act.cache_bytes
         assert t_host_with_act.gpu_target_bytes == rows * cols + rows * 4 + 4
 
         class PackedBlock(nn.Module):
-            def __init__(self, weight: nn.Parameter) -> None:
+            def __init__(self, shape: tuple[int, int]) -> None:
                 super().__init__()
-                self.weight = weight
+                self.weight = nn.Parameter(torch.empty(shape, dtype=torch.bfloat16, device="meta"), requires_grad=False)
 
         class PackedModel(nn.Module):
             def __init__(self) -> None:
                 super().__init__()
-                self.blocks = nn.ModuleList(
-                    [PackedBlock(gguf_param), PackedBlock(trellis_with_act)]
-                )
+                self.blocks = nn.ModuleList([PackedBlock((64, 64)), PackedBlock((rows, cols))])
                 self.requires_grad_(False)
 
         model = PackedModel()
-        plan0 = HostModuleStore.from_module(model.blocks[0]).bind(model.blocks[0]).resolve_load_plan()
-        plan1 = HostModuleStore.from_module(model.blocks[1]).bind(model.blocks[1]).resolve_load_plan()
+        store = ModelStore.from_entries(
+            {
+                "blocks.0.weight": gguf_param,
+                "blocks.1.weight": trellis_with_act_entry,
+            }
+        )
         expected_b0 = rows * 64 + rows * 4
         expected_b1 = rows * cols + rows * 4 + 4
-        assert estimate_plan_gpu_bytes(plan0) == expected_b0
-        assert estimate_plan_gpu_bytes(plan1) == expected_b1
+        plan0 = resident_instance(store.bind(model)).resolve_load_plan()
+        assert estimate_plan_gpu_bytes(plan0) == expected_b0 + expected_b1
 
         if torch.cuda.is_available():
-            offloader = ModelOffloader.from_module(
-                model,
+            model_cuda = PackedModel()
+            offloader = store.bind(
+                model_cuda,
                 OffloadConfig(
                     offload_paths=("blocks",),
                     vram_budget_bytes=expected_b0 + expected_b1,
@@ -1497,31 +1508,32 @@ class TestResidencyEngineCuda:
     def test_auto_offload_paths_estimates_packed_bytes_for_gguf_trellis_and_projected_shard(
         self,
     ) -> None:
-        from piper_kernels.weights.convrot.int8 import ConvRotInt8Tensor
-
         from piper_offload.piper_quantized_adapter import PiperQuantizedAdapter, _PiperQuantizedMeta
         from piper_offload.structured_adapter import StructuredHost, _ProjectedStructuredShard
 
         # 1. GGUF Q4_0 (64, 64): packed = 2304 B (vs dense BF16 = 8192 B)
-        gguf_param = GGUFParameter(
-            packed_q4_0(64, 64, generator=torch.Generator().manual_seed(2)),
+        gguf_param = nn.Parameter(
+            GgufTensor.from_quantized(
+                packed_q4_0(64, 64, generator=torch.Generator().manual_seed(2)),
+                quant_type=2,
+            ),
             requires_grad=False,
-            quant_type=2,
         )
         assert _estimate_tensor_bytes(gguf_param) == 2304
 
-        # 2. Trellis 3-bpw (64, 256): packed = 6144 + 64 + 256 = 6464 B (vs dense BF16 = 32768 B)
+        # 2. Trellis (64, 256) with 100-byte bitstreams: packed = 6400 + 64 + 256 = 6720 B
         gen = torch.Generator().manual_seed(3)
-        trellis_param = TrellisParameter(
-            torch.randint(0, 256, (64, 1, 96), dtype=torch.uint8, generator=gen),
-            torch.randint(0x20, 0x40, (64, 1), dtype=torch.uint8, generator=gen).view(
-                torch.float8_e4m3fn
+        trellis_param = nn.Parameter(
+            ConvRotTrellisTensor.from_quantized(
+                torch.randint(0, 256, (64, 1, 100), dtype=torch.uint8, generator=gen),
+                torch.randint(0x20, 0x80, (64, 1), dtype=torch.uint8, generator=gen),
+                torch.rand(64, 1, generator=gen) * 1e-3 + 1e-4,
+                block_size=256,
+                group_size=256,
             ),
-            torch.rand(64, 1, generator=gen) * 1e-3 + 1e-4,
-            block_size=256,
-            group_size=256,
+            requires_grad=False,
         )
-        assert _estimate_tensor_bytes(trellis_param) == 64 * 96 + 64 + 64 * 4
+        assert _estimate_tensor_bytes(trellis_param) == 64 * 100 + 64 + 64 * 4
 
         # 3. _ProjectedStructuredShard: int8 qdata (4096 B) + float32 scale (256 B) = 4352 B
         #    (vs logical meta BF16 = 8192 B).
@@ -1536,6 +1548,7 @@ class TestResidencyEngineCuda:
                     wrapper_type=ConvRotInt8Tensor,
                     storage_names=("qdata", "scale"),
                     metadata=(("dtype", torch.bfloat16), ("group_size", 64)),
+                    active_type=ConvRotInt8Tensor,
                 ),
                 logical_shape=(64, 64),
                 target_shapes=((64, 64), (64, 1)),

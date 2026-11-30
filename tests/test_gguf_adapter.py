@@ -1,31 +1,48 @@
-"""Tests for direct GGUF-to-ConvRot INT8 offload."""
+"""Tests for unified GGUF-to-ConvRot INT8 offload via PiperQuantizedAdapter."""
 
 from typing import Any
 
 import pytest
 import torch
 import torch.nn.functional as F
+from piper_kernels.gguf import GGUFQuantizationType
+from piper_kernels.weights.convrot.int8 import ConvRotInt8Tensor
+from piper_kernels.weights.gguf import GgufTensor
 from torch import nn
 
-from piper_offload import Adapter, ModelOffloader, ModelStore, OffloadConfig, merge_adapter
+from piper_offload import (
+    Adapter,
+    ModelOffloader,
+    ModelStore,
+    OffloadConfig,
+    QuantizedEntry,
+    merge_adapter,
+    requires_activation,
+)
 from piper_offload._parameter_update import build_parameter_transform
-from piper_offload.gguf_adapter import GgufAdapter
+from piper_offload.host_param import HostParam
 from piper_offload.lora import LoRATransform, ScaledLoRAFactor
 from piper_offload.parameter_delta import ParameterDelta
-from piper_offload.host_param import HostParam
+from piper_offload.piper_quantized_adapter import PiperQuantizedAdapter
 from piper_offload.tensor_adapter_registry import param_representation
-from tests._gguf_helpers import GGUFParameter, packed_q4_0, packed_q8_0
+from tests._gguf_helpers import packed_q4_0, packed_q8_0
 
 CUDA = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
-QUANT_TYPE = 2  # Q4_0: 32 values per 18-byte block.
+QUANT_TYPE = GGUFQuantizationType.Q4_0
+
+
+def _transcode_reference(packed: torch.Tensor, *, quant_type: int | GGUFQuantizationType) -> ConvRotInt8Tensor:
+    src = GgufTensor.from_quantized(packed.cuda(), quant_type=quant_type)
+    dst = src.empty_active(ConvRotInt8Tensor, device="cuda")
+    src.transcode_into(dst)
+    return dst
 
 
 @pytest.fixture()
-def w() -> GGUFParameter:
-    return GGUFParameter(
-        torch.zeros((4, 36), dtype=torch.uint8),
+def w() -> nn.Parameter:
+    return nn.Parameter(
+        GgufTensor.from_quantized(torch.zeros((4, 36), dtype=torch.uint8), quant_type=QUANT_TYPE),
         requires_grad=False,
-        quant_type=QUANT_TYPE,
     )
 
 
@@ -34,19 +51,20 @@ def _quantized_weight(
     *,
     rows: int = 64,
     features: int = 64,
-    quant_type: int = QUANT_TYPE,
-) -> tuple[torch.Tensor, torch.Tensor, int]:
+    quant_type: int | GGUFQuantizationType = QUANT_TYPE,
+) -> tuple[nn.Parameter, torch.Tensor, GGUFQuantizationType]:
+    qtype = GGUFQuantizationType(quant_type)
     generator = torch.Generator().manual_seed(seed)
     packed = (
         packed_q8_0(rows, features, generator=generator)
-        if quant_type == 8
+        if qtype == GGUFQuantizationType.Q8_0
         else packed_q4_0(rows, features, generator=generator)
     )
-    return GGUFParameter(packed, requires_grad=False, quant_type=quant_type), packed, quant_type
+    param = nn.Parameter(GgufTensor.from_quantized(packed, quant_type=qtype), requires_grad=False)
+    return param, packed, qtype
 
 
-def _materialize(weight: torch.Tensor) -> tuple[HostParam, Any, torch.Tensor]:
-    assert isinstance(weight, nn.Parameter)
+def _materialize(weight: nn.Parameter) -> tuple[HostParam, Any, Any]:
     host = HostParam(weight)
     state = host.allocate_gpu_storage(torch.device("cuda"))
     param = host.make_gpu_param(state)
@@ -56,123 +74,103 @@ def _materialize(weight: torch.Tensor) -> tuple[HostParam, Any, torch.Tensor]:
 
 
 class TestGGUFSource:
-    def test_adapter_derives_logical_layout(self, w: GGUFParameter) -> None:
-        assert GgufAdapter.logical_shape(w) == (4, 64)
-        assert GgufAdapter.compute_dtype(w) is torch.bfloat16
+    def test_adapter_derives_logical_layout(self, w: nn.Parameter) -> None:
+        rep = param_representation(w)
+        assert isinstance(rep, GgufTensor)
+        assert PiperQuantizedAdapter.logical_shape(rep) == (4, 64)
+        assert PiperQuantizedAdapter.compute_dtype(rep) is torch.bfloat16
+        assert requires_activation(w)
 
-        state = GgufAdapter.capture_host(w)
-        assert state.data.data_ptr() == w.as_tensor().data_ptr()
-        torch.testing.assert_close(state.data, w.as_tensor().view(torch.uint8))
-        assert state.quant_type == QUANT_TYPE
+        state = PiperQuantizedAdapter.capture_host(rep)
+        (packed,) = PiperQuantizedAdapter.storage_tensors(state)
+        assert isinstance(packed, torch.Tensor)
+        assert packed.data_ptr() == rep.packed.data_ptr()
+        torch.testing.assert_close(packed, rep.packed)
+        assert state.meta.wrapper_type is GgufTensor
+        assert state.meta.active_type is ConvRotInt8Tensor
         assert state.logical_shape == (4, 64)
-        assert state.group_size == 64
-        assert GgufAdapter.cache_bytes(state) == state.data.nbytes
-
-        (packed,) = GgufAdapter.storage_tensors(state)
-        assert packed is state.data
+        assert PiperQuantizedAdapter.cache_bytes(state) == packed.nbytes
         assert type(packed) is torch.Tensor
         assert packed.dtype is torch.uint8
-        assert tuple(packed.shape) == tuple(w.as_tensor().shape)
+        assert tuple(packed.shape) == (4, 36)
 
-    def test_matches_existing_gguf_parameter_contract(self) -> None:
-        weight, packed, _quant_type = _quantized_weight(0)
-        assert isinstance(weight, GGUFParameter)
-        assert GgufAdapter.matches(weight)
+    def test_roundtrips_cpu_param_zero_copy(self) -> None:
+        weight, packed, qtype = _quantized_weight(0)
+        rep = param_representation(weight)
+        assert PiperQuantizedAdapter.matches(rep)
 
-        state = GgufAdapter.capture_host(weight)
-        rebuilt = GgufAdapter.cpu_param(state)
-        assert isinstance(rebuilt, GGUFParameter)
-        assert rebuilt.quant_type == weight.quant_type
-        assert rebuilt.quant_shape == weight.quant_shape
-        assert rebuilt.as_tensor().data_ptr() == state.data.data_ptr()
-        assert rebuilt.as_tensor().data_ptr() == packed.data_ptr()
-        torch.testing.assert_close(rebuilt.as_tensor(), packed)
+        state = PiperQuantizedAdapter.capture_host(rep)
+        rebuilt = PiperQuantizedAdapter.cpu_param(state)
+        rebuilt_rep = param_representation(rebuilt)
+        assert isinstance(rebuilt_rep, GgufTensor)
+        assert rebuilt_rep.quant_type == qtype
+        assert rebuilt_rep.shape == (64, 64)
+        assert rebuilt_rep.packed.data_ptr() == packed.data_ptr()
+        torch.testing.assert_close(rebuilt_rep.packed, packed)
 
     def test_does_not_match_arbitrary_packed_tensor(self) -> None:
-        assert not GgufAdapter.matches(torch.zeros((4, 36), dtype=torch.uint8))
+        assert not PiperQuantizedAdapter.matches(torch.zeros((4, 36), dtype=torch.uint8))
 
-    def test_tensor_id_tracks_packed_storage(self, w: GGUFParameter) -> None:
-        alias = GGUFParameter(
-            w.as_tensor(),
-            requires_grad=False,
-            quant_type=w.quant_type,
-        )
-        clone = GGUFParameter(
-            w.as_tensor().clone(),
-            requires_grad=False,
-            quant_type=w.quant_type,
-        )
-        conflicting_shape = GGUFParameter(
-            w.as_tensor(),
-            requires_grad=False,
-            quant_type=w.quant_type,
-        )
-        conflicting_shape.quant_shape = torch.Size((2, 128))
+    def test_tensor_id_tracks_packed_storage(self, w: nn.Parameter) -> None:
+        rep = param_representation(w)
+        assert isinstance(rep, GgufTensor)
+        alias = GgufTensor.from_quantized(rep.packed, quant_type=rep.quant_type)
+        clone = GgufTensor.from_quantized(rep.packed.clone(), quant_type=rep.quant_type)
 
-        assert GgufAdapter.tensor_id(w) == GgufAdapter.tensor_id(alias)
-        assert GgufAdapter.tensor_id(w) != GgufAdapter.tensor_id(clone)
-        assert GgufAdapter.tensor_id(w) != GgufAdapter.tensor_id(conflicting_shape)
+        assert PiperQuantizedAdapter.tensor_id(rep) == PiperQuantizedAdapter.tensor_id(alias)
+        assert PiperQuantizedAdapter.tensor_id(rep) != PiperQuantizedAdapter.tensor_id(clone)
 
-    @pytest.mark.parametrize(
-        ("features", "expected_group_size"),
-        [(32, 16), (128, 64), (256, 256)],
-    )
-    def test_derives_largest_supported_group_size(
-        self,
-        features: int,
-        expected_group_size: int,
-    ) -> None:
-        weight, _packed, _quant_type = _quantized_weight(
-            features,
-            rows=4,
-            features=features,
+    def test_layout_signature_ignores_quant_type_and_matches_native_convrot_int8(self) -> None:
+        q4, _p4, _qt4 = _quantized_weight(11, rows=64, features=64, quant_type=GGUFQuantizationType.Q4_0)
+        q8, _p8, _qt8 = _quantized_weight(12, rows=64, features=64, quant_type=GGUFQuantizationType.Q8_0)
+        wider, _pw, _qtw = _quantized_weight(13, rows=64, features=128, quant_type=GGUFQuantizationType.Q4_0)
+        native_int8 = ConvRotInt8Tensor.from_quantized(
+            torch.zeros((64, 64), dtype=torch.int8),
+            torch.ones((64, 1), dtype=torch.float32),
+            group_size=64,
         )
 
-        state = GgufAdapter.capture_host(weight)
-
-        assert state.group_size == expected_group_size
-
-    def test_rejects_width_without_supported_group(self) -> None:
-        weight = GGUFParameter(
-            torch.zeros((4, 7)),
-            requires_grad=False,
-            quant_type=0,
+        q4_rep, q8_rep, wider_rep = (
+            param_representation(q4),
+            param_representation(q8),
+            param_representation(wider),
         )
+        assert PiperQuantizedAdapter.tensor_id(q4_rep) != PiperQuantizedAdapter.tensor_id(q8_rep)
+        assert PiperQuantizedAdapter.layout_signature(q4_rep) == PiperQuantizedAdapter.layout_signature(q8_rep)
+        assert PiperQuantizedAdapter.layout_signature(q4_rep) == PiperQuantizedAdapter.layout_signature(native_int8)
+        assert PiperQuantizedAdapter.layout_signature(q4_rep) != PiperQuantizedAdapter.layout_signature(wider_rep)
 
-        with pytest.raises(ValueError, match="in_features divisible by 16"):
-            GgufAdapter.capture_host(weight)
-
-    def test_layout_signature_ignores_quant_type_and_tracks_target_layout(self) -> None:
-        q4, _p4, _qt4 = _quantized_weight(11, rows=64, features=64, quant_type=2)
-        q8, _p8, _qt8 = _quantized_weight(12, rows=64, features=64, quant_type=8)
-        wider, _pw, _qtw = _quantized_weight(13, rows=64, features=128, quant_type=2)
-
-        assert GgufAdapter.tensor_id(q4) != GgufAdapter.tensor_id(q8)
-        assert GgufAdapter.layout_signature(q4) == GgufAdapter.layout_signature(q8)
-        assert GgufAdapter.layout_signature(q4) != GgufAdapter.layout_signature(wider)
-
-    def test_model_store_bind_accepts_differing_quant_types_and_rejects_shape_mismatch(
-        self,
-    ) -> None:
-        def _shell(weight: torch.Tensor) -> nn.Linear:
-            assert isinstance(weight, nn.Parameter)
+    def test_model_store_bind_accepts_differing_quant_types_and_rejects_shape_mismatch(self) -> None:
+        def _shell(weight: nn.Parameter) -> nn.Linear:
             mod = nn.Linear(64, 64, bias=False, device="meta")
             mod.weight = weight
             return mod.requires_grad_(False)
 
-        q4, q4_packed, _qt4 = _quantized_weight(14, rows=64, features=64, quant_type=2)
-        q8, _q8_packed, _qt8 = _quantized_weight(15, rows=64, features=64, quant_type=8)
-        wider, _pw, _qtw = _quantized_weight(16, rows=64, features=128, quant_type=2)
+        q4, q4_packed, _qt4 = _quantized_weight(14, rows=64, features=64, quant_type=GGUFQuantizationType.Q4_0)
+        q8, _q8_packed, _qt8 = _quantized_weight(15, rows=64, features=64, quant_type=GGUFQuantizationType.Q8_0)
+        wider, _pw, _qtw = _quantized_weight(16, rows=64, features=128, quant_type=GGUFQuantizationType.Q4_0)
         store = ModelStore.from_module(_shell(q4))
 
         shell_q8 = _shell(q8)
         store.bind(shell_q8)
-        assert isinstance(shell_q8.weight, GGUFParameter)
-        assert shell_q8.weight.quant_type == 2
-        torch.testing.assert_close(shell_q8.weight.as_tensor(), q4_packed)
+        bound = param_representation(shell_q8.weight)
+        assert isinstance(bound, GgufTensor)
+        assert bound.quant_type == GGUFQuantizationType.Q4_0
+        torch.testing.assert_close(bound.packed, q4_packed)
 
         with pytest.raises(ValueError, match="layout mismatch"):
             store.bind(_shell(wider))
+
+    def test_cpu_activation_rejected_before_shell_mutation(self) -> None:
+        weight, _packed, _qt = _quantized_weight(17)
+        model = nn.Linear(64, 64, bias=False, device="meta").requires_grad_(False)
+        store = ModelStore.from_entries({"weight": weight})
+        offloader = store.bind(model)
+
+        with pytest.raises(ValueError, match="requires CUDA activation"):
+            offloader.activate("cpu")
+
+        assert isinstance(param_representation(model.weight), GgufTensor)
 
 
 class TestPermanentMerge:
@@ -185,7 +183,6 @@ class TestPermanentMerge:
                 self.second.weight = gguf_weight
 
         weight, _packed, _quant_type = _quantized_weight(8)
-        assert isinstance(weight, nn.Parameter)
         model = Model(weight)
         model.requires_grad_(False)
         first_before = model.first.weight.detach().clone()
@@ -198,55 +195,39 @@ class TestPermanentMerge:
             }
         )
 
-        with pytest.raises(ValueError, match="Permanent updates to packed GGUF"):
+        with pytest.raises(ValueError, match="Permanent updates to .*GgufTensor"):
             merge_adapter(model, [(adapter, 1.0)])
 
         torch.testing.assert_close(model.first.weight, first_before)
 
     def test_rejects_scaled_parameter_value(self) -> None:
         weight, _packed, _quant_type = _quantized_weight(9)
-        model = nn.Linear(
-            64,
-            64,
-            bias=False,
-            device="meta",
-            dtype=torch.bfloat16,
-        )
+        model = nn.Linear(64, 64, bias=False, device="meta", dtype=torch.bfloat16)
         model.weight.requires_grad_(False)
-        adapter = Adapter.from_state_dict(
-            {"weight": weight},
-            scale_parameter_values=True,
-        )
+        adapter = Adapter.from_state_dict({"weight": weight}, scale_parameter_values=True)
 
-        with pytest.raises(ValueError, match="Permanent updates to packed GGUF"):
+        with pytest.raises(ValueError, match="Permanent updates to transcoded GgufTensor"):
             merge_adapter(model, [(adapter, 0.5)])
 
         assert model.weight.is_meta
 
     def test_allows_exact_parameter_value(self) -> None:
         weight, packed, quant_type = _quantized_weight(10)
-        model = nn.Linear(
-            64,
-            64,
-            bias=False,
-            device="meta",
-            dtype=torch.bfloat16,
-        )
+        model = nn.Linear(64, 64, bias=False, device="meta", dtype=torch.bfloat16)
         model.weight.requires_grad_(False)
         adapter = Adapter.from_state_dict({"weight": weight})
 
         assert merge_adapter(model, [(adapter, 0.5)]) == 1
 
-        assert isinstance(model.weight, GGUFParameter)
-        assert model.weight.quant_type == quant_type
-        torch.testing.assert_close(model.weight.as_tensor(), packed)
+        rep = param_representation(model.weight)
+        assert isinstance(rep, GgufTensor)
+        assert rep.quant_type == quant_type
+        torch.testing.assert_close(rep.packed, packed)
 
 
 class TestDirectConversion:
     @CUDA
     def test_external_parameter_activates_as_convrot(self) -> None:
-        from piper_kernels.weights.convrot.int8 import ConvRotInt8Tensor
-
         weight, packed, quant_type = _quantized_weight(1)
         model = nn.Linear(64, 64, bias=False)
         model.weight = weight
@@ -255,49 +236,27 @@ class TestDirectConversion:
         offloader.activate("cuda")
         try:
             actual = param_representation(model.weight)
-            expected = ConvRotInt8Tensor.from_gguf(
-                packed.cuda(),
-                quant_type=quant_type,
-                group_size=64,
-            )
+            expected = _transcode_reference(packed, quant_type=quant_type)
             assert isinstance(actual, ConvRotInt8Tensor)
             torch.testing.assert_close(actual.qdata, expected.qdata)
             torch.testing.assert_close(actual.scale, expected.scale)
         finally:
             offloader.deactivate()
 
-        assert isinstance(model.weight, GGUFParameter)
+        assert isinstance(param_representation(model.weight), GgufTensor)
 
     @CUDA
     def test_parameter_value_activates_as_convrot(self) -> None:
-        from piper_kernels.weights.convrot.int8 import ConvRotInt8Tensor
-
         weight, packed, quant_type = _quantized_weight(2)
-        model = nn.Linear(
-            64,
-            64,
-            bias=False,
-            device="meta",
-            dtype=torch.bfloat16,
-        )
+        model = nn.Linear(64, 64, bias=False, device="meta", dtype=torch.bfloat16)
         model.weight.requires_grad_(False)
         offloader = ModelOffloader.from_module(model)
-        adapter = Adapter.from_state_dict(
-            {"weight": weight},
-        )
+        adapter = Adapter.from_state_dict({"weight": weight})
 
-        offloader.activate(
-            "cuda",
-            adapters=[adapter],
-            stochastic_rounding=False,
-        )
+        offloader.activate("cuda", adapters=[adapter], stochastic_rounding=False)
         try:
             actual = param_representation(model.weight)
-            expected = ConvRotInt8Tensor.from_gguf(
-                packed.cuda(),
-                quant_type=quant_type,
-                group_size=64,
-            )
+            expected = _transcode_reference(packed, quant_type=quant_type)
             assert isinstance(actual, ConvRotInt8Tensor)
             torch.testing.assert_close(actual.qdata, expected.qdata)
             torch.testing.assert_close(actual.scale, expected.scale)
@@ -308,22 +267,11 @@ class TestDirectConversion:
 
     @CUDA
     def test_scaled_parameter_value_uses_convrot_dense_merge(self) -> None:
-        from piper_kernels.weights.convrot.int8 import ConvRotInt8Tensor
-
         weight, packed, quant_type = _quantized_weight(3)
-        model = nn.Linear(
-            64,
-            64,
-            bias=False,
-            device="meta",
-            dtype=torch.bfloat16,
-        )
+        model = nn.Linear(64, 64, bias=False, device="meta", dtype=torch.bfloat16)
         model.weight.requires_grad_(False)
         offloader = ModelOffloader.from_module(model)
-        adapter = Adapter.from_state_dict(
-            {"weight": weight},
-            scale_parameter_values=True,
-        )
+        adapter = Adapter.from_state_dict({"weight": weight}, scale_parameter_values=True)
 
         offloader.activate(
             "cuda",
@@ -333,11 +281,7 @@ class TestDirectConversion:
         )
         try:
             actual = param_representation(model.weight)
-            expected = ConvRotInt8Tensor.from_gguf(
-                packed.cuda(),
-                quant_type=quant_type,
-                group_size=64,
-            )
+            expected = _transcode_reference(packed, quant_type=quant_type)
             expected.addmm_(
                 torch.zeros(expected.shape[0], 1, dtype=expected.dtype, device=expected.device),
                 torch.zeros(1, expected.shape[1], dtype=expected.dtype, device=expected.device),
@@ -350,32 +294,22 @@ class TestDirectConversion:
 
     @CUDA
     def test_conversion_reuses_storage(self) -> None:
-        from piper_kernels.weights.convrot.int8 import ConvRotInt8Tensor
-
-        first, first_packed, first_quant_type = _quantized_weight(4, quant_type=2)
-        second, second_packed, second_quant_type = _quantized_weight(5, quant_type=8)
+        first, first_packed, first_quant_type = _quantized_weight(4, quant_type=GGUFQuantizationType.Q4_0)
+        second, second_packed, second_quant_type = _quantized_weight(5, quant_type=GGUFQuantizationType.Q8_0)
         assert tuple(first_packed.shape) != tuple(second_packed.shape)
         _first_backing, state, actual = _materialize(first)
         assert not hasattr(state, "staging")
-        expected = ConvRotInt8Tensor.from_gguf(
-            first_packed.cuda(),
-            quant_type=first_quant_type,
-            group_size=64,
-        )
+        expected = _transcode_reference(first_packed, quant_type=first_quant_type)
 
         torch.testing.assert_close(actual.qdata, expected.qdata)
         torch.testing.assert_close(actual.scale, expected.scale)
         qdata_ptr = actual.qdata.data_ptr()
         scale_ptr = actual.scale.data_ptr()
-        assert isinstance(second, nn.Parameter)
+
         second_backing = HostParam(second)
         second_backing.copy_to_gpu(state)
         torch.cuda.synchronize()
-        expected_second = ConvRotInt8Tensor.from_gguf(
-            second_packed.cuda(),
-            quant_type=second_quant_type,
-            group_size=64,
-        )
+        expected_second = _transcode_reference(second_packed, quant_type=second_quant_type)
 
         assert actual.qdata.data_ptr() == qdata_ptr
         assert actual.scale.data_ptr() == scale_ptr
@@ -384,31 +318,21 @@ class TestDirectConversion:
 
     @CUDA
     def test_lora_merges_into_converted_target(self) -> None:
-        from piper_kernels.weights.convrot.int8 import ConvRotInt8Tensor
-
         weight, packed, quant_type = _quantized_weight(6)
-        assert isinstance(weight, nn.Parameter)
-        source_param = weight
-        backing = HostParam(source_param)
+        backing = HostParam(weight)
         rank = 4
         a = torch.randn(rank, 64)
         b = torch.randn(64, rank)
         strength = 0.25
-        transform = LoRATransform(
-            [ScaledLoRAFactor.from_tensors(a, b, strength)],
-        )
-        transform.validate_parameter(source_param)
+        transform = LoRATransform([ScaledLoRAFactor.from_tensors(a, b, strength)])
+        transform.validate_host_param(backing)
         state = backing.allocate_gpu_storage(torch.device("cuda"))
         active = backing.make_gpu_param(state)
         backing.copy_to_gpu(state)
 
         transform.apply_parameter(active)
         actual = param_representation(active)
-        expected = ConvRotInt8Tensor.from_gguf(
-            packed.cuda(),
-            quant_type=quant_type,
-            group_size=64,
-        )
+        expected = _transcode_reference(packed, quant_type=quant_type)
         expected.addmm_(
             b.to(device="cuda", dtype=torch.bfloat16),
             a.to(device="cuda", dtype=torch.bfloat16),
@@ -420,48 +344,31 @@ class TestDirectConversion:
 
     @CUDA
     def test_dense_delta_merges_into_converted_target(self) -> None:
-        from piper_kernels.weights.convrot.int8 import ConvRotInt8Tensor
-
         weight, packed, quant_type = _quantized_weight(7)
-        assert isinstance(weight, nn.Parameter)
-        source_param = weight
-        backing = HostParam(source_param)
+        backing = HostParam(weight)
         dense = torch.randn(64, 64)
         strength = 0.125
         transform = build_parameter_transform(
-            [
-                ParameterDelta.from_tensors(
-                    dense=dense,
-                ).scaled(strength)
-            ],
+            [ParameterDelta.from_tensors(dense=dense).scaled(strength)],
             source_scale=1.0,
             stochastic_rounding=False,
             target_key="",
         )
-        transform.validate_parameter(source_param)
+        transform.validate_host_param(backing)
         state = backing.allocate_gpu_storage(torch.device("cuda"))
         active = backing.make_gpu_param(state)
         backing.copy_to_gpu(state)
 
         transform.apply_parameter(active)
         actual = param_representation(active)
-        expected = ConvRotInt8Tensor.from_gguf(
-            packed.cuda(),
-            quant_type=quant_type,
-            group_size=64,
-        )
-        expected.add_(
-            dense.to(device="cuda", dtype=torch.bfloat16),
-            alpha=strength,
-        )
+        expected = _transcode_reference(packed, quant_type=quant_type)
+        expected.add_(dense.to(device="cuda", dtype=torch.bfloat16), alpha=strength)
 
         torch.testing.assert_close(actual.qdata, expected.qdata)
         torch.testing.assert_close(actual.scale, expected.scale)
 
     @CUDA
-    def test_mixed_quant_streaming_blocks_share_two_target_pool(self) -> None:
-        from piper_kernels.weights.convrot.int8 import ConvRotInt8Tensor
-
+    def test_mixed_quant_and_native_int8_streaming_blocks_share_two_target_pool(self) -> None:
         class _BlockModel(nn.Module):
             def __init__(self, weights: tuple[nn.Parameter, ...]) -> None:
                 super().__init__()
@@ -478,22 +385,24 @@ class TestDirectConversion:
                     out = out + block(x)
                 return out
 
-        items = (
-            _quantized_weight(21, quant_type=2),
-            _quantized_weight(22, quant_type=8),
-            _quantized_weight(23, quant_type=2),
+        q4_w, q4_packed, q4_qt = _quantized_weight(21, quant_type=GGUFQuantizationType.Q4_0)
+        q8_w, q8_packed, q8_qt = _quantized_weight(22, quant_type=GGUFQuantizationType.Q8_0)
+        native_w = nn.Parameter(
+            ConvRotInt8Tensor.from_quantized(
+                torch.randint(-127, 127, (64, 64), dtype=torch.int8),
+                torch.rand((64, 1), dtype=torch.float32) * 0.05 + 0.01,
+                group_size=64,
+            ),
+            requires_grad=False,
         )
-        weights = tuple(item[0] for item in items)
-        assert all(isinstance(w, nn.Parameter) for w in weights)
-        model = _BlockModel(weights)  # type: ignore[arg-type]
+        model = _BlockModel((q4_w, q8_w, native_w))
 
         x = torch.randn(8, 64, device="cuda", dtype=torch.bfloat16)
-        expected = torch.zeros((8, 64), device="cuda", dtype=torch.bfloat16)
-        for _w, packed, qt in items:
-            decoded = ConvRotInt8Tensor.from_gguf(
-                packed.cuda(), quant_type=qt, group_size=64
-            )
-            expected = expected + F.linear(x, decoded)
+        expected = (
+            F.linear(x, _transcode_reference(q4_packed, quant_type=q4_qt))
+            + F.linear(x, _transcode_reference(q8_packed, quant_type=q8_qt))
+            + F.linear(x, native_w.data.cuda())
+        )
 
         seen_ptrs: list[int] = []
         handles = [
@@ -515,7 +424,7 @@ class TestDirectConversion:
                 actual = model(x)
                 torch.cuda.synchronize()
             torch.testing.assert_close(actual, expected)
-            # Active + lookahead share a 2-target pool across Q4_0 and Q8_0 blocks.
+            # Active + lookahead share a 2-target pool across Q4_0, Q8_0, and native ConvRotInt8Tensor!
             assert len(seen_ptrs) == 3
             assert len(set(seen_ptrs)) == 2
             assert seen_ptrs[2] == seen_ptrs[0]
@@ -524,12 +433,137 @@ class TestDirectConversion:
                 handle.remove()
             offloader.deactivate()
 
+    def test_quantized_entry_rejects_unsupported_active_type_upfront(self) -> None:
+        packed = packed_q4_0(64, 64, generator=torch.Generator().manual_seed(30))
+        with pytest.raises(NotImplementedError, match="does not support transcoding to Tensor"):
+            QuantizedEntry(
+                GgufTensor,
+                storage={"packed": packed},
+                metadata={"quant_type": GGUFQuantizationType.Q4_0, "dtype": torch.bfloat16},
+                active_type=torch.Tensor,
+            )
+
+    def test_quantized_entry_slice_rows_convrot_int8(self) -> None:
+        w = ConvRotInt8Tensor.from_quantized(
+            torch.randint(-127, 127, (32, 64), dtype=torch.int8),
+            torch.rand((32, 1), dtype=torch.float32) * 0.05 + 0.01,
+            group_size=64,
+            act_per_tensor_scale=torch.tensor(0.25, dtype=torch.float32),
+        )
+        tensors, meta = w.as_storage()
+        entry = QuantizedEntry(ConvRotInt8Tensor, tensors, dict(meta))
+        sliced = entry.slice_rows(8, 24)
+        assert sliced.shape == (16, 64)
+        loaded = sliced.read_cpu()
+        assert isinstance(loaded, ConvRotInt8Tensor)
+        assert torch.equal(loaded.qdata, w.qdata[8:24])
+        assert torch.equal(loaded.scale, w.scale[8:24])
+        assert loaded.act_per_tensor_scale is not None
+        assert float(loaded.act_per_tensor_scale) == pytest.approx(0.25)
+
+    @CUDA
+    def test_custom_quantized_weight_transcodes_to_dense_tensor(self) -> None:
+        from piper_kernels.weights import QuantizedWeight, WeightCapabilities
+        from piper_kernels.weights._views import register_view_ops
+
+        class _DenseTranscodeWeight(QuantizedWeight):
+            tensor_data_names = ["_packed", "_scale"]
+            tensor_attribute_names: list[str] = []
+            _packed: torch.Tensor
+            _scale: torch.Tensor
+
+            def __new__(cls, packed: torch.Tensor, scale: torch.Tensor) -> _DenseTranscodeWeight:
+                inst = torch.Tensor._make_wrapper_subclass(
+                    cls,
+                    packed.shape,
+                    dtype=torch.bfloat16,
+                    device=packed.device,
+                    requires_grad=False,
+                )
+                inst._packed = packed
+                inst._scale = scale
+                return inst
+
+            @classmethod
+            def __tensor_unflatten__(
+                cls,
+                inner_tensors: dict[str, torch.Tensor],
+                tensor_attributes: dict[str, Any],
+                outer_size: Any,
+                outer_stride: Any,
+            ) -> _DenseTranscodeWeight:
+                del tensor_attributes, outer_size, outer_stride
+                return cls(inner_tensors["_packed"], inner_tensors["_scale"])
+
+            @property
+            def capabilities(self) -> WeightCapabilities:
+                return WeightCapabilities(direct_execution=False)
+
+            @property
+            def default_active_type(self) -> type[torch.Tensor]:
+                return torch.Tensor
+
+            def as_storage(self) -> tuple[dict[str, torch.Tensor], dict[str, Any]]:
+                return {"packed": self._packed, "scale": self._scale}, {}
+
+            @classmethod
+            def from_storage(
+                cls,
+                tensors: dict[str, torch.Tensor],
+                metadata: dict[str, Any],
+            ) -> _DenseTranscodeWeight:
+                del metadata
+                return cls(tensors["packed"], tensors["scale"])
+
+            def empty_active(
+                self,
+                target_type: type[torch.Tensor],
+                *,
+                device: torch.device | str,
+            ) -> torch.Tensor:
+                if target_type is not torch.Tensor:
+                    raise NotImplementedError(f"unsupported target {target_type.__name__}")
+                return torch.empty(self.shape, dtype=torch.bfloat16, device=device)
+
+            def transcode_into(self, target: torch.Tensor) -> None:
+                target.copy_((self._packed.float() * self._scale).to(target.dtype))
+
+            def to(self, *args: Any, **kwargs: Any) -> _DenseTranscodeWeight:
+                return type(self)(self._packed.to(*args, **kwargs), self._scale.to(*args, **kwargs))
+
+            def copy_(self, src: Any, non_blocking: bool = False) -> _DenseTranscodeWeight:
+                self._packed.copy_(src._packed, non_blocking=non_blocking)
+                self._scale.copy_(src._scale, non_blocking=non_blocking)
+                return self
+
+        register_view_ops(_DenseTranscodeWeight)
+        packed = torch.randint(-64, 64, (16, 32), dtype=torch.int8)
+        scale = torch.rand((16, 1), dtype=torch.float32) * 0.05 + 0.01
+        entry = QuantizedEntry(_DenseTranscodeWeight, {"packed": packed, "scale": scale}, {})
+        assert entry.resolved_active_type is torch.Tensor
+
+        model = nn.Linear(32, 16, bias=False, device="meta").requires_grad_(False)
+        offloader = ModelStore.from_entries({"weight": entry}).bind(model)
+        x = torch.randn(4, 32, device="cuda", dtype=torch.bfloat16)
+        expected_w = (packed.cuda().float() * scale.cuda()).to(torch.bfloat16)
+
+        offloader.activate("cuda")
+        try:
+            assert type(model.weight.data) is torch.Tensor
+            torch.testing.assert_close(model.weight.data, expected_w)
+            with torch.inference_mode():
+                torch.testing.assert_close(model(x), F.linear(x, expected_w))
+        finally:
+            offloader.deactivate()
+
     @CUDA
     def test_resident_activation_retains_no_permanent_staging_vram(self) -> None:
-        items = [_quantized_weight(200 + idx, rows=512, features=512, quant_type=2) for idx in range(8)]
+        items = [
+            _quantized_weight(200 + idx, rows=512, features=512, quant_type=GGUFQuantizationType.Q4_0)
+            for idx in range(8)
+        ]
         layers = []
         for weight, _packed, _qt in items:
-            assert isinstance(weight, nn.Parameter)
             layer = nn.Linear(512, 512, bias=False)
             layer.weight = weight
             layers.append(layer)

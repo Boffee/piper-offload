@@ -147,16 +147,13 @@ def _build_synthetic_trellis_experts(
         qdata = torch.randint(
             0, 256, (int(rwidths.sum().item()) * blocks_per_row,), generator=gen, dtype=torch.uint8
         )
-        scale_choices = torch.tensor([0.25, 0.5, 0.75, 1.0], dtype=torch.bfloat16)
-        bscales = scale_choices[torch.randint(0, 4, (out_f, blocks_per_row), generator=gen)].to(
-            torch.float8_e4m3fn
-        )
+        bscales = torch.randint(0x20, 0x80, (out_f, blocks_per_row), generator=gen, dtype=torch.uint8)
         scale = (torch.rand((out_f,), generator=gen, dtype=torch.float32) * 0.5 + 0.25).contiguous()
         return qdata, bscales, scale, rwidths
 
     up_out = 2 * intermediate_size
     expert_dicts: list[dict[str, torch.Tensor]] = []
-    for idx, (rw_lo, rw_hi) in enumerate(((4, 6), (6, 8), (4, 6), (6, 8))):
+    for idx, (rw_lo, rw_hi) in enumerate(((8, 12), (12, 16), (8, 12), (12, 16))):
         uq, ubs, us, urw = _make_matrix(up_out, hidden_size, rw_lo, rw_hi, idx)
         dq, dbs, ds, drw = _make_matrix(hidden_size, intermediate_size, rw_lo, rw_hi, idx + 16)
         expert_dicts.append({
@@ -1103,8 +1100,8 @@ def test_cuda_variable_byte_trellis_moe_ffn_end_to_end() -> None:
     schema = SlotSchema(
         {"up_gate_qdata": max_up_bytes, "down_qdata": max_down_bytes},
         {
-            "up_gate_block_scales": (torch.float8_e4m3fn, tuple(expert_dicts[0]["up_gate_block_scales"].shape)),
-            "down_block_scales": (torch.float8_e4m3fn, tuple(expert_dicts[0]["down_block_scales"].shape)),
+            "up_gate_block_scales": (torch.uint8, tuple(expert_dicts[0]["up_gate_block_scales"].shape)),
+            "down_block_scales": (torch.uint8, tuple(expert_dicts[0]["down_block_scales"].shape)),
             "up_gate_scale": (torch.float32, tuple(expert_dicts[0]["up_gate_scale"].shape)),
             "down_scale": (torch.float32, tuple(expert_dicts[0]["down_scale"].shape)),
             "up_gate_row_widths": (torch.uint8, tuple(expert_dicts[0]["up_gate_row_widths"].shape)),

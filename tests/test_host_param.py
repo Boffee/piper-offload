@@ -396,7 +396,7 @@ class TestDTensorProjection:
         convrot_mod = pytest.importorskip("piper_kernels.weights.convrot.int8")
         from torch.distributed.tensor import DTensor, Replicate, Shard, init_device_mesh
 
-        from piper_offload import TrellisParameter
+        from piper_kernels.weights.gguf import GgufTensor
         from piper_offload.dtensor_adapter import DTensorAdapter
         from piper_offload.parallel import ParallelExecutor
         from piper_offload.tensor_adapters import RegularAdapter
@@ -408,14 +408,11 @@ class TestDTensorProjection:
         q_host = HostParam(nn.Parameter(convrot_w, requires_grad=False))
         q_ptrs = tuple(t.untyped_storage().data_ptr() for t in q_host.storage_tensors())
 
-        trellis_param = TrellisParameter(
-            torch.zeros((16, 1, 16), dtype=torch.uint8),
-            torch.ones((16, 1), dtype=torch.float8_e4m3fn),
-            torch.ones((16, 1)),
-            block_size=64,
-            group_size=16,
+        gguf_w = GgufTensor.from_quantized(
+            torch.zeros((16, 18), dtype=torch.uint8),
+            quant_type=2,
         )
-        trellis_host = HostParam(trellis_param)
+        gguf_host = HostParam(nn.Parameter(gguf_w, requires_grad=False))
 
         class _SubParam(nn.Parameter):
             pass
@@ -435,13 +432,6 @@ class TestDTensorProjection:
                 [Replicate()],
                 run_check=False,
             )
-            proj_q = HostParam.project_dtensor(q_host, nn.Parameter(meta_rep, requires_grad=False))
-            assert proj_q.compute_dtype is torch.bfloat16
-            assert proj_q.target_layout[1][0] is type(q_host.adapter)
-            assert tuple(t.untyped_storage().data_ptr() for t in proj_q.storage_tensors()) == q_ptrs
-            assert proj_q.accepts_bind_target(nn.Parameter(meta_rep, requires_grad=False))
-            assert proj_q.accepts_bind_target(proj_q.make_cpu_param())
-
             meta_shard = DTensor.from_local(
                 torch.empty((8, 32), dtype=torch.float32, device="meta"),
                 mesh,
@@ -450,13 +440,6 @@ class TestDTensorProjection:
                 stride=(32, 1),
                 run_check=False,
             )
-            proj_q_s0 = HostParam.project_dtensor(q_host, nn.Parameter(meta_shard, requires_grad=False))
-            assert proj_q_s0.compute_dtype is torch.bfloat16
-            assert proj_q_s0.target_layout[1][0] is type(q_host.adapter)
-            assert tuple(t.untyped_storage().data_ptr() for t in proj_q_s0.storage_tensors()) == q_ptrs
-            assert proj_q_s0.accepts_bind_target(nn.Parameter(meta_shard, requires_grad=False))
-            assert proj_q_s0.accepts_bind_target(proj_q_s0.make_cpu_param())
-
             meta_shard1 = DTensor.from_local(
                 torch.empty((16, 16), dtype=torch.float32, device="meta"),
                 mesh,
@@ -465,15 +448,18 @@ class TestDTensorProjection:
                 stride=(32, 1),
                 run_check=False,
             )
-            proj_q_s1 = HostParam.project_dtensor(q_host, nn.Parameter(meta_shard1, requires_grad=False))
-            assert proj_q_s1.compute_dtype is torch.bfloat16
-            assert proj_q_s1.target_layout[1][0] is type(q_host.adapter)
-            assert tuple(t.untyped_storage().data_ptr() for t in proj_q_s1.storage_tensors()) == q_ptrs
-            assert proj_q_s1.accepts_bind_target(nn.Parameter(meta_shard1, requires_grad=False))
-            assert proj_q_s1.accepts_bind_target(proj_q_s1.make_cpu_param())
+            for meta_target in (meta_rep, meta_shard, meta_shard1):
+                proj_q = HostParam.project_dtensor(q_host, nn.Parameter(meta_target, requires_grad=False))
+                assert proj_q.compute_dtype is torch.bfloat16
+                assert proj_q.target_layout[1][0] is type(q_host.adapter)
+                assert tuple(t.untyped_storage().data_ptr() for t in proj_q.storage_tensors()) == q_ptrs
+                assert proj_q.accepts_bind_target(nn.Parameter(meta_target, requires_grad=False))
+                assert proj_q.accepts_bind_target(proj_q.make_cpu_param())
 
-            with pytest.raises(NotImplementedError, match="unsupported"):
-                HostParam.project_dtensor(trellis_host, nn.Parameter(meta_shard, requires_grad=False))
+            proj_gguf_s0 = HostParam.project_dtensor(gguf_host, nn.Parameter(meta_shard, requires_grad=False))
+            assert proj_gguf_s0.compute_dtype is torch.bfloat16
+            with pytest.raises(NotImplementedError, match="column"):
+                HostParam.project_dtensor(gguf_host, nn.Parameter(meta_shard1, requires_grad=False))
 
             rep_4x4 = DTensor.from_local(
                 torch.empty((4, 4), dtype=torch.float32, device="meta"),

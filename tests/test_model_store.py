@@ -2128,7 +2128,8 @@ class TestModelStoreDTensorProjection:
         convrot_mod = pytest.importorskip("piper_kernels.weights.convrot.int8")
         from torch.distributed.tensor import DTensor, Replicate, Shard, init_device_mesh
 
-        from piper_offload import TrellisParameter, requires_activation
+        from piper_kernels.weights.gguf import GgufTensor
+        from piper_offload import requires_activation
         from piper_offload.parallel import ParallelExecutor
 
         q_mod = nn.Linear(32, 16, bias=False, dtype=torch.bfloat16).eval().requires_grad_(False)
@@ -2140,15 +2141,12 @@ class TestModelStoreDTensorProjection:
         q_host = q_store._module_store.params["weight"].storage_tensors()
         q_ptrs = tuple(t.untyped_storage().data_ptr() for t in q_host)
 
-        trellis_mod = nn.Linear(64, 16, bias=False, dtype=torch.bfloat16).eval().requires_grad_(False)
-        trellis_mod.weight = TrellisParameter(
-            torch.zeros((16, 1, 16), dtype=torch.uint8),
-            torch.ones((16, 1), dtype=torch.float8_e4m3fn),
-            torch.ones((16, 1)),
-            block_size=64,
-            group_size=16,
+        gguf_mod = nn.Linear(64, 16, bias=False, dtype=torch.bfloat16).eval().requires_grad_(False)
+        gguf_mod.weight = nn.Parameter(
+            GgufTensor.from_quantized(torch.zeros((16, 36), dtype=torch.uint8), quant_type=2),
+            requires_grad=False,
         )
-        trellis_store = ModelStore.from_module(trellis_mod)
+        gguf_store = ModelStore.from_module(gguf_mod)
 
         def verify(_rank: int) -> None:
             mesh = init_device_mesh("cpu", (2,))
@@ -2175,14 +2173,14 @@ class TestModelStoreDTensorProjection:
             assert requires_activation(s1_offloader.model.weight)
             s1_offloader.deactivate()
 
-            trellis_shell = nn.Linear(64, 16, bias=False, device="meta")
-            trellis_shell.weight = _make_meta_dtensor_param(
-                mesh, [Shard(0)], global_shape=(16, 64), local_shape=(8, 64)
+            gguf_shell = nn.Linear(64, 16, bias=False, device="meta")
+            gguf_shell.weight = _make_meta_dtensor_param(
+                mesh, [Shard(1)], global_shape=(16, 64), local_shape=(16, 32)
             )
-            snap = _snapshot_tensors(trellis_shell)
+            snap = _snapshot_tensors(gguf_shell)
             with pytest.raises(ValueError, match="layout mismatch"):
-                trellis_store.bind(trellis_shell)
-            _assert_unmutated(trellis_shell, snap)
+                gguf_store.bind(gguf_shell)
+            _assert_unmutated(gguf_shell, snap)
 
         with ParallelExecutor(["cpu", "cpu"]) as ex:
             ex.run(verify)
