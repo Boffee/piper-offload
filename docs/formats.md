@@ -10,7 +10,7 @@ and the [README](../README.md) for the starting point.
 
 The table lists the extras required to execute each representation. Reading a
 GGUF checkpoint with `CheckpointManifest` requires only the base install.
-`piper-kernels>=0.9.0rc1,<0.10` is a core dependency, so all
+`piper-kernels>=0.9.0rc2,<0.10` is a core dependency, so all
 `piper_kernels.weights.QuantizedWeight` weight classes (`PiperNVFP4Tensor`,
 `ConvRotInt8Tensor`, `ConvRotNVFP4Tensor`, `ConvRotTrellisTensor`, and future
 subclasses) are supported out of the box without optional extras. Install

@@ -373,15 +373,15 @@ wheels = [
 
 [[package]]
 name = "piper-kernels"
-version = "0.9.0rc1"
+version = "0.9.0rc2"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "torch", version = "2.15.0", source = { registry = "https://pypi.org/simple" }, marker = "sys_platform != 'linux' and sys_platform != 'win32'" },
     { name = "torch", version = "2.15.0+cu132", source = { registry = "https://download.pytorch.org/whl/cu132" }, marker = "sys_platform == 'linux' or sys_platform == 'win32'" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/e2/fe/af0b68aa2b4e6bfdd2b6510f54104777671759a7ed6f3e76fffd27daabb8/piper_kernels-0.9.0rc1.tar.gz", hash = "sha256:f3e9252b04dc91ff2f909bf1c1be644ebf793b6b27ddcd25e02ea3cd947ebe49", size = 583394, upload-time = "2026-11-27T15:41:56.606Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/bd/8c/d46267b4280824b43c632fd2e9319cc7afa0e67bb8240a491a22ab26feb8/piper_kernels-0.9.0rc2.tar.gz", hash = "sha256:a4fc39257dec3c088a5de43b6172eeed0767d30b46b7cbca81aa1e714f4ed9b1", size = 696489, upload-time = "2026-11-30T04:15:43.116Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/b3/7b/faa03f69c5d3c2f105006976f4016163a3f06948d96f77f93cfe03a5a838/piper_kernels-0.9.0rc1-py3-none-any.whl", hash = "sha256:c5adca2cd603d9f3c0dd8b283cba3bcfe93c2a438c905ddb0549f776bd2b578f", size = 722901, upload-time = "2026-11-27T15:41:55.253Z" },
+    { url = "https://files.pythonhosted.org/packages/f0/00/26317e8e324d340be3799a701bb87748ace97d1fd7d8cf80c27315ecf8bf/piper_kernels-0.9.0rc2-py3-none-any.whl", hash = "sha256:0265907cc9bff8cac35a52d1c362ec46730143afbc51c9d5137ca14a46b7b9b8", size = 853534, upload-time = "2026-11-30T04:15:41.773Z" },
 ]
 
 [[package]]
@@ -417,7 +417,7 @@ dev = [
 
 [package.metadata]
 requires-dist = [
-    { name = "piper-kernels", specifier = ">=0.9.0rc1,<0.10" },
+    { name = "piper-kernels", specifier = ">=0.9.0rc2,<0.10" },
     { name = "piper-offload", extras = ["gguf"], marker = "extra == 'all'" },
     { name = "piper-offload", extras = ["triton"], marker = "extra == 'gguf'" },
     { name = "torch", marker = "sys_platform != 'linux' and sys_platform != 'win32'", specifier = ">=2.15,<2.16" },

@@ -25,8 +25,9 @@ All notable changes to Piper Offload are documented here. Versions follow the po
     for activation-time LoRA/dense merges), sharing VRAM pool slots across
     heterogeneous formats targeting the same active layout, and adding
     `Replicate` / `Shard(0)` DTensor projection for `GgufTensor` entries.
-  - Requires a `piper-kernels` release including the `QuantizedWeight`
-    transcoding and `GgufTensor` contract (Boffee/piper-kernels#401).
+  - Bumped minimum dependency to `piper-kernels>=0.9.0rc2,<0.10` for the
+    `QuantizedWeight` transcoding and `GgufTensor` contract
+    (Boffee/piper-kernels#401).
 
 ### Added
 
