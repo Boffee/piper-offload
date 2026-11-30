@@ -22,7 +22,6 @@ import piper_offload.file_tensor as file_tensor_module
 from piper_offload import (
     Adapter,
     CheckpointManifest,
-    FileSlice,
     FileTensor,
     ModelOffloader,
     ModelStore,
@@ -201,7 +200,7 @@ def test_narrow_file_tensor_contiguous_and_slice_host(tmp_path: Path) -> None:
     assert s1_empty is not None and s1_empty.nbytes == 0 and s1_empty.shape == (4, 0)
     assert narrow_file_tensor_contiguous(ft_mat, offsets=(0, 2), local_shape=(4, 2)) is None
 
-    zero_ft = FileTensor(FileSlice(ft_mat.file_ref, 0, 0), torch.bfloat16, (0, 6))
+    zero_ft = FileTensor(ft_mat.file_ref, 0, torch.bfloat16, (0, 6))
     z_out = narrow_file_tensor_contiguous(zero_ft, offsets=(0, 0), local_shape=(0, 6))
     assert z_out is zero_ft
 

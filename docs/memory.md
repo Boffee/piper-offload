@@ -77,8 +77,7 @@ print(host_pin_manager.stats)
 
 | Measurement | Meaning |
 |---|---|
-| `pinned_bytes` | Reserved Tier 2a pinned slab arena bytes (equals `copy_bytes`) |
-| `copy_bytes` | Reserved Tier 2a pinned slab arena bytes for checkpoint copies |
+| `pinned_bytes` | Reserved Tier 2a pinned slab arena bytes for checkpoint copies |
 | `bounce_bytes` | Reserved sticky `PinnedBounceRing` bytes for pipelined CUDA transfers (tracked separately from `max_pinned_bytes`) |
 | `private_copy_bytes` | Reserved Tier 2b private pageable slab arena bytes |
 | `max_pinned_bytes` / `max_private_bytes` | Configured Tier 2a pin ceiling / independent Tier 2b private ceiling |
@@ -100,7 +99,8 @@ until evicted by budget pressure, invalidated explicitly with
 empty slabs, and closes the bounce ring, while keeping active leases valid.
 `host_pin_manager.forget(tensors)` releases idle cached entries for specific
 `FileTensor` descriptors immediately and marks active entries to drop once
-their remaining leases close. Any bytes remaining in `stats` after `clear()`
+their remaining leases close; `torch.Tensor` items have no cached entry and
+are ignored. Any bytes remaining in `stats` after `clear()`
 belong to active leases; failed unregistrations detach from budget accounting
 and retain their backing mapping safely in process memory without retries.
 
@@ -171,13 +171,13 @@ files stay untouched, and reads reuse a bounded streaming handle cache (up to
    later pinning acquisition promotes the copy back into Tier 2a in RAM without
    re-reading disk.
 3. **Lazy sticky `PinnedBounceRing`:** Transfers to CUDA from Tier 2b
-   private copies, uncached checkpoint `FileSlice` tensors, or eligible pageable
+   private copies, uncached checkpoint `FileTensor` descriptors, or eligible pageable
    CPU tensors stream through a sticky pre-pinned circular staging ring
    (`PinnedBounceRing`, `4 x 4 MiB = 16 MiB` default, disabled when
    `bounce_slots == 0` or `max_pinned_bytes == 0`, and released on `clear()` or
    when `max_pinned_bytes = 0`). Its reservation is reported separately via
    `stats.bounce_bytes` rather than counting against `max_pinned_bytes`. An
-   uncached `FileSlice -> CUDA` transfer reads straight from disk through the
+   uncached `FileTensor -> CUDA` transfer reads straight from disk through the
    bounce ring to the GPU without leaving extra bytes in host RAM.
 
 Plain CPU `torch.Tensor` inputs are never pinned in place by `host_pin_manager`;
@@ -234,7 +234,7 @@ counting them.
 ### Registration and failure behavior
 
 `HostSlabArena` Tier 2a and Tier 2b spans are page-aligned and keyed by
-`(FileRef, offset, length)`. Multiple `FileTensor` views over the same byte
+`(FileRef, offset, nbytes)`. Multiple `FileTensor` views over the same byte
 range share one cached copy. Plain CPU `torch.Tensor` inputs are accounted in
 `lease.pageable_bytes` without calling `cudaHostRegister` on caller pointers.
 

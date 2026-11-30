@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING, Any, cast
 import torch
 from torch import nn
 
-from .file_tensor import FileSlice, FileTensor, narrow_file_tensor_contiguous
+from .file_tensor import FileTensor, narrow_file_tensor_contiguous
 from .host_module import ParameterTransform
 from .host_param import HostParam
 from .lora import (
@@ -534,11 +534,7 @@ def _localize_dense_source(
             local_shape=local_shape,
         )
     if source.nbytes == 0:
-        return FileTensor(
-            FileSlice(source.file_ref, source.slice.offset, 0),
-            source.dtype,
-            local_shape,
-        )
+        return FileTensor(source.file, source.offset, source.dtype, local_shape)
     if (
         reference_offsets is not None
         and reference_local_shape is not None
@@ -570,11 +566,7 @@ def _localize_dense_source(
             "Non-contiguous FileTensor dense delta localization is not yet supported."
         )
     if any(sz == 0 for sz in local_shape):
-        return FileTensor(
-            FileSlice(source.file_ref, source.slice.offset, 0),
-            source.dtype,
-            local_shape,
-        )
+        return FileTensor(source.file, source.offset, source.dtype, local_shape)
     return localized
 
 

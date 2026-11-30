@@ -23,7 +23,7 @@ from piper_kernels.gguf import GGUF_QUANT_SIZES, GGUFQuantizationType
 
 from ._host_region import _validate_int
 from .entries import QuantizedEntry, TrellisEntry
-from .file_tensor import FileRef, FileSlice, FileTensor, _validate_exact_int
+from .file_tensor import FileRef, FileTensor, _validate_exact_int
 from .gguf_parameter import GGUF_COMPUTE_DTYPE, GgufParameter
 
 _DTYPES: dict[str, torch.dtype] = {
@@ -238,7 +238,8 @@ class CheckpointManifest(Mapping[str, FileTensor | GgufEntry]):
         ref, raw_entries, metadata = _read_safetensors_file(raw_path)
         entries: dict[str, _StoredManifestEntry] = {
             name: FileTensor(
-                slice=FileSlice(ref, entry.offset, entry.length),
+                file=ref,
+                offset=entry.offset,
                 dtype=entry.storage_dtype,
                 shape=entry.shape,
             )
@@ -291,7 +292,8 @@ class CheckpointManifest(Mapping[str, FileTensor | GgufEntry]):
                         f"tensor {tensor_name!r} assigned to shard {display_name!r} is missing from that shard"
                     )
                 built_entries[tensor_name] = FileTensor(
-                    slice=FileSlice(ref, raw_entry.offset, raw_entry.length),
+                    file=ref,
+                    offset=raw_entry.offset,
                     dtype=raw_entry.storage_dtype,
                     shape=raw_entry.shape,
                 )
@@ -318,7 +320,8 @@ class CheckpointManifest(Mapping[str, FileTensor | GgufEntry]):
                 else:
                     assert raw.packed_shape is not None
                     packed = FileTensor(
-                        slice=FileSlice(ref, raw.offset, raw.length),
+                        file=ref,
+                        offset=raw.offset,
                         dtype=torch.uint8,
                         shape=raw.packed_shape,
                     )
@@ -329,7 +332,8 @@ class CheckpointManifest(Mapping[str, FileTensor | GgufEntry]):
                     )
             else:
                 entries[name] = FileTensor(
-                    slice=FileSlice(ref, raw.offset, raw.length),
+                    file=ref,
+                    offset=raw.offset,
                     dtype=raw.storage_dtype,
                     shape=raw.shape,
                 )
@@ -902,7 +906,6 @@ __all__ = [
     "CheckpointError",
     "CheckpointManifest",
     "FileRef",
-    "FileSlice",
     "FileTensor",
     "GgufEntry",
     "QuantizedEntry",

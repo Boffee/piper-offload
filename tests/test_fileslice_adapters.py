@@ -21,7 +21,6 @@ from piper_offload import (
     Adapter,
     AdapterEntry,
     CheckpointManifest,
-    FileSlice,
     FileTensor,
     GgufEntry,
     GgufParameter,
@@ -243,10 +242,10 @@ def _assert_invalid_entries_fail_without_disk_reads(
 ) -> None:
     am = fix.adapter_manifest
     gg_ft = cast(GgufEntry, fix.gguf_manifest["weight"]).data
-    bad_gg_ft = FileTensor(FileSlice(gg_ft.file_ref, gg_ft.slice.offset, 4 * 48), torch.uint8, (4, 48))
+    bad_gg_ft = FileTensor(gg_ft.file_ref, gg_ft.offset, torch.uint8, (4, 48))
     bad_gg = GgufEntry(bad_gg_ft, quant_type=30, logical_shape=(4, 24))
     alpha_ref = cast(FileTensor, am["l1.alpha"]).file_ref
-    complex_alpha = FileTensor(FileSlice(alpha_ref, 0, 8), torch.complex64, (1,))
+    complex_alpha = FileTensor(alpha_ref, 0, torch.complex64, (1,))
 
     bad_cases: list[tuple[type[Exception], str, Any, torch.dtype | None]] = [
         (TypeError, "mapping", ["not-a-mapping"], None),
@@ -943,8 +942,8 @@ def test_file_adapter_merge_adapter_entry_values_and_rejections(
     torch.testing.assert_close(mf.w.weight.data.dequantize(), mr.w.weight.data.dequantize(), rtol=0, atol=0)
 
     # GgufEntry, TrellisEntry, and float8 FileTensor permanent updates reject without disk reads.
-    ft_a64 = FileTensor(FileSlice(cast(FileTensor, am["l1.a"]).file_ref, 0, 2 * 64 * 2), torch.bfloat16, (2, 64))
-    ft_b64 = FileTensor(FileSlice(cast(FileTensor, am["l1.a"]).file_ref, 0, 64 * 2 * 2), torch.bfloat16, (64, 2))
+    ft_a64 = FileTensor(cast(FileTensor, am["l1.a"]).file_ref, 0, torch.bfloat16, (2, 64))
+    ft_b64 = FileTensor(cast(FileTensor, am["l1.a"]).file_ref, 0, torch.bfloat16, (64, 2))
     ad_lora64 = Adapter.from_entries({"w.lora_A.weight": ft_a64, "w.lora_B.weight": ft_b64})
     ad_lora32 = Adapter.from_entries({
         "w.lora_A.weight": cast(FileTensor, am["opt.lora_a"]),
@@ -1032,9 +1031,9 @@ def test_empty_shard_file_localization_zero_disk_reads(
     ft_a = cast(FileTensor, am["l1.a"])
     ft_b = cast(FileTensor, am["l1.b"])
     ft_dense = cast(FileTensor, am["l1.dense"])
-    zero_a = FileTensor(FileSlice(ft_a.file_ref, 0, 0), torch.bfloat16, (0, 64))
-    zero_b = FileTensor(FileSlice(ft_b.file_ref, 0, 0), torch.bfloat16, (32, 0))
-    zero_dense = FileTensor(FileSlice(ft_dense.file_ref, 0, 0), torch.bfloat16, (0, 64))
+    zero_a = FileTensor(ft_a.file_ref, 0, torch.bfloat16, (0, 64))
+    zero_b = FileTensor(ft_b.file_ref, 0, torch.bfloat16, (32, 0))
+    zero_dense = FileTensor(ft_dense.file_ref, 0, torch.bfloat16, (0, 64))
 
     # Non-contiguous Shard(1) FileTensors reject even on empty trailing uneven ranks to avoid rank divergence.
     with _spy_disk_reads(monkeypatch) as (buf_reads, dir_reads):

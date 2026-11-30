@@ -15,10 +15,10 @@
 - :class:`ResourceCache` and :class:`ObjectSpec` support other cached resources.
 - :class:`Adapter` holds reusable model updates; :func:`merge_adapter` applies
   them permanently.
-- :class:`CheckpointManifest`, :class:`FileRef`, :class:`FileSlice`,
-  :class:`FileTensor`, :class:`GgufEntry`, :class:`QuantizedEntry`,
-  :class:`TrellisEntry`, and :data:`host_pin_manager` provide handle-free
-  checkpoint backing and host transfer controls.
+- :class:`CheckpointManifest`, :class:`FileRef`, :class:`FileTensor`,
+  :class:`GgufEntry`, :class:`QuantizedEntry`, :class:`TrellisEntry`, and
+  :data:`host_pin_manager` provide handle-free checkpoint backing and host
+  transfer controls.
 - :class:`TensorAdapter` and :func:`register_adapter` integrate tensor formats.
 - :class:`MpsWeights` materializes frozen CPU models on Apple MPS.
 
@@ -46,7 +46,7 @@ from .dual_arena import (
 )
 from .entries import QuantizedEntry, TrellisEntry
 from .expert_slab_pool import ExpertPoolStats, ExpertSlabPool, ExpertWave
-from .file_tensor import FileRef, FileSlice, FileTensor
+from .file_tensor import FileRef, FileTensor
 from .gguf_parameter import GgufParameter
 from .kv_chunk_pool import KvBatch, KvChunkPool, KvPoolStats
 from .lora import LoRAFactor, ScaledLoRAFactor
@@ -117,7 +117,6 @@ __all__ = [
     "ExpertSlabPool",
     "ExpertWave",
     "FileRef",
-    "FileSlice",
     "FileTensor",
     "GgufEntry",
     "GgufParameter",

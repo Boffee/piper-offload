@@ -32,9 +32,11 @@ All notable changes to Piper Offload are documented here. Versions follow the po
   and permanent `merge_adapter()` (including broadcasts onto resting-`meta`
   file-backed bases). Also fixed `PinManager._transfer_uncached_file_tensor()` to honor
   destination inference mode across buffered and staged fallback copies.
-- Added handle-free checkpoint ingestion primitives `FileRef`, `FileSlice`,
-  `FileTensor`, `GgufEntry`, and `CheckpointManifest` (exported from top-level
-  `piper_offload`): `CheckpointManifest`
+- Added handle-free checkpoint ingestion primitives `FileRef`, `FileTensor`,
+  `GgufEntry`, and `CheckpointManifest` (exported from top-level
+  `piper_offload`): `FileTensor(file, offset, dtype, shape)` describes a
+  contiguous payload at `offset` in a `FileRef`, deriving `nbytes` from its
+  shape and dtype and rejecting ranges outside `file.size`. `CheckpointManifest`
   parses single `.safetensors`, sharded `*.safetensors.index.json`
   (authoritative `weight_map`, per-shard `shard_metadata()`, and HuggingFace
   Hub snapshot symlink layouts), and non-mmap `.gguf` headers while closing
@@ -157,6 +159,9 @@ All notable changes to Piper Offload are documented here. Versions follow the po
 
 ### Changed
 
+- Breaking: Removed `PinStats.copy_bytes`, which duplicated
+  `PinStats.pinned_bytes` once Tier 2a checkpoint copies became the only pinned
+  `PinManager` storage. Read `stats.pinned_bytes` instead.
 - Breaking: Removed in-place host-pointer registration from `PinManager`. `PinManager`'s Tier 2a/2b slab arenas now pin and cache
   `FileTensor` checkpoint spans exclusively, while plain CPU `torch.Tensor`
   inputs remain pageable on `PinLease` (`registered_bytes == 0`) and stream to
@@ -164,11 +169,13 @@ All notable changes to Piper Offload are documented here. Versions follow the po
   want Tier 2a pinned host caching across repeated transfers should load
   checkpoints via `CheckpointManifest.open()` and `ModelStore.from_entries()` /
   `Adapter.from_entries()`.
-- Breaking: Removed `MappedCheckpoint`, `TensorSlice`, `file_slice()`, the
+- Breaking: Removed `MappedCheckpoint`, `TensorSlice`, `file_slice()`,
+  `FileSlice` (from `piper_offload` and `piper_offload.checkpoint`), the
   internal `_mapped_file` provenance registry, and legacy `io.BufferedReader`
-  backing on `FileSlice` and `DirectFileReader`. `FileSlice` now requires a
-  handle-free `FileRef`, and `PinManager`'s Tier 2a/2b file cache operates
-  exclusively on `FileTensor` descriptors. Callers migrating from
+  backing on `DirectFileReader`. `PinManager`'s Tier 2a/2b file cache operates
+  exclusively on `FileTensor` descriptors. Describe a file-backed byte range
+  with `FileTensor(file, offset, dtype, shape)` (for raw bytes, use
+  `dtype=torch.uint8, shape=(length,)`) instead of `FileSlice`. Callers migrating from
   `MappedCheckpoint` should open checkpoints with `CheckpointManifest.open()`
   and pass entries directly to `ModelStore.from_entries()` or
   `Adapter.from_entries()` (or call `entry.read_cpu()` /

@@ -29,7 +29,8 @@ import piper_offload._host_region as host_region_mod
 import piper_offload._host_registration as host_registration_mod
 import piper_offload._transfer_priority as transfer_priority
 import piper_offload.host_arena as host_arena_mod
-from piper_offload import CheckpointManifest, FileRef, FileSlice, FileTensor
+from piper_offload import CheckpointManifest, FileRef, FileTensor
+from piper_offload.file_tensor import _FileSlice
 from piper_offload._direct_io import DirectFileReader, DirectReadRequest
 from piper_offload._host_registration import HostRegistrationError, HostRegistrationRefusedError
 from piper_offload.host_arena import AllocFailure, AllocResult, HostSlabArena, PinnedBounceRing
@@ -218,8 +219,8 @@ class TestHostSlabArena:
         base_ft = manifest["base"]
         bf16_ft = manifest["bf16"]
         assert isinstance(base_ft, FileTensor) and isinstance(bf16_ft, FileTensor)
-        fs_base = base_ft.slice
-        fs_bf16 = bf16_ft.slice
+        fs_base = base_ft._span()
+        fs_bf16 = bf16_ft._span()
 
         with HostSlabArena(pinned=False, slab_bytes=8 * PAGE) as arena, DirectFileReader() as reader:
             for fs, tmpl in ((fs_base, base), (fs_bf16, bf16)):
@@ -633,8 +634,8 @@ class TestPinnedBounceRing:
         small_ft = manifest["small"]
         large_ft = manifest["large"]
         assert isinstance(small_ft, FileTensor) and isinstance(large_ft, FileTensor)
-        fs_small = small_ft.slice
-        fs_large = large_ft.slice
+        fs_small = small_ft._span()
+        fs_large = large_ft._span()
 
         with DirectFileReader() as reader:
             # 1. Pipelined 4-slot ring streaming both single-chunk and multi-chunk files + shard view.
@@ -688,7 +689,7 @@ class TestPinnedBounceRing:
                 ring = PinnedBounceRing(slot_bytes=2 * PAGE, num_slots=3, backend=backend)
                 dst = torch.empty(40 * 1024 // 4, dtype=torch.float32, device="cuda")
                 with pytest.raises(OSError, match="checkpoint ended"):
-                    ring.stream_file_slice_to_device(dst, FileSlice(ref, 0, 40 * 1024), reader=reader)
+                    ring.stream_file_slice_to_device(dst, _FileSlice(ref, 0, 40 * 1024), reader=reader)
                 # Failed unregister on close retains backing in _RETAINED_REGIONS and closes ring without retrying.
                 assert ring.is_initialized
                 ptr = next(iter(backend.registered))
@@ -798,7 +799,7 @@ class TestPinnedBounceRing:
         manifest = CheckpointManifest.open(st_path)
         w_ft = manifest["w"]
         assert isinstance(w_ft, FileTensor)
-        fs = w_ft.slice
+        fs = w_ft._span()
 
         with DirectFileReader() as reader, PinnedBounceRing(slot_bytes=8 * PAGE, num_slots=3) as ring3:
             def stream_one() -> None:
@@ -1138,7 +1139,7 @@ class TestPinnedBounceRingCudaRegressions:
             manifest = CheckpointManifest.open(st_path)
             w_ft = manifest["w"]
             assert isinstance(w_ft, FileTensor)
-            fs = w_ft.slice
+            fs = w_ft._span()
             with DirectFileReader() as reader:
                 dst = torch.empty_like(tensor, device="cuda")
                 with pytest.raises(KeyboardInterrupt):

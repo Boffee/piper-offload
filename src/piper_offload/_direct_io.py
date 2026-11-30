@@ -1,4 +1,4 @@
-"""Direct I/O ``FileSlice`` reader with sector alignment, coalescing, and fallback.
+"""Direct I/O ``_FileSlice`` reader with sector alignment, coalescing, and fallback.
 
 Reads raw checkpoint byte spans directly into aligned host destinations using
 ``O_DIRECT`` on Linux/POSIX and ``FILE_FLAG_NO_BUFFERING`` with Win32 handles
@@ -34,7 +34,7 @@ from typing import Protocol, Self, cast
 
 from . import _host_memory as host_memory
 from ._host_region import _shutdown_executor, _validate_int, _validate_power_of_two
-from .file_tensor import FileRef, FileSlice, _normalize_byte_view, read_file_slice_buffered
+from .file_tensor import FileRef, _FileSlice, _normalize_byte_view, read_file_slice_buffered
 
 if sys.platform == "win32":
     import msvcrt
@@ -87,7 +87,7 @@ class AlignedSpan:
 class DirectReadRequest:
     """One checkpoint byte-range read target."""
 
-    source: FileSlice
+    source: _FileSlice
     destination: memoryview
     head_pad: int = 0
     aligned_target: bool = True
@@ -1016,7 +1016,7 @@ class _FileGroup:
 
 
 class DirectFileReader:
-    """Reusable parallel Direct I/O reader for ``FileSlice`` checkpoint spans.
+    """Reusable parallel Direct I/O reader for ``_FileSlice`` checkpoint spans.
 
     Maintains a bounded idle-handle LRU (default ``max_idle_handles=32``) keyed
     by :class:`FileRef`, bounding total open handles to
@@ -1268,8 +1268,8 @@ class DirectFileReader:
         grouped: dict[FileRef, _FileGroup] = {}
         for request in requests:
             source = request.source
-            _validate_int(source.offset, "FileSlice.offset", minimum=0)
-            _validate_int(source.length, "FileSlice.length", minimum=0)
+            _validate_int(source.offset, "_FileSlice.offset", minimum=0)
+            _validate_int(source.length, "_FileSlice.length", minimum=0)
             _validate_int(request.head_pad, "head_pad", minimum=0)
             if source.length == 0:
                 continue
@@ -1550,14 +1550,14 @@ class DirectFileReader:
 
 
 def read_file_slice(
-    source: FileSlice,
+    source: _FileSlice,
     destination: memoryview,
     *,
     head_pad: int = 0,
     aligned_target: bool = True,
     direct_io: bool = True,
 ) -> None:
-    """Convenience one-shot helper reading a single :class:`FileSlice` into ``destination``."""
+    """Convenience one-shot helper reading a single ``_FileSlice`` into ``destination``."""
     with DirectFileReader(direct_io=direct_io) as reader:
         reader.read_into(
             [
