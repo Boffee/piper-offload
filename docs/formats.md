@@ -76,8 +76,7 @@ unavailable. Scaling and mixed-update requirements belong to the
 ## Format details
 
 **Piper Quantized Weights (`QuantizedWeight`).** One stateless adapter
-([piper_quantized_adapter.py](../src/piper_offload/piper_quantized_adapter.py),
-built on [structured_adapter.py](../src/piper_offload/structured_adapter.py))
+([piper_quantized_adapter.py](../src/piper_offload/piper_quantized_adapter.py))
 handles every `piper_kernels.weights.QuantizedWeight` subclass uniformly via the
 `as_storage()` / `from_storage(tensors, metadata)` storage contract:
 
@@ -264,10 +263,13 @@ cover setup and execution contracts. Block streaming yields host transfers to
 describes; `SequentialExecutor` does not coordinate ordinary offloader
 scheduling.
 
-A custom tensor format integrates through `register_adapter()`. Implement the
-capture, physical-storage enumeration, allocation, transfer, and reconstruction
-protocol, then opt into the capabilities the format actually supports. The
-authoritative contracts are in
-[tensor_adapters.py](../src/piper_offload/tensor_adapters.py) and
-[tensor_adapter_registry.py](../src/piper_offload/tensor_adapter_registry.py);
+A new quantized weight format integrates by implementing
+`piper_kernels.weights.QuantizedWeight` (its `as_storage()` / `from_storage()`
+storage boundary, `capabilities`, `row_slice_plan()`, and optional transcoding
+hooks) in Piper Kernels; `PiperQuantizedAdapter` handles all subclasses
+automatically without separate offload adapter registration. The built-in
+adapter contracts live in
+[tensor_adapters.py](../src/piper_offload/tensor_adapters.py),
+[piper_quantized_adapter.py](../src/piper_offload/piper_quantized_adapter.py),
+and [dtensor_adapter.py](../src/piper_offload/dtensor_adapter.py);
 see [development](development.md) for contributing changes.

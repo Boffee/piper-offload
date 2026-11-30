@@ -24,18 +24,9 @@ from .pin_manager import HostSource
 from .piper_quantized_adapter import PiperQuantizedAdapter
 from .tensor_adapter_registry import param_representation, select_adapter
 from .tensor_adapters import (
-    CpuActivationValidationTensorAdapter,
-    LogicalShapeTensorAdapter,
-    MaterializeCpuTensorAdapter,
     RegularAdapter,
-    TargetLayoutTensorAdapter,
     TensorAdapter,
-    ValidationRepresentationTensorAdapter,
-    accepts_bind_target,
     clone_host_state,
-)
-from .tensor_adapters import (
-    gpu_target_bytes as _adapter_gpu_target_bytes,
 )
 
 type HostEntry = torch.Tensor | FileTensor | QuantizedEntry
@@ -275,12 +266,11 @@ class HostParam:
         self._shape = torch.Size(representation.shape)
         self.adapter = adapter
         self.host_state = host_state
-        if logical_shape is not None:
-            self._logical_shape = logical_shape
-        elif isinstance(adapter, LogicalShapeTensorAdapter):
-            self._logical_shape = adapter.logical_shape(representation)
-        else:
-            self._logical_shape = tuple(representation.shape)
+        self._logical_shape = (
+            adapter.logical_shape(representation)
+            if logical_shape is None
+            else logical_shape
+        )
         self._target_layout = (
             self._target_layout_from_adapter(
                 adapter,
@@ -305,21 +295,20 @@ class HostParam:
     ) -> tuple[object, object]:
         if unresolved_meta is None:
             unresolved_meta = tensor.is_meta
-        if not unresolved_meta and isinstance(adapter, TargetLayoutTensorAdapter):
+        if not unresolved_meta:
             return adapter.target_layout_for_tensor(tensor)
         signature: object = adapter.layout_signature(tensor)
-        if unresolved_meta:
-            # Physical regular tensors are normalized to contiguous backing,
-            # but meta parameters retain their declared layout while resting.
-            # Keep differing unresolved meta layouts out of the same
-            # VRAM target pool. A ParameterValue load replaces
-            # this signature with its physical source layout.
-            signature = (
-                "meta",
-                signature,
-                tensor.stride(),
-                tensor.storage_offset(),
-            )
+        # Physical regular tensors are normalized to contiguous backing,
+        # but meta parameters retain their declared layout while resting.
+        # Keep differing unresolved meta layouts out of the same
+        # VRAM target pool. A ParameterValue load replaces
+        # this signature with its physical source layout.
+        signature = (
+            "meta",
+            signature,
+            tensor.stride(),
+            tensor.storage_offset(),
+        )
         return (type(adapter), signature)
 
     @classmethod
@@ -356,11 +345,10 @@ class HostParam:
                 and representation.storage_offset()
                 == host_representation.storage_offset()
             )
-        return accepts_bind_target(
-            self.adapter,
+        return self.adapter.accepts_bind_target(
             self.host_state,
-            self._target_layout[1],
             representation,
+            layout_signature=self._target_layout[1],
         )
 
     @property
@@ -404,17 +392,14 @@ class HostParam:
         """Return a zero-I/O representation (CPU or ``meta``) for preflight checks."""
         if self.is_meta:
             return cast(torch.Tensor, self.host_state)
-        if isinstance(self.adapter, ValidationRepresentationTensorAdapter):
-            with torch.inference_mode(False):
-                return self.adapter.validation_representation(self.host_state)
-        return param_representation(self.make_cpu_param())
+        with torch.inference_mode(False):
+            return self.adapter.validation_representation(self.host_state)
 
     def validate_cpu_activation(self) -> None:
         """Validate that this host parameter can execute on CPU."""
         if self.is_meta:
             return
-        if isinstance(self.adapter, CpuActivationValidationTensorAdapter):
-            self.adapter.validate_cpu_activation(self.host_state)
+        self.adapter.validate_cpu_activation(self.host_state)
 
     def materialize_cpu_param(self, *, clone: bool = False) -> nn.Parameter:
         """Return a CPU-resident :class:`nn.Parameter`, reading file backing on demand."""
@@ -423,10 +408,8 @@ class HostParam:
                 "A meta parameter cannot be materialized without an active "
                 "parameter value."
             )
-        if isinstance(self.adapter, MaterializeCpuTensorAdapter):
-            with torch.inference_mode(False):
-                return self.adapter.materialize_cpu_param(self.host_state, clone=clone)
-        return self.clone_cpu_param() if clone else self.make_cpu_param()
+        with torch.inference_mode(False):
+            return self.adapter.materialize_cpu_param(self.host_state, clone=clone)
 
     def make_cpu_param(self) -> nn.Parameter:
         """Build the frozen resting :class:`nn.Parameter` wrapper for this host state.
@@ -549,4 +532,4 @@ class HostParam:
         """Unique GPU target storage bytes allocated by :meth:`allocate_gpu_storage`."""
         if self.is_meta:
             return 0
-        return _adapter_gpu_target_bytes(self.adapter, self.host_state)
+        return self.adapter.gpu_target_bytes(self.host_state)

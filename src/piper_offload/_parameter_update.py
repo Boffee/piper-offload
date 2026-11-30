@@ -30,15 +30,9 @@ from .pin_manager import HostSource
 from .seeding import derive_seed
 from .tensor_adapter_registry import param_representation, param_tensor_id, select_adapter
 from .tensor_adapters import (
-    BroadcastMergeTensorAdapter,
-    DenseMergeTensorAdapter,
-    DenseMergeValidationTensorAdapter,
-    LogicalShapeTensorAdapter,
-    MergeLocalityTensorAdapter,
     RegularAdapter,
-    adapter_name,
+    TensorAdapter,
     transfer_,
-    validate_broadcast_merge,
 )
 
 type _DenseSource = torch.Tensor | FileTensor
@@ -188,7 +182,7 @@ class _DenseMergePlan:
     smaller than the target's ``logical_shape`` when broadcasting.
     """
 
-    adapter: DenseMergeTensorAdapter[Any, Any]
+    adapter: TensorAdapter[Any, Any]
     dense_sources: tuple[tuple[_DenseSource, float], ...]
     factors: tuple[_MaterializedWeightFactor, ...]
     logical_shape: tuple[int, ...]
@@ -235,7 +229,7 @@ class _DenseMergeTransform:
         """Validate every contribution before preparing repeated application.
 
         Dense sources and LoRA factors become immutable host views of the
-        target-local region exposed by ``MergeLocalityTensorAdapter``. The plan
+        target-local region exposed by ``merge_local_shape_and_offsets``. The plan
         records their common update shape, which may be smaller than the target
         under broadcasting. Repeated loads stage those views through
         ``transfer_`` without repeating localization or copying host backing.
@@ -268,10 +262,6 @@ class _DenseMergeTransform:
             )
         representation = host.validation_representation()
         adapter = select_adapter(representation)
-        if not isinstance(adapter, DenseMergeTensorAdapter):
-            raise ValueError(
-                f"{adapter_name(adapter)} does not support dense parameter merge."
-            )
         dtype = host.compute_dtype
         if not dtype.is_floating_point:
             raise ValueError(
@@ -288,7 +278,7 @@ class _DenseMergeTransform:
     def _build_dense_plan(
         self,
         *,
-        adapter: DenseMergeTensorAdapter[Any, Any],
+        adapter: TensorAdapter[Any, Any],
         shape: tuple[int, ...],
         dtype: torch.dtype,
         get_representation: Callable[[], torch.Tensor],
@@ -306,31 +296,22 @@ class _DenseMergeTransform:
         source_shapes.extend(factor.produced_shape for factor in self._lora_factors)
         target: torch.Tensor | None = None
         if any(source_shape != shape for source_shape in source_shapes):
-            if not isinstance(adapter, BroadcastMergeTensorAdapter):
-                raise ValueError(
-                    f"{adapter_name(adapter)} does not support broadcast additive merges; "
-                    "updates must match the target's full logical shape."
-                )
             target = get_representation()
-            validate_broadcast_merge(adapter, target)
+            adapter.validate_broadcast_merge(target)
 
         rounding_seed = self._rounding_seed()
-        if isinstance(adapter, DenseMergeValidationTensorAdapter):
-            if target is None:
-                target = get_representation()
-            adapter.validate_dense_merge(target, rounding_seed=rounding_seed)
+        if target is None:
+            target = get_representation()
+        adapter.validate_dense_merge(target, rounding_seed=rounding_seed)
 
         factors = _materialize_weight_factors(self._lora_factors)
         local_shape = shape
-        if isinstance(adapter, MergeLocalityTensorAdapter):
-            if target is None:
-                target = get_representation()
-            local_shape, offsets = adapter.merge_local_shape_and_offsets(target)
-            rank0_fn = getattr(adapter, "merge_rank0_local_shape_and_offsets", None)
+        locality = adapter.merge_local_shape_and_offsets(target)
+        if locality is not None:
+            local_shape, offsets = locality
+            rank0 = adapter.merge_rank0_local_shape_and_offsets(target)
             rank0_shape, rank0_offsets = (
-                cast(tuple[tuple[int, ...], tuple[int, ...]], rank0_fn(target))
-                if callable(rank0_fn)
-                else (local_shape, offsets)
+                rank0 if rank0 is not None else (local_shape, offsets)
             )
             dense_sources = [
                 (
@@ -436,7 +417,6 @@ class _DenseMergeTransform:
         if (
             target.is_meta
             or current_adapter.compute_dtype(target) is not plan.compute_dtype
-            or not isinstance(current_adapter, LogicalShapeTensorAdapter)
             or current_adapter.logical_shape(target) != plan.logical_shape
         ):
             raise RuntimeError(
@@ -476,18 +456,14 @@ class _DenseMergeTransform:
 
 def _select_dense_merge_adapter(
     target: torch.Tensor,
-) -> DenseMergeTensorAdapter[Any, Any]:
+) -> TensorAdapter[Any, Any]:
     try:
         adapter = select_adapter(target)
     except NotImplementedError as exc:
         raise ValueError(
-            f"Tensor type {type(target).__name__} has no registered tensor adapter. "
-            "Merge requires a tensor adapter with dense merge support."
+            f"Tensor type {type(target).__name__} is unsupported. "
+            "Merge requires a supported tensor representation with dense merge support."
         ) from exc
-    if not isinstance(adapter, DenseMergeTensorAdapter):
-        raise ValueError(
-            f"{adapter_name(adapter)} does not support dense parameter merge."
-        )
     dtype = adapter.compute_dtype(target)
     if not dtype.is_floating_point:
         raise ValueError(

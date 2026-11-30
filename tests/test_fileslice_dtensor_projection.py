@@ -34,7 +34,6 @@ from piper_offload.file_tensor import narrow_file_tensor_contiguous
 from piper_offload.host_param import HostParam
 from piper_offload.parallel import ParallelExecutor
 from piper_offload.sequential import SequentialExecutor
-from piper_offload.tensor_adapters import RegularAdapter
 from tests.conftest import activated_model, resident_instance
 from tests.test_checkpoint import _write as _write_safetensors
 from tests.test_piper_quantized_adapter import DTENSOR_AVAILABLE
@@ -170,7 +169,7 @@ def _dequantize_cpu(tensor: torch.Tensor) -> torch.Tensor:
     return tensor.dequantize().cpu() if isinstance(tensor, QuantizedWeight) else tensor.detach().cpu()
 
 
-def test_narrow_file_tensor_contiguous_and_slice_host(tmp_path: Path) -> None:
+def test_narrow_file_tensor_contiguous(tmp_path: Path) -> None:
     torch.manual_seed(11)
     mat = torch.randn(4, 6, dtype=torch.bfloat16)
     cube = torch.randn(2, 3, 4, dtype=torch.float32)
@@ -214,16 +213,11 @@ def test_narrow_file_tensor_contiguous_and_slice_host(tmp_path: Path) -> None:
         narrow_file_tensor_contiguous(ft_mat, offsets=(0, 0), local_shape=(2, 2), logical_shape=(2, 2))
     with pytest.raises(TypeError):
         narrow_file_tensor_contiguous(ft_mat, offsets=(cast(Any, True), 0), local_shape=(1, 6))
-
-    # RegularAdapter.slice_host consolidates on narrow_file_tensor_contiguous.
-    host_cube = RegularAdapter.capture_file_tensor(ft_cube)
-    sliced_d0 = RegularAdapter.slice_host(host_cube, 1, dim=0)
-    torch.testing.assert_close(cast(FileTensor, sliced_d0.data).read_cpu(), cube[1], rtol=0, atol=0)
-    host_row1 = RegularAdapter.capture_file_tensor(ft_row1)
-    sliced_row1_col = RegularAdapter.slice_host(host_row1, 3, dim=1)
-    torch.testing.assert_close(cast(FileTensor, sliced_row1_col.data).read_cpu(), row1[:, 3], rtol=0, atol=0)
-    with pytest.raises(NotImplementedError, match="contiguous outer slices"):
-        RegularAdapter.slice_host(host_cube, 0, dim=1)
+    # Verify cube narrowing as well (used by RegularAdapter.project_shard).
+    c1 = narrow_file_tensor_contiguous(ft_cube, offsets=(1, 0, 0), local_shape=(1, 3, 4))
+    assert c1 is not None
+    torch.testing.assert_close(c1.read_cpu(), cube[1:2], rtol=0, atol=0)
+    assert narrow_file_tensor_contiguous(ft_cube, offsets=(0, 1, 0), local_shape=(2, 1, 4)) is None
 
 
 def _create_multi_format_dtensor_fixture(tmp_path: Path) -> tuple[

@@ -16,12 +16,6 @@ from piper_offload.host_param import HostParam
 from piper_offload.lora import LoRATransform
 from piper_offload.piper_quantized_adapter import PiperQuantizedAdapter
 from piper_offload.tensor_adapter_registry import select_adapter, tensor_id
-from piper_offload.tensor_adapters import (
-    DenseMergeTensorAdapter,
-    DenseMergeValidationTensorAdapter,
-    LoRAMergeTensorAdapter,
-    LoRAMergeValidationTensorAdapter,
-)
 from tests.conftest import activated_model
 
 _param_target_layout = HostParam.target_layout_for
@@ -349,12 +343,12 @@ class TestPiperConvRotNVFP4Adapter:
         assert torch.equal(first[1].view(torch.uint8), replay[1].view(torch.uint8))
 
     def test_advertises_merge_capabilities(self) -> None:
-        adapter = PiperQuantizedAdapter()
+        source, _ = _make_convrot_nvfp4()
+        adapter = select_adapter(source)
 
-        assert isinstance(adapter, LoRAMergeTensorAdapter)
-        assert isinstance(adapter, LoRAMergeValidationTensorAdapter)
-        assert isinstance(adapter, DenseMergeTensorAdapter)
-        assert isinstance(adapter, DenseMergeValidationTensorAdapter)
+        assert isinstance(adapter, PiperQuantizedAdapter)
+        adapter.validate_lora_merge(source)
+        adapter.validate_dense_merge(source)
 
     def test_validates_mutated_rotation_metadata(self) -> None:
         convrot, _dense = _make_convrot_nvfp4()

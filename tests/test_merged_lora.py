@@ -9,8 +9,6 @@ CUDA streaming require a GPU.
 """
 
 import ctypes
-from typing import get_protocol_members
-
 from pathlib import Path
 
 import pytest
@@ -42,7 +40,6 @@ from piper_offload import (
     ScaledParameterValue,
     derive_seed,
     merge_adapter,
-    register_adapter,
 )
 from piper_offload._parameter_update import (
     build_parameter_transform,
@@ -51,18 +48,13 @@ from piper_offload._parameter_update import (
 )
 from piper_offload.adapter import resolve_adapter_strengths
 from piper_offload.lora import LoRATransform
-from piper_offload.structured_adapter import StructuredSnapshot, StructuredTensorAdapter
 from piper_offload.host_module import ParameterOverride, HostModuleInstance
 from piper_offload.host_param import HostParam
 from piper_offload.protocols import (
     ResourceBinding,
     ResourceStore,
 )
-from piper_offload.tensor_adapters import (
-    DenseMergeTensorAdapter,
-    LoRAMergeTensorAdapter,
-    RegularAdapter,
-)
+from piper_offload.tensor_adapters import RegularAdapter, TensorAdapter
 
 from tests.conftest import (
     activated_model,
@@ -879,7 +871,7 @@ class TestParameterDelta:
             )
             low_rank = b @ a
         adapter = Adapter.from_state_dict(state_dict)
-        assert isinstance(PiperQuantizedAdapter(), DenseMergeTensorAdapter)
+        PiperQuantizedAdapter.validate_dense_merge(model.target.weight.data)
         original_data_ptr = model.target.weight.data.qdata.data_ptr()
         original_scale_ptr = model.target.weight.data.scale.data_ptr()
         calls = 0
@@ -1900,40 +1892,60 @@ class TestLoRATransform:
         self,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        class MovementOnlyAdapter(StructuredTensorAdapter[None]):
-            _TAG = "movement-only"
-
-            @staticmethod
-            def _is_tensor(t: torch.Tensor) -> bool:
+        class MovementOnlyAdapter(TensorAdapter[torch.Tensor, torch.Tensor]):
+            @classmethod
+            def matches(cls, t: torch.Tensor) -> bool:
                 del t
                 return True
 
-            @staticmethod
-            def _require(t: torch.Tensor) -> torch.Tensor:
+            @classmethod
+            def tensor_id(cls, t: torch.Tensor) -> tuple[object, ...]:
+                return ("movement-only", t.data_ptr())
+
+            @classmethod
+            def layout_signature(cls, t: torch.Tensor) -> tuple[object, ...]:
+                return (tuple(t.shape), t.dtype)
+
+            @classmethod
+            def capture_host(cls, t: torch.Tensor) -> torch.Tensor:
                 return t
 
-            @staticmethod
-            def _extract(t: torch.Tensor) -> StructuredSnapshot[None]:
-                return StructuredSnapshot(
-                    tensor=t,
-                    named_storage=(("data", t),),
-                    meta=None,
-                    id_metadata=(),
-                )
+            @classmethod
+            def storage_tensors(cls, state: torch.Tensor) -> tuple[torch.Tensor, ...]:
+                return (state,)
 
-            @staticmethod
-            def _reconstruct(storage: tuple[torch.Tensor | None, ...], meta: None) -> torch.Tensor:
-                del meta
-                assert storage[0] is not None
-                return storage[0]
+            @classmethod
+            def cpu_param(cls, state: torch.Tensor) -> nn.Parameter:
+                return nn.Parameter(state, requires_grad=False)
 
-            @staticmethod
-            def _compute_dtype(t: torch.Tensor) -> torch.dtype:
+            @classmethod
+            def alloc_gpu(cls, state: torch.Tensor, device: torch.device) -> torch.Tensor:
+                return torch.empty_like(state, device=device)
+
+            @classmethod
+            def gpu_param(cls, host: torch.Tensor, gpu_state: torch.Tensor) -> nn.Parameter:
+                del host
+                return nn.Parameter(gpu_state, requires_grad=False)
+
+            @classmethod
+            def copy_to_gpu(
+                cls,
+                src: torch.Tensor,
+                dst: torch.Tensor,
+                *,
+                non_blocking: bool = False,
+            ) -> None:
+                dst.copy_(src, non_blocking=non_blocking)
+
+            @classmethod
+            def compute_dtype(cls, t: torch.Tensor) -> torch.dtype:
                 return t.dtype
 
+            @classmethod
+            def cache_bytes(cls, state: torch.Tensor) -> int:
+                return state.nbytes
+
         adapter = MovementOnlyAdapter()
-        assert not isinstance(adapter, LoRAMergeTensorAdapter)
-        assert not isinstance(adapter, DenseMergeTensorAdapter)
         monkeypatch.setattr(
             lora_impl,
             "select_adapter",
@@ -1953,6 +1965,8 @@ class TestLoRATransform:
 
         with pytest.raises(ValueError, match="does not support LoRA merge"):
             transform.validate_parameter(param)
+        with pytest.raises(ValueError, match="does not support dense parameter merge"):
+            adapter.validate_dense_merge(param.data)
 
     def test_non_floating_compute_dtype_raises_on_validation(self) -> None:
         param = nn.Parameter(torch.zeros(4, 8, dtype=torch.int32), requires_grad=False)
@@ -3318,16 +3332,20 @@ class TestMergeIntoMappedModel:
             merge_adapter(direct, [(direct_delta, 1.0)])
         torch.testing.assert_close(direct.weight.detach(), before)
 
-    def test_external_adapter_copy_failure_precedes_all_writes(self, request) -> None:
-        class ViewOnlyAdapter(RegularAdapter):
-            capture_host = staticmethod(RegularAdapter.capture_host_view)
-
+    def test_adapter_copy_failure_precedes_all_writes(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
         model = nn.Sequential(nn.Linear(3, 2, bias=False), nn.Linear(3, 2, bias=False)).requires_grad_(False)
         first = model[0].weight.detach().clone()
         borrowed = torch.frombuffer(bytearray(24), dtype=torch.float32).reshape(2, 3)
         model[1].weight = nn.Parameter(borrowed, requires_grad=False)
         delta = Adapter.from_state_dict({f"{i}.delta.weight": torch.ones(2, 3) for i in range(2)})
-        request.addfinalizer(register_adapter(ViewOnlyAdapter))
+        monkeypatch.setattr(
+            RegularAdapter,
+            "capture_host",
+            classmethod(lambda cls, t: cls.capture_host_view(t)),
+        )
 
         with pytest.raises(ValueError, match="owned CPU storage"):
             merge_adapter(model, [(delta, 1.0)])
@@ -3335,84 +3353,25 @@ class TestMergeIntoMappedModel:
         torch.testing.assert_close(borrowed, torch.zeros_like(borrowed))
 
     @pytest.mark.parametrize("external_buffer", [True, False], ids=["borrowed", "owned"])
-    def test_custom_value_copy_must_be_independent(self, request, external_buffer) -> None:
-        class ViewOnlyAdapter(RegularAdapter):
-            capture_host = staticmethod(RegularAdapter.capture_host_view)
-
-        request.addfinalizer(register_adapter(ViewOnlyAdapter))
+    def test_value_copy_must_be_independent(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        external_buffer: bool,
+    ) -> None:
         source = torch.frombuffer(bytearray(24), dtype=torch.float32) if external_buffer else torch.empty(6)
         source = source.reshape(2, 3).fill_(2.0)
         model = nn.Linear(3, 2, bias=False, device="meta").requires_grad_(False)
         value = Adapter.from_state_dict({"weight": source}, scale_parameter_values=True)
+        monkeypatch.setattr(
+            RegularAdapter,
+            "capture_host",
+            classmethod(lambda cls, t: cls.capture_host_view(t)),
+        )
 
         with pytest.raises(ValueError, match="independent, owned CPU storage"):
             merge_adapter(model, [(value, 2.0)])
         assert model.weight.is_meta
         torch.testing.assert_close(source, torch.full_like(source, 2.0))
-
-    @pytest.mark.parametrize("always_copy", [False, True], ids=["view", "copy"])
-    def test_registered_dense_adapter_updates_frozen_parameter_and_preserves_owned_identity(
-        self, request, always_copy
-    ) -> None:
-        # Implement the public dense-merge protocol by delegation, as a third-party adapter can.
-        dense_methods = {
-            name: staticmethod(getattr(RegularAdapter, name)) for name in get_protocol_members(DenseMergeTensorAdapter)
-        }
-        if always_copy:
-            dense_methods["capture_host"] = staticmethod(lambda t: RegularAdapter.capture_host(t.clone()))
-        request.addfinalizer(register_adapter(type("ExternalDenseAdapter", (), dense_methods)))
-        model = nn.Sequential(nn.Linear(2, 3, bias=False)).requires_grad_(False)
-        weight = model[0].weight = nn.Parameter(torch.zeros(2, 3).T, requires_grad=False)
-        delta = Adapter.from_state_dict({"0.delta.weight": torch.ones_like(weight)})
-
-        merge_adapter(model, [(delta, 1.0)])
-        assert (model[0].weight is weight) == (not always_copy)
-        torch.testing.assert_close(model[0].weight, torch.ones_like(weight))
-
-    @pytest.mark.parametrize("mapped", [True, False], ids=["mapped", "owned"])
-    def test_wrapper_merge_uses_physical_payload(self, request, tmp_path, mapped) -> None:
-        class Packed(nn.Parameter):
-            def __new__(cls, payload):
-                wrapper = super().__new__(cls, torch.zeros_like(payload), requires_grad=False)
-                wrapper.payload = payload
-                return wrapper
-
-        class PackedAdapter(RegularAdapter):
-            @staticmethod
-            def matches(t):
-                return isinstance(t, Packed)
-
-            @staticmethod
-            def tensor_id(t):
-                return RegularAdapter.tensor_id(t.payload)
-
-            @staticmethod
-            def capture_host(t):
-                return RegularAdapter.capture_host(t.payload)
-
-            @staticmethod
-            def cpu_param(state):
-                return Packed(state.data)
-
-            @staticmethod
-            def merge_dense_(target, *args, **kwargs):
-                RegularAdapter.merge_dense_(target.payload, *args, **kwargs)
-
-        path = tmp_path / "packed"
-        path.write_bytes(bytes(24))
-        data = torch.from_file(str(path), shared=True, size=6) if mapped else torch.zeros(6)
-        # Normal capture would make the transposed payload contiguous in both cases.
-        weight = Packed(data.reshape(2, 3).T)
-        model = nn.Sequential(nn.Linear(2, 3, bias=False)).requires_grad_(False)
-        model[0].weight = weight
-        delta = Adapter.from_state_dict({"0.delta.weight": torch.ones(3, 2)})
-        request.addfinalizer(register_adapter(PackedAdapter))
-
-        merge_adapter(model, [(delta, 1.0)])
-        assert (model[0].weight is weight) == (not mapped)
-        torch.testing.assert_close(model[0].weight.payload, torch.ones(3, 2))
-        if mapped:
-            assert path.read_bytes() == bytes(24)
 
 
 class TestIntrinsicLoRAScale:

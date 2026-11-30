@@ -505,18 +505,22 @@ def test_cache_composition_preserves_non_resizable_storage_through_switching_and
 
 @pytest.mark.parametrize("application", ["permanent", "activation"])
 def test_copy_only_value_rejects_composed_arithmetic_before_mutation(application):
-    from dataclasses import dataclass
+    from typing import Any, ClassVar
 
-    from piper_offload import register_adapter
-    from piper_offload.structured_adapter import StructuredSnapshot, StructuredTensorAdapter
+    from piper_kernels.weights import QuantizedWeight, WeightCapabilities
 
-    class _CopyOnlyTensor(torch.Tensor):
+    class _CopyOnlyWeight(QuantizedWeight):
+        capabilities: ClassVar[WeightCapabilities] = WeightCapabilities(
+            direct_execution=True,
+            add_update=False,
+            addmm_update=False,
+        )
         qdata: torch.Tensor
         scale: torch.Tensor
 
         @staticmethod
-        def __new__(cls, qdata: torch.Tensor, scale: torch.Tensor) -> _CopyOnlyTensor:
-            out = torch.Tensor._make_wrapper_subclass(
+        def __new__(cls, qdata: torch.Tensor, scale: torch.Tensor) -> _CopyOnlyWeight:
+            out = torch.Tensor._make_wrapper_subclass(  # type: ignore[attr-defined]
                 cls,
                 qdata.shape,
                 dtype=torch.bfloat16,
@@ -527,6 +531,18 @@ def test_copy_only_value_rejects_composed_arithmetic_before_mutation(application
             out.scale = scale
             return out
 
+        def as_storage(self) -> tuple[dict[str, torch.Tensor], dict[str, Any]]:
+            return {"qdata": self.qdata, "scale": self.scale}, {}
+
+        @classmethod
+        def from_storage(
+            cls,
+            tensors: dict[str, torch.Tensor],
+            metadata: dict[str, Any],
+        ) -> _CopyOnlyWeight:
+            del metadata
+            return cls(tensors["qdata"], tensors["scale"])
+
         @classmethod
         def __torch_dispatch__(cls, func, _types, args=(), _kwargs=None):
             if func in (torch.ops.aten.detach.default, torch.ops.aten.alias.default):
@@ -534,72 +550,32 @@ def test_copy_only_value_rejects_composed_arithmetic_before_mutation(application
                 return cls(src.qdata, src.scale)
             return NotImplemented
 
-    @dataclass(slots=True, frozen=True)
-    class _Meta:
-        pass
-
-    class _CopyOnlyAdapter(StructuredTensorAdapter[_Meta]):
-        _TAG = "test-copy-only"
-
-        @staticmethod
-        def _is_tensor(t: torch.Tensor) -> bool:
-            return isinstance(t, _CopyOnlyTensor)
-
-        @staticmethod
-        def _require(t: torch.Tensor) -> _CopyOnlyTensor:
-            assert isinstance(t, _CopyOnlyTensor)
-            return t
-
-        @staticmethod
-        def _extract(t: torch.Tensor) -> StructuredSnapshot[_Meta]:
-            w = _CopyOnlyAdapter._require(t)
-            return StructuredSnapshot(
-                tensor=w,
-                named_storage=(("qdata", w.qdata), ("scale", w.scale)),
-                meta=_Meta(),
-                id_metadata=(),
-            )
-
-        @staticmethod
-        def _reconstruct(
-            storage: tuple[torch.Tensor | None, ...], meta: _Meta
-        ) -> torch.Tensor:
-            del meta
-            assert storage[0] is not None and storage[1] is not None
-            return _CopyOnlyTensor(storage[0], storage[1])
-
-        @staticmethod
-        def _compute_dtype(t: _CopyOnlyTensor) -> torch.dtype:
-            del t
-            return torch.bfloat16
-
-    remove_adapter = register_adapter(_CopyOnlyAdapter)
-    try:
-        rows, cols = 8, 16
-        source = _CopyOnlyTensor(
-            torch.randint(0, 127, (rows, cols), dtype=torch.uint8),
-            torch.ones((rows, 1), dtype=torch.bfloat16),
-        )
-        value = Adapter.from_state_dict({"weight": source})
-        delta = Adapter({
+    rows, cols = 8, 16
+    source = _CopyOnlyWeight(
+        torch.randint(0, 127, (rows, cols), dtype=torch.uint8),
+        torch.ones((rows, 1), dtype=torch.bfloat16),
+    )
+    value = Adapter.from_state_dict({"weight": source})
+    delta = Adapter(
+        {
             "physical": ParameterDelta.from_tensors(dense=torch.ones(1)),
             "weight": ParameterDelta.from_tensors(a=torch.ones(1, cols), b=torch.ones(rows, 1)),
-        }, allow_partial_targets=True)
-        model = nn.Module()
-        model.physical = nn.Parameter(torch.zeros(1), requires_grad=False)
-        model.weight = nn.Parameter(torch.empty(rows, cols, device="meta"), requires_grad=False)
-        with pytest.raises(ValueError, match="_CopyOnlyAdapter"), _application(
-            model, [(delta, 1.0), (value, 1.0)], application,
-        ):
-            pytest.fail("copy-only representation accepted arithmetic")
-        assert model.weight.is_meta
-        torch.testing.assert_close(model.physical.cpu(), torch.zeros(1))
-        # The rejected update must not disable exact copying of the same resource.
-        with _application(model, [(value, 1.0)], application):
-            assert torch.equal(model.weight.data.qdata.cpu(), source.qdata.cpu())
-            assert torch.equal(model.weight.data.scale.cpu(), source.scale.cpu())
-    finally:
-        remove_adapter()
+        },
+        allow_partial_targets=True,
+    )
+    model = nn.Module()
+    model.physical = nn.Parameter(torch.zeros(1), requires_grad=False)
+    model.weight = nn.Parameter(torch.empty(rows, cols, device="meta"), requires_grad=False)
+    with pytest.raises(ValueError, match="_CopyOnlyWeight"), _application(
+        model, [(delta, 1.0), (value, 1.0)], application,
+    ):
+        pytest.fail("copy-only representation accepted arithmetic")
+    assert model.weight.is_meta
+    torch.testing.assert_close(model.physical.cpu(), torch.zeros(1))
+    # The rejected update must not disable exact copying of the same resource.
+    with _application(model, [(value, 1.0)], application):
+        assert torch.equal(model.weight.data.qdata.cpu(), source.qdata.cpu())
+        assert torch.equal(model.weight.data.scale.cpu(), source.scale.cpu())
 
 
 @CUDA

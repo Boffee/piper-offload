@@ -18,7 +18,6 @@
 - :class:`CheckpointManifest`, :class:`FileRef`, :class:`FileTensor`,
   :class:`QuantizedEntry`, and :data:`host_pin_manager` provide handle-free
   checkpoint backing and host transfer controls.
-- :class:`TensorAdapter` and :func:`register_adapter` integrate tensor formats.
 - :class:`MpsWeights` materializes frozen CPU models on Apple MPS.
 
 Each API's docstring owns its contract. The
@@ -81,11 +80,8 @@ from .resource_cache import (
 )
 from .resource_specs import AdapterSpec, ModelSpec, ModelStoreSpec, ObjectSpec
 from .seeding import derive_seed
-from .tensor_adapter_registry import register_adapter, requires_activation
-from .tensor_adapters import (
-    TensorAdapter,
-    transfer_,
-)
+from .tensor_adapter_registry import requires_activation
+from .tensor_adapters import transfer_
 from .vram_budget import (
     VramBudget,
     VramBudgetExhaustedError,
@@ -149,7 +145,6 @@ __all__ = [
     "ScaledParameterDelta",
     "ScaledParameterValue",
     "SlotSchema",
-    "TensorAdapter",
     "Uint8DualArena",
     "VramBudget",
     "VramBudgetExhaustedError",
@@ -158,7 +153,6 @@ __all__ = [
     "derive_seed",
     "host_pin_manager",
     "merge_adapter",
-    "register_adapter",
     "requires_activation",
     "transfer_",
 ]

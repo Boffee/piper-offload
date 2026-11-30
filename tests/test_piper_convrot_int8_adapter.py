@@ -26,12 +26,6 @@ from piper_offload.host_param import HostParam
 from piper_offload.lora import LoRATransform
 from piper_offload.piper_quantized_adapter import PiperQuantizedAdapter
 from piper_offload.tensor_adapter_registry import select_adapter, tensor_id
-from piper_offload.tensor_adapters import (
-    DenseMergeTensorAdapter,
-    DenseMergeValidationTensorAdapter,
-    LoRAMergeTensorAdapter,
-    LoRAMergeValidationTensorAdapter,
-)
 from tests.conftest import activated_model
 
 _param_target_layout = HostParam.target_layout_for
@@ -614,12 +608,12 @@ class TestPiperConvRotInt8Adapter:
         assert torch.equal(first[1], replay[1])
 
     def test_advertises_merge_capabilities(self) -> None:
-        adapter = PiperQuantizedAdapter()
+        source = _make_convrot()
+        adapter = select_adapter(source)
 
-        assert isinstance(adapter, LoRAMergeTensorAdapter)
-        assert isinstance(adapter, LoRAMergeValidationTensorAdapter)
-        assert isinstance(adapter, DenseMergeTensorAdapter)
-        assert isinstance(adapter, DenseMergeValidationTensorAdapter)
+        assert isinstance(adapter, PiperQuantizedAdapter)
+        adapter.validate_lora_merge(source)
+        adapter.validate_dense_merge(source)
 
     @CUDA
     def test_allocate_copy_and_reconstruct_gpu_wrapper(self) -> None:

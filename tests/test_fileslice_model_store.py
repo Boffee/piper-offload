@@ -35,7 +35,7 @@ from piper_offload import (
 from piper_offload.host_buffer import HostBuffer
 from piper_offload.model_store import ModelEntry
 from piper_offload.piper_quantized_adapter import PiperQuantizedAdapter
-from piper_offload.structured_adapter import _is_canonical_slot
+from piper_offload.piper_quantized_adapter import _is_canonical_slot
 from piper_offload.tensor_adapters import contiguous_strides
 from tests.conftest import activated_model, offloaded_units, resident_instance
 from tests.test_checkpoint import _write as _write_safetensors

@@ -10,6 +10,7 @@ import torch
 import torch.distributed as dist
 from torch import nn
 
+from piper_kernels.weights.convrot.int8 import ConvRotInt8Tensor
 from piper_kernels.weights.convrot.trellis import ConvRotTrellisTensor
 from piper_kernels.weights.gguf import GgufTensor
 
@@ -18,7 +19,6 @@ from piper_offload import (
     ModelStore,
     OffloadConfig,
     host_module as host_module_mod,
-    register_adapter,
 )
 from piper_offload._dtensor import DTENSOR_AVAILABLE
 from piper_offload.dtensor_adapter import DTensorAdapter
@@ -32,7 +32,6 @@ from piper_offload.host_module import (
     HostParamTarget,
 )
 from piper_offload.host_param import HostParam
-from piper_offload.tensor_adapters import is_plain_meta_placeholder, matches_layout_signature
 from tests._gguf_helpers import packed_q4_0
 from tests.conftest import CallbackParameterTransform, activated_model
 
@@ -872,18 +871,6 @@ class _PackedWrapper(torch.Tensor):
         raise NotImplementedError(func)
 
 
-class _PackedStrictTensor(_PackedWrapper):
-    pass
-
-
-class _PackedMetaBindTensor(_PackedWrapper):
-    pass
-
-
-class _CollidingStrictTensor(_PackedWrapper):
-    pass
-
-
 class _UnregisteredSubTensor(_PackedWrapper):
     pass
 
@@ -892,90 +879,11 @@ class _MetaParamSubclass(nn.Parameter):
     pass
 
 
-class _PackedStrictAdapter:
-    _tensor_cls: type[_PackedWrapper] = _PackedStrictTensor
-    _tag: str = "packed-strict"
-
-    @classmethod
-    def matches(cls, t: torch.Tensor) -> bool:
-        return type(t) is cls._tensor_cls
-
-    @classmethod
-    def tensor_id(cls, t: torch.Tensor) -> tuple[object, ...]:
-        packed = cast(_PackedWrapper, t)._packed
-        return (cls._tag, packed.data_ptr(), tuple(packed.shape), packed.dtype)
-
-    @staticmethod
-    def layout_signature(t: torch.Tensor) -> tuple[object, ...]:
-        packed = cast(_PackedWrapper, t)._packed
-        return (tuple(packed.shape), packed.dtype)
-
-    @staticmethod
-    def capture_host(t: torch.Tensor) -> torch.Tensor:
-        return cast(_PackedWrapper, t)._packed.detach().clone()
-
-    @staticmethod
-    def storage_tensors(state: torch.Tensor) -> tuple[torch.Tensor, ...]:
-        return (state,)
-
-    @classmethod
-    def cpu_param(cls, state: torch.Tensor) -> nn.Parameter:
-        return nn.Parameter(cls._tensor_cls(state, requires_grad=False), requires_grad=False)
-
-    @staticmethod
-    def alloc_gpu(state: torch.Tensor, device: torch.device) -> torch.Tensor:
-        return torch.empty_like(state, device=device)
-
-    @classmethod
-    def gpu_param(cls, host: torch.Tensor, gpu_state: torch.Tensor) -> nn.Parameter:
-        del host
-        return nn.Parameter(cls._tensor_cls(gpu_state, requires_grad=False), requires_grad=False)
-
-    @staticmethod
-    def copy_to_gpu(src: torch.Tensor, dst: torch.Tensor, *, non_blocking: bool = False) -> None:
-        dst.copy_(src, non_blocking=non_blocking)
-
-    @staticmethod
-    def compute_dtype(t: torch.Tensor) -> torch.dtype:
-        return t.dtype
-
-    @staticmethod
-    def cache_bytes(state: torch.Tensor) -> int:
-        return state.nbytes
-
-    @staticmethod
-    def logical_shape(t: torch.Tensor) -> tuple[int, ...]:
-        return tuple(t.shape)
-
-
-class _PackedMetaBindAdapter(_PackedStrictAdapter):
-    _tensor_cls = _PackedMetaBindTensor
-    _tag = "packed-meta-bind"
-
-    @classmethod
-    def accepts_bind_target(
-        cls,
-        state: torch.Tensor,
-        target: torch.Tensor,
-        *,
-        layout_signature: object,
-    ) -> bool:
-        logical_shape = (int(state.shape[0]), int(state.shape[1]) // 2)
-        return (
-            is_plain_meta_placeholder(target, logical_shape)
-            or matches_layout_signature(cls, layout_signature, target)
-        )
-
-
-class _CollidingStrictAdapter(_PackedStrictAdapter):
-    _tensor_cls = _CollidingStrictTensor
-    _tag = "colliding-strict"
-
-    @staticmethod
-    def layout_signature(t: torch.Tensor) -> tuple[object, ...]:
-        # Intentionally mirrors RegularAdapter.layout_signature(t) to verify
-        # DTensorAdapter tags its inner adapter type and cannot collide.
-        return (tuple(t.shape), t.dtype, t.layout)
+def _make_convrot_int8(seed: int = 0, *, rows: int = 64, cols: int = 64) -> ConvRotInt8Tensor:
+    gen = torch.Generator().manual_seed(seed)
+    q = torch.randint(-127, 128, (rows, cols), dtype=torch.int8, generator=gen)
+    s = torch.rand((rows, 1), dtype=torch.float32, generator=gen) + 0.1
+    return ConvRotInt8Tensor.from_quantized(q, s, group_size=64, logical_dtype=torch.bfloat16)
 
 
 def _wrap_packed(cls: type[_PackedWrapper], data: torch.Tensor, *, requires_grad: bool = False) -> torch.Tensor:
@@ -1016,134 +924,99 @@ def _make_trellis_weight(seed: int = 0, *, variable_rows: bool = False) -> ConvR
 
 
 class TestQuantizedMetaPlaceholderBind:
-    def test_binds_opt_in_packed_adapter_onto_plain_meta_skeleton_rebinds_and_restores_ties(self) -> None:
-        remove = register_adapter(_PackedMetaBindAdapter)
-        try:
-            packed = torch.arange(32, dtype=torch.int8).reshape(4, 8)
-            proto = nn.Module()
-            proto.left = nn.Module()
-            proto.right = nn.Module()
-            shared_weight = nn.Parameter(_wrap_packed(_PackedMetaBindTensor, packed), requires_grad=False)
-            proto.left.weight = shared_weight
-            proto.right.weight = shared_weight
-            module_store = HostModuleStore.from_module(proto)
-            model_store = ModelStore.from_module(proto)
+    def test_binds_quantized_weight_onto_plain_meta_skeleton_rebinds_and_restores_ties(self) -> None:
+        quant = _make_convrot_int8(seed=1)
+        proto = nn.Module()
+        proto.left = nn.Module()
+        proto.right = nn.Module()
+        shared_weight = nn.Parameter(quant, requires_grad=False)
+        proto.left.weight = shared_weight
+        proto.right.weight = shared_weight
+        module_store = HostModuleStore.from_module(proto)
+        model_store = ModelStore.from_module(proto)
 
-            def make_untied_skeleton() -> nn.Module:
-                sk = nn.Module()
-                sk.left = nn.Module()
-                sk.right = nn.Module()
-                sk.left.weight = nn.Parameter(
-                    torch.empty((4, 4), dtype=torch.float32, device="meta"), requires_grad=False
-                )
-                sk.right.weight = nn.Parameter(
-                    torch.empty((4, 4), dtype=torch.float32, device="meta"), requires_grad=False
-                )
-                return sk
-
-            sk1 = make_untied_skeleton()
-            module_store.bind(sk1)
-            assert sk1.left.weight is sk1.right.weight
-            assert type(sk1.left.weight.data) is _PackedMetaBindTensor
-            assert torch.equal(cast(_PackedWrapper, sk1.left.weight.data)._packed, packed)
-            first_ptr = cast(_PackedWrapper, sk1.left.weight.data)._packed.data_ptr()
-
-            # Re-binding after initial bind succeeds and shares the store's backing tensor.
-            module_store.bind(sk1)
-            assert sk1.left.weight is sk1.right.weight
-            assert cast(_PackedWrapper, sk1.left.weight.data)._packed.data_ptr() == first_ptr
-
-            sk2 = make_untied_skeleton()
-            model_store.bind(sk2)
-            assert sk2.left.weight is sk2.right.weight
-            assert type(sk2.left.weight.data) is _PackedMetaBindTensor
-            assert torch.equal(cast(_PackedWrapper, sk2.left.weight.data)._packed, packed)
-        finally:
-            remove()
-
-    def test_rejects_strict_logical_shape_adapter_without_bind_opt_in(self) -> None:
-        remove = register_adapter(_PackedStrictAdapter)
-        try:
-            packed = torch.arange(32, dtype=torch.int8).reshape(4, 8)
-            proto = nn.Module()
-            proto.weight = nn.Parameter(_wrap_packed(_PackedStrictTensor, packed), requires_grad=False)
-            store = HostModuleStore.from_module(proto)
-
-            for bad_shape in ((4, 4), (4, 8)):
-                sk = nn.Module()
-                sk.weight = nn.Parameter(torch.empty(bad_shape, device="meta"), requires_grad=False)
-                with pytest.raises(ValueError, match="layout mismatch"):
-                    store.bind(sk)
-
-            exact = nn.Module()
-            exact.weight = nn.Parameter(
-                _wrap_packed(_PackedStrictTensor, torch.zeros((4, 8), dtype=torch.int8)),
-                requires_grad=False,
+        def make_untied_skeleton() -> nn.Module:
+            sk = nn.Module()
+            sk.left = nn.Module()
+            sk.right = nn.Module()
+            sk.left.weight = nn.Parameter(
+                torch.empty((64, 64), dtype=torch.float32, device="meta"), requires_grad=False
             )
-            store.bind(exact)
-            assert torch.equal(cast(_PackedWrapper, exact.weight.data)._packed, packed)
-        finally:
-            remove()
+            sk.right.weight = nn.Parameter(
+                torch.empty((64, 64), dtype=torch.float32, device="meta"), requires_grad=False
+            )
+            return sk
+
+        sk1 = make_untied_skeleton()
+        module_store.bind(sk1)
+        assert sk1.left.weight is sk1.right.weight
+        assert isinstance(sk1.left.weight.data, ConvRotInt8Tensor)
+        assert torch.equal(sk1.left.weight.data.qdata, quant.qdata)
+        first_ptr = sk1.left.weight.data.qdata.data_ptr()
+
+        # Re-binding after initial bind succeeds and shares the store's backing tensor.
+        module_store.bind(sk1)
+        assert sk1.left.weight is sk1.right.weight
+        assert sk1.left.weight.data.qdata.data_ptr() == first_ptr
+
+        sk2 = make_untied_skeleton()
+        model_store.bind(sk2)
+        assert sk2.left.weight is sk2.right.weight
+        assert isinstance(sk2.left.weight.data, ConvRotInt8Tensor)
+        assert torch.equal(sk2.left.weight.data.qdata, quant.qdata)
 
     def test_rejects_mismatched_non_meta_subclass_trainable_and_partial_targets(self) -> None:
-        remove = register_adapter(_PackedMetaBindAdapter)
-        try:
-            packed = torch.arange(32, dtype=torch.int8).reshape(4, 8)
-            proto = nn.Module()
-            proto.weight = nn.Parameter(_wrap_packed(_PackedMetaBindTensor, packed), requires_grad=False)
-            store = HostModuleStore.from_module(proto)
-            frozen_host = store.params["weight"]
+        quant = _make_convrot_int8(seed=2)
+        proto = nn.Module()
+        proto.weight = nn.Parameter(quant, requires_grad=False)
+        store = HostModuleStore.from_module(proto)
+        frozen_host = store.params["weight"]
 
-            wrong_shape = nn.Module()
-            wrong_shape.weight = nn.Parameter(torch.empty((8, 4), device="meta"), requires_grad=False)
-            with pytest.raises(ValueError, match="layout mismatch"):
-                store.bind(wrong_shape)
+        wrong_shape = nn.Module()
+        wrong_shape.weight = nn.Parameter(torch.empty((128, 64), device="meta"), requires_grad=False)
+        with pytest.raises(ValueError, match="layout mismatch"):
+            store.bind(wrong_shape)
 
-            sparse_meta = nn.Module()
-            sparse_meta.weight = nn.Parameter(_make_sparse_meta((4, 4)), requires_grad=False)
-            with pytest.raises(ValueError, match="layout mismatch"):
-                store.bind(sparse_meta)
+        sparse_meta = nn.Module()
+        sparse_meta.weight = nn.Parameter(_make_sparse_meta((64, 64)), requires_grad=False)
+        with pytest.raises(ValueError, match="layout mismatch"):
+            store.bind(sparse_meta)
 
-            materialized_plain = nn.Module()
-            materialized_plain.weight = nn.Parameter(torch.zeros((4, 4), dtype=torch.bfloat16), requires_grad=False)
-            with pytest.raises(ValueError, match="layout mismatch"):
-                store.bind(materialized_plain)
+        materialized_plain = nn.Module()
+        materialized_plain.weight = nn.Parameter(torch.zeros((64, 64), dtype=torch.bfloat16), requires_grad=False)
+        with pytest.raises(ValueError, match="layout mismatch"):
+            store.bind(materialized_plain)
 
-            subclass_meta = nn.Module()
-            subclass_meta.weight = _MetaParamSubclass(torch.empty((4, 4), device="meta"), requires_grad=False)
-            with pytest.raises(ValueError, match="layout mismatch"):
-                store.bind(subclass_meta)
+        subclass_meta = nn.Module()
+        subclass_meta.weight = _MetaParamSubclass(torch.empty((64, 64), device="meta"), requires_grad=False)
+        with pytest.raises(ValueError, match="layout mismatch"):
+            store.bind(subclass_meta)
 
-            trainable_meta = nn.Module()
-            trainable_meta.weight = nn.Parameter(torch.empty((4, 4), device="meta"), requires_grad=True)
-            assert not frozen_host.accepts_bind_target(trainable_meta.weight)
-            with pytest.raises(ValueError, match="frozen"):
-                store.bind(trainable_meta)
+        trainable_meta = nn.Module()
+        trainable_meta.weight = nn.Parameter(torch.empty((64, 64), device="meta"), requires_grad=True)
+        assert not frozen_host.accepts_bind_target(trainable_meta.weight)
+        with pytest.raises(ValueError, match="frozen"):
+            store.bind(trainable_meta)
 
-            trainable_packed = nn.Module()
-            trainable_packed.weight = nn.Parameter(
-                _wrap_packed(_PackedMetaBindTensor, packed, requires_grad=True),
-                requires_grad=True,
-            )
-            with pytest.raises(ValueError, match="requires_grad=False"):
-                HostParam(trainable_packed.weight)
-            with pytest.raises(ValueError, match="frozen"):
-                store.bind(trainable_packed)
+        trainable_quant = nn.Module()
+        trainable_quant.weight = nn.Parameter(_make_convrot_int8(seed=3), requires_grad=True)
+        with pytest.raises(ValueError, match="requires_grad=False"):
+            HostParam(trainable_quant.weight)
+        with pytest.raises(ValueError, match="frozen"):
+            store.bind(trainable_quant)
 
-            # Multi-parameter rejection must not partially mutate earlier valid params.
-            pair_proto = nn.Module()
-            pair_proto.a = nn.Parameter(_wrap_packed(_PackedMetaBindTensor, packed), requires_grad=False)
-            pair_proto.b = nn.Parameter(_wrap_packed(_PackedMetaBindTensor, packed), requires_grad=False)
-            pair_store = HostModuleStore.from_module(pair_proto)
+        # Multi-parameter rejection must not partially mutate earlier valid params.
+        pair_proto = nn.Module()
+        pair_proto.a = nn.Parameter(_make_convrot_int8(seed=4), requires_grad=False)
+        pair_proto.b = nn.Parameter(_make_convrot_int8(seed=5), requires_grad=False)
+        pair_store = HostModuleStore.from_module(pair_proto)
 
-            pair_target = nn.Module()
-            pair_target.a = nn.Parameter(torch.empty((4, 4), device="meta"), requires_grad=False)
-            pair_target.b = nn.Parameter(torch.empty((8, 4), device="meta"), requires_grad=False)
-            with pytest.raises(ValueError, match="Param 'b' layout mismatch"):
-                pair_store.bind(pair_target)
-            assert pair_target.a.is_meta
-        finally:
-            remove()
+        pair_target = nn.Module()
+        pair_target.a = nn.Parameter(torch.empty((64, 64), device="meta"), requires_grad=False)
+        pair_target.b = nn.Parameter(torch.empty((128, 64), device="meta"), requires_grad=False)
+        with pytest.raises(ValueError, match="Param 'b' layout mismatch"):
+            pair_store.bind(pair_target)
+        assert pair_target.a.is_meta
 
     def test_regular_store_rejects_sparse_meta_target(self) -> None:
         proto = nn.Module()
@@ -1282,209 +1155,152 @@ class TestQuantizedMetaPlaceholderBind:
             finally:
                 dist.destroy_process_group()
 
-    def test_dtensor_cpu_mesh_binds_packed_adapter_and_rejects_mismatches(self) -> None:
+    def test_dtensor_cpu_mesh_binds_quantized_weight_and_rejects_mismatches(self) -> None:
         from torch.distributed.tensor import DTensor, Replicate, Shard, init_device_mesh
 
         with self._cpu_dtensor_mesh() as mesh:
-            rem_meta = register_adapter(_PackedMetaBindAdapter)
-            try:
-                packed = torch.arange(32, dtype=torch.int8).reshape(4, 8)
-                dt_packed = DTensor.from_local(
-                    _wrap_packed(_PackedMetaBindTensor, packed), mesh, [Shard(0)], run_check=False
-                )
-                proto = nn.Module()
-                proto.weight = nn.Parameter(dt_packed, requires_grad=False)
-                store = HostModuleStore.from_module(proto)
+            quant = _make_convrot_int8(seed=6)
+            dt_quant = DTensor.from_local(quant, mesh, [Shard(0)], run_check=False)
+            proto = nn.Module()
+            proto.weight = nn.Parameter(dt_quant, requires_grad=False)
+            store = HostModuleStore.from_module(proto)
 
-                sk = nn.Module()
-                sk.weight = nn.Parameter(
-                    DTensor.from_local(
-                        torch.empty((4, 4), dtype=torch.float32, device="meta"),
-                        mesh,
-                        [Shard(0)],
-                        run_check=False,
-                    ),
-                    requires_grad=False,
-                )
-                store.bind(sk)
-                store.bind(sk)
-                assert isinstance(sk.weight.data, DTensor)
-                bound_local = sk.weight.data.to_local()
-                assert type(bound_local) is _PackedMetaBindTensor
-                assert torch.equal(cast(_PackedWrapper, bound_local)._packed, packed)
+            sk = nn.Module()
+            sk.weight = nn.Parameter(
+                DTensor.from_local(
+                    torch.empty((64, 64), dtype=torch.float32, device="meta"),
+                    mesh,
+                    [Shard(0)],
+                    run_check=False,
+                ),
+                requires_grad=False,
+            )
+            store.bind(sk)
+            store.bind(sk)
+            assert isinstance(sk.weight.data, DTensor)
+            bound_local = sk.weight.data.to_local()
+            assert isinstance(bound_local, ConvRotInt8Tensor)
+            assert torch.equal(bound_local.qdata, quant.qdata)
 
-                mesh_2d = init_device_mesh("cpu", (1, 1), mesh_dim_names=("dp", "tp"))
-                bad_targets: list[torch.Tensor] = [
-                    torch.empty((4, 4), device="meta"),
-                    DTensor.from_local(torch.zeros((4, 4), dtype=torch.bfloat16), mesh, [Shard(0)], run_check=False),
-                    DTensor.from_local(torch.empty((4, 4), device="meta"), mesh, [Replicate()], run_check=False),
-                    DTensor.from_local(torch.empty((8, 4), device="meta"), mesh, [Shard(0)], run_check=False),
-                    DTensor.from_local(
-                        torch.empty((2, 4), device="meta"),
-                        mesh,
-                        [Shard(0)],
-                        shape=(4, 4),
-                        stride=(4, 1),
-                        run_check=False,
-                    ),
-                    DTensor.from_local(
-                        torch.empty((4, 4), device="meta"), mesh_2d, [Replicate(), Shard(0)], run_check=False
-                    ),
-                ]
-                for bad in bad_targets:
-                    m = nn.Module()
-                    m.weight = nn.Parameter(bad, requires_grad=False)
-                    with pytest.raises(ValueError, match="layout mismatch"):
-                        store.bind(m)
+            mesh_2d = init_device_mesh("cpu", (1, 1), mesh_dim_names=("dp", "tp"))
+            bad_targets: list[torch.Tensor] = [
+                torch.empty((64, 64), device="meta"),
+                DTensor.from_local(torch.zeros((64, 64), dtype=torch.bfloat16), mesh, [Shard(0)], run_check=False),
+                DTensor.from_local(torch.empty((64, 64), device="meta"), mesh, [Replicate()], run_check=False),
+                DTensor.from_local(torch.empty((128, 64), device="meta"), mesh, [Shard(0)], run_check=False),
+                DTensor.from_local(
+                    torch.empty((32, 64), device="meta"),
+                    mesh,
+                    [Shard(0)],
+                    shape=(64, 64),
+                    stride=(64, 1),
+                    run_check=False,
+                ),
+                DTensor.from_local(
+                    torch.empty((64, 64), device="meta"), mesh_2d, [Replicate(), Shard(0)], run_check=False
+                ),
+            ]
+            for bad in bad_targets:
+                m = nn.Module()
+                m.weight = nn.Parameter(bad, requires_grad=False)
+                with pytest.raises(ValueError, match="layout mismatch"):
+                    store.bind(m)
 
-                # Non-DTensor quantized store rejects DTensor(meta).
-                plain_proto = nn.Module()
-                plain_proto.weight = nn.Parameter(
-                    _wrap_packed(_PackedMetaBindTensor, packed), requires_grad=False
+            # Non-DTensor quantized store rejects direct bind onto DTensor(meta) (accepts_bind_target=False)
+            # and rejects non-projectable DTensor(Shard(1)) on GgufTensor via bind().
+            plain_proto = nn.Module()
+            plain_proto.weight = nn.Parameter(quant, requires_grad=False)
+            plain_store = HostModuleStore.from_module(plain_proto)
+            dt_meta_only = nn.Module()
+            dt_meta_only.weight = nn.Parameter(
+                DTensor.from_local(torch.empty((64, 64), device="meta"), mesh, [Shard(0)], run_check=False),
+                requires_grad=False,
+            )
+            assert not plain_store.params["weight"].accepts_bind_target(dt_meta_only.weight)
+
+            gguf_proto = nn.Module()
+            gguf_proto.weight = nn.Parameter(
+                GgufTensor.from_quantized(packed_q4_0(8, 64), quant_type=2),
+                requires_grad=False,
+            )
+            gguf_store = HostModuleStore.from_module(gguf_proto)
+            dt_gguf_col = nn.Module()
+            dt_gguf_col.weight = nn.Parameter(
+                DTensor.from_local(
+                    torch.empty((8, 32), device="meta"),
+                    mesh,
+                    [Shard(1)],
+                    shape=(8, 64),
+                    stride=(64, 1),
+                    run_check=False,
+                ),
+                requires_grad=False,
+            )
+            with pytest.raises(ValueError, match="layout mismatch"):
+                gguf_store.bind(dt_gguf_col)
+
+    def test_dtensor_cpu_mesh_enforces_regular_bind_and_rejects_unregistered_subclasses(self) -> None:
+        from torch.distributed.tensor import DTensor, Shard
+
+        with self._cpu_dtensor_mesh() as mesh:
+            # DTensor over RegularAdapter accepts dtype-mismatched meta.
+            reg_proto = nn.Module()
+            reg_weights = torch.randn(64, 64, dtype=torch.bfloat16)
+            reg_proto.weight = nn.Parameter(
+                DTensor.from_local(reg_weights, mesh, [Shard(0)], run_check=False),
+                requires_grad=False,
+            )
+            reg_store = HostModuleStore.from_module(reg_proto)
+            reg_meta = nn.Module()
+            reg_meta.weight = nn.Parameter(
+                DTensor.from_local(
+                    torch.empty((64, 64), dtype=torch.float32, device="meta"), mesh, [Shard(0)], run_check=False
+                ),
+                requires_grad=False,
+            )
+            reg_store.bind(reg_meta)
+            assert torch.equal(reg_meta.weight.data.to_local(), reg_weights)
+
+            # DTensor over RegularAdapter rejects mismatched local shard shape or quantized wrapper.
+            quant = _make_convrot_int8(seed=7)
+            for bad_reg_local in (
+                torch.empty((32, 64), device="meta"),
+                quant,
+            ):
+                kwargs: dict[str, Any] = (
+                    {"shape": (64, 64), "stride": (64, 1)} if tuple(bad_reg_local.shape) != (64, 64) else {}
                 )
-                plain_store = HostModuleStore.from_module(plain_proto)
-                dt_meta_only = nn.Module()
-                dt_meta_only.weight = nn.Parameter(
-                    DTensor.from_local(torch.empty((4, 4), device="meta"), mesh, [Shard(0)], run_check=False),
+                bad_reg = nn.Module()
+                bad_reg.weight = nn.Parameter(
+                    DTensor.from_local(bad_reg_local, mesh, [Shard(0)], run_check=False, **kwargs),
                     requires_grad=False,
                 )
                 with pytest.raises(ValueError, match="layout mismatch"):
-                    plain_store.bind(dt_meta_only)
-            finally:
-                rem_meta()
+                    reg_store.bind(bad_reg)
 
-    def test_dtensor_cpu_mesh_enforces_strict_and_regular_bind_policies(self) -> None:
-        from torch.distributed.tensor import DTensor, Shard
+            # DTensor wrapping an unsupported subclass must return False / ValueError("layout mismatch")
+            # rather than crashing with NotImplementedError from select_adapter(local).
+            packed = torch.arange(64 * 128, dtype=torch.int8).reshape(64, 128)
+            unreg_param = nn.Parameter(
+                DTensor.from_local(_wrap_packed(_UnregisteredSubTensor, packed), mesh, [Shard(0)], run_check=False),
+                requires_grad=False,
+            )
+            quant_proto = nn.Module()
+            quant_proto.weight = nn.Parameter(
+                DTensor.from_local(quant, mesh, [Shard(0)], run_check=False),
+                requires_grad=False,
+            )
+            quant_store = HostModuleStore.from_module(quant_proto)
+            assert DTensorAdapter.layout_signature(quant_proto.weight.data) != DTensorAdapter.layout_signature(
+                reg_proto.weight.data
+            )
 
-        with self._cpu_dtensor_mesh() as mesh:
-            rem_strict = register_adapter(_PackedStrictAdapter)
-            try:
-                packed = torch.arange(32, dtype=torch.int8).reshape(4, 8)
-                strict_proto = nn.Module()
-                strict_proto.weight = nn.Parameter(
-                    DTensor.from_local(
-                        _wrap_packed(_PackedStrictTensor, packed), mesh, [Shard(0)], run_check=False
-                    ),
-                    requires_grad=False,
-                )
-                strict_store = HostModuleStore.from_module(strict_proto)
-                for bad_local_shape in ((4, 4), (4, 8)):
-                    bad_strict = nn.Module()
-                    bad_strict.weight = nn.Parameter(
-                        DTensor.from_local(
-                            torch.empty(bad_local_shape, device="meta"), mesh, [Shard(0)], run_check=False
-                        ),
-                        requires_grad=False,
-                    )
-                    with pytest.raises(ValueError, match="layout mismatch"):
-                        strict_store.bind(bad_strict)
-                good_strict = nn.Module()
-                good_strict.weight = nn.Parameter(
-                    DTensor.from_local(
-                        _wrap_packed(_PackedStrictTensor, torch.zeros_like(packed)),
-                        mesh,
-                        [Shard(0)],
-                        run_check=False,
-                    ),
-                    requires_grad=False,
-                )
-                strict_store.bind(good_strict)
-                assert torch.equal(cast(_PackedWrapper, good_strict.weight.data.to_local())._packed, packed)
-
-                # DTensor over RegularAdapter accepts dtype-mismatched meta.
-                reg_proto = nn.Module()
-                reg_weights = torch.randn(4, 4, dtype=torch.bfloat16)
-                reg_proto.weight = nn.Parameter(
-                    DTensor.from_local(reg_weights, mesh, [Shard(0)], run_check=False),
-                    requires_grad=False,
-                )
-                reg_store = HostModuleStore.from_module(reg_proto)
-                reg_meta = nn.Module()
-                reg_meta.weight = nn.Parameter(
-                    DTensor.from_local(
-                        torch.empty((4, 4), dtype=torch.float32, device="meta"), mesh, [Shard(0)], run_check=False
-                    ),
-                    requires_grad=False,
-                )
-                reg_store.bind(reg_meta)
-                assert torch.equal(reg_meta.weight.data.to_local(), reg_weights)
-
-                # DTensor over RegularAdapter rejects mismatched local shard shape or subclass wrapper.
-                for bad_reg_local in (
-                    torch.empty((2, 4), device="meta"),
-                    _wrap_packed(_PackedStrictTensor, packed),
-                ):
-                    kwargs: dict[str, Any] = (
-                        {"shape": (4, 4), "stride": (4, 1)} if tuple(bad_reg_local.shape) != (4, 4) else {}
-                    )
-                    bad_reg = nn.Module()
-                    bad_reg.weight = nn.Parameter(
-                        DTensor.from_local(bad_reg_local, mesh, [Shard(0)], run_check=False, **kwargs),
-                        requires_grad=False,
-                    )
-                    with pytest.raises(ValueError, match="layout mismatch"):
-                        reg_store.bind(bad_reg)
-            finally:
-                rem_strict()
-
-    def test_dtensor_cpu_mesh_isolates_inner_signature_and_rejects_unregistered_subclasses(self) -> None:
-        from torch.distributed.tensor import DTensor, Shard
-
-        with self._cpu_dtensor_mesh() as mesh:
-            rem_colliding = register_adapter(_CollidingStrictAdapter)
-            rem_meta = register_adapter(_PackedMetaBindAdapter)
-            try:
-                packed = torch.arange(32, dtype=torch.int8).reshape(4, 8)
-                colliding_dt = DTensor.from_local(
-                    _wrap_packed(_CollidingStrictTensor, packed), mesh, [Shard(0)], run_check=False
-                )
-                plain_bf16_dt = DTensor.from_local(
-                    torch.zeros((4, 4), dtype=torch.bfloat16), mesh, [Shard(0)], run_check=False
-                )
-                assert DTensorAdapter.layout_signature(colliding_dt) != DTensorAdapter.layout_signature(plain_bf16_dt)
-
-                # Strict external adapter inside DTensor must not collide with RegularAdapter even if
-                # its layout_signature tuple matches RegularAdapter.
-                colliding_proto = nn.Module()
-                colliding_proto.weight = nn.Parameter(colliding_dt, requires_grad=False)
-                colliding_store = HostModuleStore.from_module(colliding_proto)
-                for bad_local in (
-                    torch.empty((4, 4), dtype=torch.bfloat16, device="meta"),
-                    torch.zeros((4, 4), dtype=torch.bfloat16),
-                ):
-                    m = nn.Module()
-                    m.weight = nn.Parameter(
-                        DTensor.from_local(bad_local, mesh, [Shard(0)], run_check=False),
-                        requires_grad=False,
-                    )
-                    with pytest.raises(ValueError, match="layout mismatch"):
-                        colliding_store.bind(m)
-
-                # DTensor wrapping an unregistered subclass must return False / ValueError("layout mismatch")
-                # rather than crashing with NotImplementedError from select_adapter(local).
-                unreg_param = nn.Parameter(
-                    DTensor.from_local(_wrap_packed(_UnregisteredSubTensor, packed), mesh, [Shard(0)], run_check=False),
-                    requires_grad=False,
-                )
-                reg_proto = nn.Module()
-                reg_proto.weight = nn.Parameter(plain_bf16_dt, requires_grad=False)
-                reg_store = HostModuleStore.from_module(reg_proto)
-                meta_proto = nn.Module()
-                meta_proto.weight = nn.Parameter(
-                    DTensor.from_local(_wrap_packed(_PackedMetaBindTensor, packed), mesh, [Shard(0)], run_check=False),
-                    requires_grad=False,
-                )
-                meta_store = HostModuleStore.from_module(meta_proto)
-
-                for store in (reg_store, meta_store):
-                    assert not store.params["weight"].accepts_bind_target(unreg_param)
-                    unreg_mod = nn.Module()
-                    unreg_mod.weight = unreg_param
-                    with pytest.raises(ValueError, match="layout mismatch"):
-                        store.bind(unreg_mod)
-            finally:
-                rem_meta()
-                rem_colliding()
+            for store in (reg_store, quant_store):
+                assert not store.params["weight"].accepts_bind_target(unreg_param)
+                unreg_mod = nn.Module()
+                unreg_mod.weight = unreg_param
+                with pytest.raises(ValueError, match="layout mismatch"):
+                    store.bind(unreg_mod)
 
     @staticmethod
     def _build_convrot_and_meta_nets(convrot_cls: Any):
