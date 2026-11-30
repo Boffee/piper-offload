@@ -70,9 +70,11 @@ def test_cpu_compilation_preserves_quantized_checkpoint_storage(
         ),
     )
 
+    from piper_offload._host_weights import storage_sources
+
     def backing():
         return [
-            tuple(hp.storage_tensors())
+            tuple(storage_sources(hp))
             for unit in offloaded_units(offloader)
             for hp in unit.params.values()
         ]

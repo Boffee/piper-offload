@@ -11,12 +11,11 @@ from functools import partial
 
 from torch import nn
 
+from ._host_weights import HostWeight, param_tensor_id
 from .host_module import HostModuleInstance, HostModuleStore, ParameterOverride
-from .host_param import HostParam
 from .module_names import resolve_parent_leaf, walk_attr_path
 from .offload_config import OffloadConfig
 from .residency_engine import ResidencyEngine
-from .tensor_adapter_registry import param_tensor_id
 
 type _OwnedEntry = tuple[weakref.ref[nn.Module], weakref.ref["_ShellClaim"]]
 type _SlotKey = tuple[int, str]
@@ -589,9 +588,9 @@ class ModelPartition:
         self.param_names = resident_params | frozenset(unit_param_index)
         self.buffer_names = resident_buffers | unit_buffer_names
 
-    def host_params(self) -> dict[str, HostParam]:
-        """Map every managed parameter name to its bound :class:`HostParam`."""
-        hosts: dict[str, HostParam] = {}
+    def host_params(self) -> dict[str, HostWeight]:
+        """Map every managed parameter name to its bound host weight."""
+        hosts: dict[str, HostWeight] = {}
         resident = self.engine.resident
         if resident is not None:
             for name in self._resident_params:
@@ -750,23 +749,23 @@ def _bind_module_store(
     store: HostModuleStore,
     model: nn.Module,
     config: OffloadConfig,
-) -> tuple[ModelPartition, _ShellClaim, HostModuleStore]:
+) -> tuple[ModelPartition, _ShellClaim]:
     claim = claim_shell(model)
     try:
-        resolved_store = store._resolve_bind(model)
-        planned = _plan_model_units(model, config, store=resolved_store)
+        store._validate_bind(model)
+        planned = _plan_model_units(model, config, store=store)
         _validate_no_cross_unit_ties(
             model,
             planned,
-            lambda name: id(resolved_store.params[name]),
+            lambda name: id(store.params[name]),
         )
         partition = _assemble_partition(
-            resolved_store, model, planned, config, install=True
+            store, model, planned, config, install=True
         )
     except BaseException:
         claim.release()
         raise
-    return partition, claim, resolved_store
+    return partition, claim
 
 
 def _validate_freeze_and_ties(

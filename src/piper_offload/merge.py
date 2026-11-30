@@ -3,9 +3,9 @@
 Merges additive parameter deltas directly into existing model parameters and
 materializes dense or prequantized parameter values for meta targets. Plain
 floating-point targets support combined low-rank and full-rank deltas.
-Quantized adapters own their factorized and dense encoding paths and apply
-updates without allocating dense weights on the host. Mixed deltas and
-scaled quantized values encode the target once.
+Quantized ``QuantizedWeight`` subclasses own their factorized and dense
+encoding paths and apply updates without allocating dense weights on the host.
+Mixed deltas and scaled quantized values encode the target once.
 
 Permanent and activation merge share source selection and arithmetic planning.
 Permanent merge applies updates to resident model parameters; activation merge
@@ -21,7 +21,12 @@ from typing import Any
 import torch
 from torch import nn
 
-from ._dtensor import local_shard
+from ._host_weights import (
+    clone_cpu_param,
+    ensure_writable_cpu_param,
+    param_representation,
+    validate_permanent_update,
+)
 from ._parameter_update import (
     AdapterTargetUpdates,
     ParameterUpdatePlan,
@@ -33,15 +38,6 @@ from .adapter import Adapter, active_adapter_pairs
 from .host_module import install_parameters
 from .model_partition import reserve_shell
 from .pin_manager import host_pin_manager
-from .tensor_adapter_registry import (
-    param_representation,
-    select_adapter,
-)
-from .tensor_adapters import (
-    clone_host_state,
-    host_state_is_owned,
-    view_host_state,
-)
 
 logger = logging.getLogger(__name__)
 
@@ -64,15 +60,16 @@ class _MergeOp:
             )
         if self.plan.update is not None:
             if self.plan.source is not None:
-                self.plan.source.adapter.validate_permanent_update(self.plan.source.host_state)
+                validate_permanent_update(self.plan.source)
             else:
-                representation = param_representation(self.param)
-                select_adapter(representation).validate_permanent_update(representation)
-                if (inner := local_shard(representation)) is not representation:
-                    select_adapter(inner).validate_permanent_update(inner)
+                validate_permanent_update(param_representation(self.param))
         self.plan.validate_parameter(self.param)
 
-        return self.plan.source.clone_cpu_param() if self.plan.source is not None else _writable_parameter(self.param)
+        return (
+            clone_cpu_param(self.plan.source)
+            if self.plan.source is not None
+            else ensure_writable_cpu_param(self.param)
+        )
 
     def apply(self, model: nn.Module, param: nn.Parameter) -> None:
         """Apply to the prepared target and install a replacement under all tied names."""
@@ -80,21 +77,6 @@ class _MergeOp:
             self.plan.update.apply_parameter(param)
         if param is not self.param:
             install_parameters(model, dict.fromkeys(self.aliases, param))
-
-
-def _writable_parameter(param: nn.Parameter) -> nn.Parameter:
-    """Keep an owned target in place; copy a borrowed representation before writing."""
-    if param.device.type != "cpu":
-        return param
-    tensor = param_representation(param)
-    adapter = select_adapter(tensor)
-    state = view_host_state(adapter, tensor)
-    if not host_state_is_owned(adapter, state):
-        state = clone_host_state(adapter, tensor, state)
-    target = adapter.cpu_param(state)
-    if adapter.tensor_id(tensor) == adapter.tensor_id(param_representation(target)):
-        return param
-    return target
 
 
 def merge_adapter(

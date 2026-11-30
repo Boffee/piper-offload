@@ -4,9 +4,18 @@ import pytest
 import torch
 from torch import nn
 
-from piper_offload.host_param import HostParam
-from piper_offload.piper_quantized_adapter import PiperQuantizedAdapter
-from piper_offload.tensor_adapter_registry import tensor_id
+from piper_offload._host_weights import (
+    alloc_gpu_target,
+    capture_host_param,
+    copy_to_gpu,
+    make_cpu_param,
+    storage_sources,
+    target_layout_for_tensor,
+    tensor_id,
+    validate_dense_merge,
+    validate_lora_merge,
+    weight_cache_bytes,
+)
 
 CUDA = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 
@@ -29,11 +38,11 @@ class TestConv3dWeight:
         torch.save(weight, path)
         with torch.serialization.safe_globals([_convrot_cls()]):
             loaded = torch.load(path, weights_only=True, mmap=True)
-        host = HostParam(nn.Parameter(loaded, requires_grad=False))
-        restored = host.make_cpu_param()
+        host = capture_host_param(nn.Parameter(loaded, requires_grad=False))
+        restored = make_cpu_param(host)
         assert tuple(restored.shape) == (8, 64, 3, 3, 3)
-        assert host.cache_bytes == loaded.qdata.nbytes + loaded.scale.nbytes + 4
-        assert len(host.storage_tensors()) == 3
+        assert weight_cache_bytes(host) == loaded.qdata.nbytes + loaded.scale.nbytes + 4
+        assert len(storage_sources(host)) == 3
         for name in ("qdata", "scale", "act_per_tensor_scale"):
             assert getattr(restored, name).data_ptr() == getattr(loaded, name).data_ptr()
             assert not getattr(restored, name).untyped_storage().resizable()
@@ -42,22 +51,22 @@ class TestConv3dWeight:
     def test_activation_scale_participates_in_identity_and_layout(self):
         weight = self._weight()
         original_id = tensor_id(weight)
-        original_layout = PiperQuantizedAdapter.layout_signature(weight)
+        original_layout = target_layout_for_tensor(weight)
         weight.act_per_tensor_scale = torch.tensor(0.03)
         assert tensor_id(weight) != original_id
-        assert PiperQuantizedAdapter.layout_signature(weight) == original_layout
+        assert target_layout_for_tensor(weight) == original_layout
         weight.act_per_tensor_scale = None
-        assert PiperQuantizedAdapter.layout_signature(weight) != original_layout
+        assert target_layout_for_tensor(weight) != original_layout
 
     @CUDA
     def test_offloaded_weight_preserves_scale_and_convolution_execution(self):
         from piper_kernels.conv3d.convrot.int8 import ConvRotInt8Conv3d
 
         source = self._weight()
-        host = HostParam(nn.Parameter(source, requires_grad=False))
-        state = host.allocate_gpu_storage(torch.device("cuda"))
-        host.copy_to_gpu(state)
-        gpu = host.make_gpu_param(state)
+        host = capture_host_param(nn.Parameter(source, requires_grad=False))
+        target = alloc_gpu_target(host, torch.device("cuda"))
+        copy_to_gpu(host, target)
+        gpu = target.param
         assert gpu.act_per_tensor_scale.is_cuda
         torch.testing.assert_close(gpu.act_per_tensor_scale.cpu(), source.act_per_tensor_scale)
         layer = ConvRotInt8Conv3d(gpu, padding="reflect")
@@ -76,7 +85,7 @@ class TestConv3dWeight:
         assert not getattr(weight, storage).is_contiguous()
         with pytest.raises(ValueError, match="must be contiguous"):
             if operation == "validate":
-                PiperQuantizedAdapter.matches(weight)
+                tensor_id(weight)
             else:
                 _convrot_cls()(
                     weight.qdata,
@@ -92,8 +101,8 @@ class TestConv3dWeight:
 
         def validate():
             if operation == "dense":
-                return PiperQuantizedAdapter.validate_dense_merge(weight)
-            return PiperQuantizedAdapter.validate_lora_merge(weight)
+                return validate_dense_merge(weight)
+            return validate_lora_merge(weight)
 
         with pytest.raises(ValueError, match="does not support in-place"):
             validate()
@@ -101,4 +110,4 @@ class TestConv3dWeight:
     def test_offload_rejects_unrepresented_matrix_transpose(self):
         weight = _convrot_cls().from_hp(torch.ones(8, 64), group_size=64).t()
         with pytest.raises(NotImplementedError, match="transposed weight"):
-            HostParam(nn.Parameter(weight, requires_grad=False))
+            capture_host_param(nn.Parameter(weight, requires_grad=False))

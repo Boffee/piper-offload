@@ -1,10 +1,10 @@
 # Weight formats
 
-Piper's tensor adapters manage capture, movement, and reconstruction of each
-supported weight representation. Offloading a format does not imply that it
-supports additive updates. See [adapters](adapters.md) for applying
-LoRA, deltas, and complete values, [streaming](streaming.md) for execution modes,
-and the [README](../README.md) for the starting point.
+Piper Offload manages capture, movement, and reconstruction of each supported
+weight representation. Offloading a format does not imply that it supports
+additive updates. See [adapters](adapters.md) for applying LoRA, deltas, and
+complete values, [streaming](streaming.md) for execution modes, and the
+[README](../README.md) for the starting point.
 
 ## Choose a supported representation
 
@@ -38,14 +38,13 @@ or Visual Studio installation is not required for eager GPU execution.
 | Piper ConvRot Trellis (`ConvRotTrellisTensor`) | None (`triton` for fast GPU) | No (direct) / Activation only (`active_type=ConvRotInt8Tensor`) | No (direct) / Activation only (`active_type=ConvRotInt8Tensor`) |
 | Packed GGUF (`GgufTensor` → `ConvRotInt8Tensor`) | `gguf` | Activation only | Activation only |
 | Other Piper `QuantizedWeight` subclasses | None | Declared by `QuantizedWeight.capabilities` | Declared by `QuantizedWeight.capabilities` |
-| DTensor | Depends on local shard | Delegates to local adapter | Delegates to local adapter |
 
 Plain float8 storage can move but is not an additive merge target.
 
 [Broadcast additive updates](adapters.md#broadcast-additive-updates) are
-supported by plain floating-point targets, excluding plain float8. Built-in
-quantized and DTensor adapters require each source update to match the full
-logical target shape and reject broadcast requests during preflight.
+supported by plain floating-point targets, excluding plain float8. Quantized
+formats require each source update to match the full logical target shape and
+reject broadcast requests during preflight.
 
 Quantized additive merges recompute data-dependent weight scales and preserve
 activation calibration metadata. Optimized merges keep source scaling and
@@ -75,8 +74,9 @@ unavailable. Scaling and mixed-update requirements belong to the
 
 ## Format details
 
-**Piper Quantized Weights (`QuantizedWeight`).** One stateless adapter
-([piper_quantized_adapter.py](../src/piper_offload/piper_quantized_adapter.py))
+**Piper Quantized Weights (`QuantizedWeight`).** One unified host path
+([_host_weights.py](../src/piper_offload/_host_weights.py) +
+[quantized_checkpoint_tensor.py](../src/piper_offload/quantized_checkpoint_tensor.py))
 handles every `piper_kernels.weights.QuantizedWeight` subclass uniformly via the
 `as_storage()` / `from_storage(tensors, metadata)` storage contract:
 
@@ -177,10 +177,9 @@ execution depending on whether weights stay packed on GPU or decode into
   `ConvRotTrellisTensor` parameters directly or wrap their `FileBackedTensor` slots in
   `QuantizedCheckpointTensor(ConvRotTrellisTensor, storage, metadata)` (uniform 2–6 bpw or
   variable-row `row_widths`, with optional FP32 scalar `act_per_tensor_scale`).
-  `PiperQuantizedAdapter` keeps host and device storage packed, supports CPU and
-  CUDA execution without activation-time decoding (running via Piper Kernels'
-  Triton kernels on GPU when Triton is installed, or its portable reference
-  otherwise), and supports 2-D DTensor `Shard(0)` / `Shard(1)` projection.
+  Offload keeps host and device storage packed and supports CPU and CUDA
+  execution without activation-time decoding (running via Piper Kernels' Triton
+  kernels on GPU when Triton is installed, or its portable reference otherwise).
 - **Transcoded `ConvRotTrellisTensor` → `ConvRotInt8Tensor` weights.** Pass
   `active_type=ConvRotInt8Tensor` to
   `QuantizedCheckpointTensor(ConvRotTrellisTensor, storage, metadata, active_type=ConvRotInt8Tensor)`
@@ -193,92 +192,19 @@ execution depending on whether weights stay packed on GPU or decode into
   CPU activation and permanent additive/scaled merges are rejected cleanly
   during preflight.
 
-## DTensor and custom formats
-
-DTensor support composes a distributed wrapper with the adapter for its local
-shard. It targets frozen inference with ordinary `Replicate` and contiguous
-`Shard` placements across 1D and N-D CPU or CUDA/HIP `DeviceMesh` topologies.
-When binding an unsharded `ModelStore` onto a `DTensor`-sharded shell, plain
-strided weights project zero-copy local views for any `Replicate` or contiguous
-`Shard(dim)` placement. Non-`nn.Parameter`-subclass quantized weights whose
-tensor subclass supports `DTensor` wrapping (`QuantizedWeight` subclasses:
-`PiperNVFP4Tensor`, `ConvRotInt8Tensor`, `ConvRotNVFP4Tensor`,
-`ConvRotTrellisTensor`, and custom `QuantizedWeight` subclasses) project
-zero-copy for all-`Replicate` targets. For `Shard(dim)`
-placements across 1D and N-D `DeviceMesh` shells, zero-copy or sharded host projection supports
-Piper `PiperNVFP4Tensor` (2-D linear and 3-D `(E, M, K)` MoE tensors when column
-shards align to `block_size=16`, and for 128x4 swizzled scales when row shards
-align to 128 rows and column shards align to 64 columns with final tail-block
-allowance; 3-D `(E, M, K)` pads each expert's 128-row tiles independently,
-narrows per-expert `(E, 1, 1)` `per_tensor_scale` zero-copy, and replicates
-scalar global and activation scales), 2-D Piper `ConvRotInt8Tensor` (`Shard(0)`
-on any non-empty split; `Shard(1)` when shard offset and local width are aligned
-to `group_size`, preserving optional scalar `act_per_tensor_scale`), 2-D
-Piper `ConvRotNVFP4Tensor` (`Shard(0)` on any non-empty split when unswizzled or
-aligned to 128 rows with tail-block allowance when 128x4 swizzled, and
-`Shard(1)` aligned to `block_size=16` and rotation `group_size` plus 64-col
-swizzle alignment with tail-block allowance when 128x4 swizzled, preserving
-optional scalar global and activation scales), and 2-D Piper `ConvRotTrellisTensor`
-(`Shard(0)` zero-copy on any non-empty split for both uniform bitstreams and
-variable-row `row_widths` via `trellis_row_shard_byte_range`, and `Shard(1)`
-aligned to both `block_size` and rotation `group_size`—zero-copy on uniform
-bitstreams and per-rank re-packed via `shard_quantized_weight` on variable-row
-`row_widths`). Formats without shard projection
-(5-D Conv3D `ConvRotInt8Tensor`, non-2-D `ConvRotNVFP4Tensor` / `ConvRotTrellisTensor`,
-and arbitrary custom `QuantizedWeight` subclasses), empty,
-misaligned, or transposed quantized shards, and `DTensor`-incompatible tensor
-subclasses are rejected cleanly with `layout mismatch` during bind preflight.
-For handle-free `FileBackedTensor` and `QuantizedCheckpointTensor` sources, DTensor projection
-supports all-`Replicate` and contiguous `Shard(0)` placements (including
-`GgufTensor` via `row_slice_plan()`, direct and transcoded variable-row
-`ConvRotTrellisTensor` `Shard(0)` by reading only the small `row_widths` vector
-at bind, plus contiguous `Shard(0)` dense deltas / LoRA `B` and rank-1 `Shard(1)`
-LoRA `A` `FileBackedTensor` localization), keeping file-backed resting shell
-parameters on `meta`; non-contiguous `FileBackedTensor` `Shard(dim > 0)` placements
-and `GgufTensor` `Shard(1)` projections are rejected cleanly with
-`layout mismatch` during bind preflight without reading weight payloads. For RAM-backed non-canonical projected
-quantized shards (such as `Shard(1)` or non-contiguous swizzled 512-byte
-tile-grid slices), host storage keeps zero-copy host views under the single
-store allocation (with variable-row `ConvRotTrellisTensor` `Shard(1)` repacking
-rank-local bitstreams), reports `requires_activation(param) == True` while
-resting on CPU (disallowing direct CPU execution and permanent `merge_adapter`
-updates; bound `ModelOffloader` shells also reject `merge_adapter` regardless
-of placement), allocates contiguous per-rank device buffers (expanding
-tile-grid scale views back to contiguous swizzled shapes) preserving block-pool
-compatibility across streaming refills
-on CUDA activation, and supports active LoRA and dense adapter merges on CUDA for
-merge-capable formats (`PiperNVFP4Tensor`, `ConvRotInt8Tensor`,
-`ConvRotNVFP4Tensor`); uniform `ConvRotTrellisTensor` `Shard(1)` remains
-non-mergeable (in `RowwiseParallel` layers, bias-free `nn.Linear` avoids PyTorch DTensor's
-linear decomposition falling back to all-gathering `Shard(1)` quantized weights). Each
-rank selects its portion of plain host-backed LoRA factors or dense deltas
-before staging; merging requires no collective. Full adapter tensors remain in
-host memory. DTensor adapter factors and deltas, and `DTensor` registered
-buffers against plain buffer stores, are not accepted. Local shards must carry their tensor
-representation independently of an `nn.Parameter` wrapper.
-See [dtensor_adapter.py](../src/piper_offload/dtensor_adapter.py) for supported
-host projections and reconstruction.
-
-For experimental DTensor execution, [communication.py](../src/piper_offload/communication.py)
-documents `piper_relay` collectives through host memory,
-[sequential.py](../src/piper_offload/sequential.py) documents `SequentialExecutor`
-for two ranks sharing one process and GPU, and
-[parallel.py](../src/piper_offload/parallel.py) documents `ParallelExecutor`
-and the `piper_parallel` backend for concurrent multi-rank execution over CPU,
-direct CUDA peer copies, and bounded host-staged transfers. Their docstrings
-cover setup and execution contracts. Block streaming yields host transfers to
-`piper_relay` collectives and CUDA `ParallelExecutor` transfers via
-`foreground_transfer`, as [streaming](streaming.md#yield-to-collectives)
-describes; `SequentialExecutor` does not coordinate ordinary offloader
-scheduling.
+## Custom formats and multi-GPU relay
 
 A new quantized weight format integrates by implementing
 `piper_kernels.weights.QuantizedWeight` (its `as_storage()` / `from_storage()`
 storage boundary, `capabilities`, `row_slice_plan()`, and optional transcoding
-hooks) in Piper Kernels; `PiperQuantizedAdapter` handles all subclasses
-automatically without separate offload adapter registration. The built-in
-adapter contracts live in
-[tensor_adapters.py](../src/piper_offload/tensor_adapters.py),
-[piper_quantized_adapter.py](../src/piper_offload/piper_quantized_adapter.py),
-and [dtensor_adapter.py](../src/piper_offload/dtensor_adapter.py);
-see [development](development.md) for contributing changes.
+hooks) in Piper Kernels; Offload handles all subclasses automatically via
+[quantized_checkpoint_tensor.py](../src/piper_offload/quantized_checkpoint_tensor.py)
+and [_host_weights.py](../src/piper_offload/_host_weights.py). See
+[development](development.md#adding-a-quantized-weight-format) for contributing
+changes.
+
+For multi-GPU collective communication through host memory,
+[communication.py](../src/piper_offload/communication.py) documents the
+`piper_relay` `ProcessGroup` backend. Block streaming yields host transfers to
+`piper_relay` collectives via `foreground_transfer`, as
+[streaming](streaming.md#yield-to-collectives) describes.

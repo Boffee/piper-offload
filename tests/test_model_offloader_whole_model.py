@@ -475,7 +475,7 @@ class TestTiedWeightDedup:
             # instance no longer caches it); both tied leaves share it.
             cpu_param = m.embed.weight
             assert m.head.weight is cpu_param
-            assert cpu_param.data_ptr() == host.make_cpu_param().data_ptr()
+            assert cpu_param.data_ptr() == host.data_ptr()
         finally:
             pw.deactivate()
 
@@ -595,10 +595,10 @@ class TestSharedSubmoduleAlias:
             assert _unique_host_buffer_count(pw) == 1
             assert pw.buffer_names == {"a.buf", "b.buf"}
             host_buffer = resident_instance(pw).buffers["a.buf"]
-            assert not host_buffer.tensor.is_pinned()
+            assert not host_buffer.is_pinned()
             # Both module entries reference the SAME host tensor.
-            assert m.a.buf is host_buffer.tensor
-            assert m.b.buf is host_buffer.tensor
+            assert m.a.buf is host_buffer
+            assert m.b.buf is host_buffer
         finally:
             pw.deactivate()
 
@@ -618,8 +618,8 @@ class TestSharedSubmoduleAlias:
         try:
             assert _unique_host_buffer_count(pw) == 1
             host_buffer = resident_instance(pw).buffers["a.buf"]
-            assert m.a.buf is host_buffer.tensor
-            assert m.b.buf is host_buffer.tensor
+            assert m.a.buf is host_buffer
+            assert m.b.buf is host_buffer
         finally:
             pw.deactivate()
 
@@ -644,8 +644,8 @@ class TestSharedSubmoduleAlias:
         try:
             assert _unique_host_buffer_count(pw) == 1
             host_buffer = resident_instance(pw).buffers["a.buf"]
-            assert m.a.buf is host_buffer.tensor
-            assert m.b.buf is host_buffer.tensor
+            assert m.a.buf is host_buffer
+            assert m.b.buf is host_buffer
             assert not m.a.buf.is_pinned()
         finally:
             pw.deactivate()

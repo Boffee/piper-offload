@@ -1,8 +1,7 @@
 """Name-based host module store and instance primitives.
 
-This module supports sharing one CPU cache across multiple
-concrete model instances. Names are the durable relationship between a
-store and an instance.
+This module supports sharing one CPU/file cache across multiple concrete model
+instances. Names are the durable relationship between a store and an instance.
 """
 
 from collections.abc import (
@@ -18,18 +17,34 @@ from typing import NoReturn, Protocol, Self, cast
 import torch
 from torch import nn
 
-from ._dtensor import is_dtensor, mesh_signature, placements_key, require_dtensor
-from .dtensor_adapter import DTensorAdapter, require_initialized_mesh
-from .host_buffer import HostBuffer
-from .host_param import HostParam
-from .module_names import group_names, resolve_parent_leaf
-from .pin_manager import HostSource
-from .tensor_adapter_registry import (
+from ._host_weights import (
+    HostParamTarget,
+    HostWeight,
+    accepts_bind_target,
+    alloc_gpu_target,
+    buffer_allocate_gpu,
+    buffer_bind_layout,
+    buffer_materialize_cpu,
+    buffer_resting_tensor,
     buffer_tensor_id,
+    capture_host_buffer,
+    capture_host_param,
+    copy_to_gpu,
+    is_file_backed,
+    is_host_weight,
+    is_meta_weight,
+    logical_shape,
+    make_cpu_param,
+    materialize_cpu_param,
     param_representation,
     param_tensor_id,
+    storage_sources,
+    target_layout,
+    weight_cache_bytes,
 )
-from .tensor_adapters import transfer_
+from .file_tensor import FileBackedTensor
+from .module_names import group_names, resolve_parent_leaf
+from .pin_manager import HostSource, transfer_
 
 
 class ParameterTransform(Protocol):
@@ -39,8 +54,8 @@ class ParameterTransform(Protocol):
         """Validate ``param`` and prepare any reusable execution state."""
         ...
 
-    def validate_host_param(self, host: HostParam) -> None:
-        """Validate bound ``HostParam`` state without reading file backing."""
+    def validate_host_param(self, host: HostWeight) -> None:
+        """Validate bound host weight state without reading file backing."""
         ...
 
     def apply_parameter(self, param: nn.Parameter) -> None:
@@ -56,14 +71,13 @@ class ParameterTransform(Protocol):
 class ParameterOverride:
     """Activation-scoped replacement source and/or in-place update."""
 
-    source: HostParam | None = None
+    source: HostWeight | None = None
     update: ParameterTransform | None = None
 
     def __post_init__(self) -> None:
         if self.source is None and self.update is None:
             raise ValueError(
-                "ParameterOverride requires a replacement source, an "
-                "update, or both."
+                "ParameterOverride requires a replacement source, an update, or both."
             )
 
 
@@ -71,17 +85,8 @@ class ParameterOverride:
 class ParameterLoad:
     """Resolved source and optional update for one active parameter."""
 
-    source: HostParam
+    source: HostWeight
     update: ParameterTransform | None = None
-
-
-@dataclass(slots=True)
-class HostParamTarget:
-    """Active adapter storage for one host parameter backing."""
-
-    _state: object
-    param: nn.Parameter
-    _backing: HostParam
 
 
 @dataclass(slots=True)
@@ -114,8 +119,8 @@ class HostModuleStore:
     storage point at the same host object.
     """
 
-    params: dict[str, HostParam]
-    buffers: dict[str, HostBuffer]
+    params: dict[str, HostWeight]
+    buffers: dict[str, HostSource]
 
     @classmethod
     def from_module(
@@ -127,7 +132,9 @@ class HostModuleStore:
     ) -> Self:
         """Capture host backing and install it on the source module."""
         store, _ = cls.capture(
-            module, include_param_names=include_param_names, include_buffer_names=include_buffer_names,
+            module,
+            include_param_names=include_param_names,
+            include_buffer_names=include_buffer_names,
         )
         return store
 
@@ -157,18 +164,16 @@ class HostModuleStore:
 
     @property
     def cache_bytes(self) -> int:
-        return _unique_cache_bytes(self.params) + _unique_cache_bytes(self.buffers)
+        return _unique_param_cache_bytes(self.params) + _unique_buffer_cache_bytes(self.buffers)
 
-    def _resolve_bind(self, module: nn.Module) -> HostModuleStore:
-        """Validate ``module`` and project unsharded params onto DTensor targets."""
-        resolved_params = _resolve_module_bind(self.params, self.buffers, module)
-        if resolved_params is None:
-            return self
-        return HostModuleStore(params=resolved_params, buffers=self.buffers)
+    def _validate_bind(self, module: nn.Module) -> None:
+        """Validate that ``module`` is structurally and layout-compatible with this store."""
+        _validate_module_bind(self.params, self.buffers, module)
 
     def bind(self, module: nn.Module) -> HostModuleInstance:
         """Validate a compatible module and install this store's backing on it."""
-        return self._resolve_bind(module)._install(module)
+        self._validate_bind(module)
+        return self._install(module)
 
     def _install(self, module: nn.Module) -> HostModuleInstance:
         instance = HostModuleInstance(
@@ -192,8 +197,8 @@ class HostModuleInstance:
     """
 
     module: nn.Module
-    params: Mapping[str, HostParam]
-    buffers: Mapping[str, HostBuffer]
+    params: Mapping[str, HostWeight]
+    buffers: Mapping[str, HostSource]
     _param_slots: dict[str, tuple[nn.Module, str]] | None = field(
         default=None, init=False, repr=False, compare=False,
     )
@@ -230,7 +235,7 @@ class HostModuleInstance:
             for name, host in self.params.items():
                 cpu_param = by_host.get(id(host))
                 if cpu_param is None:
-                    cpu_param = host.make_cpu_param()
+                    cpu_param = make_cpu_param(host)
                     by_host[id(host)] = cpu_param
                 parent, leaf = param_slots[name]
                 entries.append((parent, leaf, cpu_param))
@@ -247,7 +252,7 @@ class HostModuleInstance:
             for name, host in self.buffers.items():
                 tensor = by_host.get(id(host))
                 if tensor is None:
-                    tensor = host.resting_tensor()
+                    tensor = buffer_resting_tensor(host)
                     by_host[id(host)] = tensor
                 parent, leaf = buffer_slots[name]
                 entries.append((parent, leaf, tensor))
@@ -285,9 +290,9 @@ class HostModuleInstance:
             cpu_param = param_cache.get(key)
             if cpu_param is None:
                 cpu_param = (
-                    host.materialize_cpu_param()
-                    if host.is_file_backed
-                    else host.make_cpu_param()
+                    materialize_cpu_param(host)
+                    if is_file_backed(host)
+                    else make_cpu_param(host)
                 )
                 param_cache[key] = cpu_param
             parent, leaf = param_slots[name]
@@ -299,9 +304,9 @@ class HostModuleInstance:
             cpu_buffer = buffer_cache.get(key)
             if cpu_buffer is None:
                 cpu_buffer = (
-                    host.materialize_cpu()
-                    if host.is_file_backed
-                    else host.resting_tensor()
+                    buffer_materialize_cpu(host)
+                    if isinstance(host, FileBackedTensor)
+                    else buffer_resting_tensor(host)
                 )
                 buffer_cache[key] = cpu_buffer
             parent, leaf = buffer_slots[name]
@@ -355,11 +360,7 @@ class HostModuleInstance:
             key = id(base)
             if key not in loads_by_host:
                 override = overrides_by_host.get(key)
-                loads_by_host[key] = _resolve_parameter_load(
-                    name,
-                    base,
-                    override,
-                )
+                loads_by_host[key] = _resolve_parameter_load(name, base, override)
             load = loads_by_host[key]
             if load is not None:
                 parameters[name] = load
@@ -400,7 +401,7 @@ class HostModuleLoadPlan:
         object.__setattr__(self, "loads", MappingProxyType(selected))
 
     @property
-    def sources(self) -> dict[str, HostParam]:
+    def sources(self) -> dict[str, HostWeight]:
         """Effective source backing for every parameter loaded by this plan."""
         return {name: load.source for name, load in self.loads.items()}
 
@@ -411,11 +412,10 @@ class HostModuleLoadPlan:
         aliases and whole storage allocations.
         """
         for load in self.loads.values():
-            yield from load.source.storage_tensors()
+            yield from storage_sources(load.source)
             if load.update is not None:
                 yield from load.update.storage_tensors()
-        for buffer in self.instance.buffers.values():
-            yield from buffer.storage_tensors()
+        yield from self.instance.buffers.values()
 
     def allocate_target(
         self,
@@ -494,15 +494,15 @@ def _collect_capture_groups(
     return param_groups, buffer_groups
 
 
-def _capture_one_param_group(module: nn.Module, names: tuple[str, ...]) -> HostParam:
+def _capture_one_param_group(module: nn.Module, names: tuple[str, ...]) -> HostWeight:
     parent, leaf = resolve_parent_leaf(module, names[0])
     source = parent._parameters[leaf]
     if source is None:
         raise RuntimeError(f"Parameter {names[0]!r} is unexpectedly missing.")
     del parent
-    host = HostParam(source)
+    host = capture_host_param(source)
     del source
-    cpu_param = host.make_cpu_param()
+    cpu_param = make_cpu_param(host)
     for name in names:
         target_parent, target_leaf = resolve_parent_leaf(module, name)
         _set_param(target_parent, target_leaf, cpu_param)
@@ -512,8 +512,8 @@ def _capture_one_param_group(module: nn.Module, names: tuple[str, ...]) -> HostP
 def _capture_install_param_groups(
     module: nn.Module,
     groups: Sequence[tuple[str, ...]],
-) -> dict[str, HostParam]:
-    host_by_name: dict[str, HostParam] = {}
+) -> dict[str, HostWeight]:
+    host_by_name: dict[str, HostWeight] = {}
     for names in groups:
         host = _capture_one_param_group(module, names)
         for name in names:
@@ -521,26 +521,26 @@ def _capture_install_param_groups(
     return host_by_name
 
 
-def _capture_one_buffer_group(module: nn.Module, names: tuple[str, ...]) -> HostBuffer:
+def _capture_one_buffer_group(module: nn.Module, names: tuple[str, ...]) -> HostSource:
     parent, leaf = resolve_parent_leaf(module, names[0])
     source = parent._buffers[leaf]
     if source is None:
         raise RuntimeError(f"Buffer {names[0]!r} is unexpectedly missing.")
     del parent
-    host = HostBuffer.capture(source)
+    host = capture_host_buffer(source)
     del source
     for name in names:
         target_parent, target_leaf = resolve_parent_leaf(module, name)
         persistent = target_leaf not in target_parent._non_persistent_buffers_set
-        target_parent.register_buffer(target_leaf, host.resting_tensor(), persistent=persistent)
+        target_parent.register_buffer(target_leaf, host, persistent=persistent)
     return host
 
 
 def _capture_install_buffer_groups(
     module: nn.Module,
     groups: Sequence[tuple[str, ...]],
-) -> dict[str, HostBuffer]:
-    host_by_name: dict[str, HostBuffer] = {}
+) -> dict[str, HostSource]:
+    host_by_name: dict[str, HostSource] = {}
     for names in groups:
         host = _capture_one_buffer_group(module, names)
         for name in names:
@@ -590,11 +590,11 @@ def _record_target_slot[HostT](
 
 def _raise_param_bind_mismatch(
     name: str,
-    host: HostParam,
+    host: HostWeight,
     representation: torch.Tensor,
 ) -> NoReturn:
-    if host.is_meta:
-        host_representation = cast(torch.Tensor, host.host_state)
+    if is_meta_weight(host):
+        host_tensor = cast(torch.Tensor, host)
         if (
             type(representation) is not torch.Tensor
             or not representation.is_meta
@@ -608,118 +608,46 @@ def _raise_param_bind_mismatch(
             )
         raise ValueError(
             f"Param {name!r} meta layout mismatch: store has "
-            f"shape={tuple(host.shape)}, dtype={host_representation.dtype}, "
-            f"stride={host_representation.stride()}, "
-            f"storage_offset={host_representation.storage_offset()}, "
+            f"shape={tuple(host_tensor.shape)}, dtype={host_tensor.dtype}, "
+            f"stride={host_tensor.stride()}, "
+            f"storage_offset={host_tensor.storage_offset()}, "
             f"module has type={type(representation).__name__}, "
             f"device={representation.device}, shape={tuple(representation.shape)}, "
             f"dtype={representation.dtype}, stride={representation.stride()}, "
             f"storage_offset={representation.storage_offset()}."
         )
     raise ValueError(
-        f"Param {name!r} layout mismatch: store has {host.target_layout!r}, "
+        f"Param {name!r} layout mismatch: store has {target_layout(host)!r}, "
         f"module has type={type(representation).__name__}, "
         f"shape={tuple(representation.shape)}, dtype={representation.dtype}, "
         f"device={representation.device}, layout={representation.layout}."
     )
 
 
-def _resolve_projected_param(
-    name: str,
-    host: HostParam,
-    param: nn.Parameter,
-    representation: torch.Tensor,
-    projected_by_key: dict[tuple[object, ...], HostParam],
-) -> HostParam:
-    dt = require_dtensor(representation)
-    mesh = dt.device_mesh
-    try:
-        require_initialized_mesh(mesh)
-    except ValueError as exc:
-        raise ValueError(f"Param {name!r} layout mismatch: {exc}") from exc
-    key = (
-        id(host),
-        tuple(dt.shape),
-        mesh_signature(mesh),
-        mesh.mesh_dim_names,
-        tuple(id(mesh.get_group(dim)) for dim in range(mesh.ndim)),
-        placements_key(dt.placements),
-    )
-    existing = projected_by_key.get(key)
-    if existing is not None:
-        if existing.accepts_bind_target(param):
-            return existing
-        raise ValueError(
-            f"Param {name!r} layout mismatch: target does not match projected "
-            f"DTensor layout {existing.target_layout!r}."
-        )
-    try:
-        projected = HostParam.project_dtensor(host, param)
-    except (NotImplementedError, TypeError, ValueError) as exc:
-        raise ValueError(f"Param {name!r} layout mismatch: {exc}") from exc
-    projected_by_key[key] = projected
-    return projected
-
-
-def _resolve_module_bind(
-    host_params: Mapping[str, HostParam],
-    host_buffers: Mapping[str, HostBuffer],
+def _validate_module_bind(
+    host_params: Mapping[str, HostWeight],
+    host_buffers: Mapping[str, HostSource],
     module: nn.Module,
-) -> dict[str, HostParam] | None:
-    """Validate ``module`` and project unsharded host params onto DTensor targets.
-
-    Compares bind compatibility via :meth:`HostParam.accepts_bind_target`
-    (and :meth:`HostBuffer.bind_layout_for` for buffers): binding replaces
-    every managed tensor with the host backing storage, so placeholder fields
-    overwritten on bind (such as plain tensor dtype or a plain strided
-    ``meta`` shape matching a frozen quantized store) do not reject a fresh
-    skeleton. When a non-meta unsharded store param targets a ``DTensor``,
-    projects a zero-copy rank-local view (deduplicated per host source and
-    target distributed layout so tied parameters stay tied). Returns a new
-    parameter mapping when any projection occurred, otherwise ``None``.
-    """
+) -> None:
+    """Validate that ``module`` matches every stored parameter and buffer layout."""
     params = _named_parameters(module)
     buffers = _named_buffers(module)
 
     _validate_names_present(host_params, host_buffers, params, buffers)
 
-    param_slots: dict[tuple[int, str], tuple[str, HostParam]] = {}
-    resolved_params: dict[str, HostParam] = {}
-    projected_by_key: dict[tuple[object, ...], HostParam] = {}
-    projected = False
-
+    param_slots: dict[tuple[int, str], tuple[str, HostWeight]] = {}
     for name, host in host_params.items():
         param = params[name]
         if param.requires_grad:
-            raise ValueError(
-                f"Param {name!r} must be frozen (requires_grad=False)."
-            )
-        if host.accepts_bind_target(param):
-            resolved_host = host
-        else:
-            representation = param_representation(param)
-            if (
-                not host.is_meta
-                and not isinstance(host.adapter, DTensorAdapter)
-                and is_dtensor(representation)
-            ):
-                resolved_host = _resolve_projected_param(
-                    name,
-                    host,
-                    param,
-                    representation,
-                    projected_by_key,
-                )
-                projected = True
-            else:
-                _raise_param_bind_mismatch(name, host, representation)
-        _record_target_slot(param_slots, module, name, resolved_host, "Param")
-        resolved_params[name] = resolved_host
+            raise ValueError(f"Param {name!r} must be frozen (requires_grad=False).")
+        if not accepts_bind_target(host, param):
+            _raise_param_bind_mismatch(name, host, param_representation(param))
+        _record_target_slot(param_slots, module, name, host, "Param")
 
-    buffer_slots: dict[tuple[int, str], tuple[str, HostBuffer]] = {}
+    buffer_slots: dict[tuple[int, str], tuple[str, HostSource]] = {}
     for name, host in host_buffers.items():
-        layout = HostBuffer.bind_layout_for(buffers[name])
-        host_layout = host.bind_layout()
+        layout = buffer_bind_layout(buffers[name])
+        host_layout = buffer_bind_layout(host)
         if layout != host_layout:
             raise ValueError(
                 f"Buffer {name!r} layout mismatch: store has "
@@ -727,12 +655,10 @@ def _resolve_module_bind(
             )
         _record_target_slot(buffer_slots, module, name, host, "Buffer")
 
-    return resolved_params if projected else None
-
 
 def _validate_target_names_known(
-    params: Mapping[str, HostParam],
-    buffers: Mapping[str, HostBuffer],
+    params: Mapping[str, HostWeight],
+    buffers: Mapping[str, HostSource],
     target: HostModuleTarget,
 ) -> None:
     if all(name in params for name in target.param_targets) and all(
@@ -751,8 +677,8 @@ def _validate_target_names_known(
 
 
 def _validate_names_present(
-    host_params: Mapping[str, HostParam],
-    host_buffers: Mapping[str, HostBuffer],
+    host_params: Mapping[str, HostWeight],
+    host_buffers: Mapping[str, HostSource],
     params: Mapping[str, nn.Parameter],
     buffers: Mapping[str, torch.Tensor],
 ) -> None:
@@ -778,38 +704,40 @@ def _same_load_override(
 
 def _resolve_parameter_load(
     name: str,
-    base: HostParam,
+    base: HostWeight,
     override: ParameterOverride | None,
 ) -> ParameterLoad | None:
     if override is None:
-        return None if base.is_meta else ParameterLoad(base)
+        return None if is_meta_weight(base) else ParameterLoad(base)
 
     source = override.source
     if source is None:
-        if base.is_meta:
+        if is_meta_weight(base):
             raise ValueError(
                 f"Meta parameter {name!r} requires a physical replacement source."
             )
         source = base
-    elif not isinstance(source, HostParam):
+    elif not is_host_weight(source):
         raise ValueError(
-            f"Parameter load source for {name!r} must be a HostParam; "
+            f"Parameter load source for {name!r} must be a valid host weight; "
             f"got {type(source).__name__}."
         )
-    if source.is_meta:
+    if is_meta_weight(source):
         raise ValueError(
             f"Parameter load source for {name!r} must own physical storage."
         )
-    if source.logical_shape != base.logical_shape:
+    source_shape = logical_shape(source)
+    base_shape = logical_shape(base)
+    if source_shape != base_shape:
         raise ValueError(
             f"Parameter load source shape mismatch for {name!r}: source has "
-            f"{source.logical_shape}, model slot has {base.logical_shape}."
+            f"{source_shape}, model slot has {base_shape}."
         )
     return ParameterLoad(source, override.update)
 
 
 def _validate_alias_loads(
-    identities: Mapping[str, HostParam],
+    identities: Mapping[str, HostWeight],
     loads: Mapping[str, ParameterLoad],
 ) -> None:
     by_identity: dict[int, ParameterLoad] = {}
@@ -817,8 +745,7 @@ def _validate_alias_loads(
         key = id(identities[name])
         previous = by_identity.get(key)
         if previous is not None and (
-            previous.source is not load.source
-            or previous.update is not load.update
+            previous.source is not load.source or previous.update is not load.update
         ):
             raise ValueError(
                 "Tied parameter aliases cannot resolve to different loads; "
@@ -828,8 +755,8 @@ def _validate_alias_loads(
 
 
 def _allocate_param_targets(
-    params: Mapping[str, HostParam],
-    identities: Mapping[str, HostParam],
+    params: Mapping[str, HostWeight],
+    identities: Mapping[str, HostWeight],
     device: torch.device,
 ) -> dict[str, HostParamTarget]:
     targets_by_host_id: dict[int, HostParamTarget] = {}
@@ -838,12 +765,7 @@ def _allocate_param_targets(
         key = id(identities[name])
         target = targets_by_host_id.get(key)
         if target is None:
-            state = host.allocate_gpu_storage(device)
-            target = HostParamTarget(
-                _state=state,
-                param=host.make_gpu_param(state),
-                _backing=host,
-            )
+            target = alloc_gpu_target(host, device)
             targets_by_host_id[key] = target
         targets_by_name[name] = target
     return targets_by_name
@@ -855,7 +777,7 @@ def _validate_cuda_device(device: torch.device) -> None:
 
 
 def _allocate_buffer_targets(
-    buffers: Mapping[str, HostBuffer],
+    buffers: Mapping[str, HostSource],
     device: torch.device,
 ) -> dict[str, HostBufferTarget]:
     targets_by_host_id: dict[int, HostBufferTarget] = {}
@@ -864,9 +786,7 @@ def _allocate_buffer_targets(
         key = id(host)
         target = targets_by_host_id.get(key)
         if target is None:
-            target = HostBufferTarget(
-                tensor=host.allocate_gpu(device),
-            )
+            target = HostBufferTarget(tensor=buffer_allocate_gpu(host, device))
             targets_by_host_id[key] = target
         targets_by_name[name] = target
     return targets_by_name
@@ -888,11 +808,7 @@ def _load_params_to_target(
         key = id(target)
         if key in copied:
             continue
-        _load_param_target(
-            load,
-            target,
-            non_blocking=non_blocking,
-        )
+        _load_param_target(load, target, non_blocking=non_blocking)
         copied.add(key)
 
 
@@ -904,18 +820,18 @@ def _load_param_target(
 ) -> None:
     """Copy one source and immediately apply its optional update."""
     source = load.source
-    if source.target_layout != target._backing.target_layout:
+    if target_layout(source) != target.target_layout:
         raise RuntimeError(
             "Parameter target layout does not match the active load source. "
             "Reallocate the target for the current activation plan."
         )
-    source.copy_to_gpu(target._state, non_blocking=non_blocking)
+    copy_to_gpu(source, target, non_blocking=non_blocking)
     if load.update is not None:
         load.update.apply_parameter(target.param)
 
 
 def _copy_buffers_to_target(
-    buffers: Mapping[str, HostBuffer],
+    buffers: Mapping[str, HostSource],
     targets: Mapping[str, HostBufferTarget],
     *,
     non_blocking: bool,
@@ -930,7 +846,7 @@ def _copy_buffers_to_target(
         key = id(host)
         if key in copied:
             continue
-        transfer_(target.tensor, host.tensor, non_blocking=non_blocking)
+        transfer_(target.tensor, host, non_blocking=non_blocking)
         copied.add(key)
 
 
@@ -975,9 +891,7 @@ def _set_buffer(parent: nn.Module, leaf: str, tensor: torch.Tensor) -> None:
     parent._buffers[leaf] = tensor
 
 
-def _unique_cache_bytes(
-    items: Mapping[str, HostParam] | Mapping[str, HostBuffer],
-) -> int:
+def _unique_param_cache_bytes(items: Mapping[str, HostWeight]) -> int:
     total = 0
     seen: set[int] = set()
     for value in items.values():
@@ -985,7 +899,19 @@ def _unique_cache_bytes(
         if key in seen:
             continue
         seen.add(key)
-        total += value.cache_bytes
+        total += weight_cache_bytes(value)
+    return total
+
+
+def _unique_buffer_cache_bytes(items: Mapping[str, HostSource]) -> int:
+    total = 0
+    seen: set[int] = set()
+    for value in items.values():
+        key = id(value)
+        if key in seen:
+            continue
+        seen.add(key)
+        total += value.nbytes
     return total
 
 

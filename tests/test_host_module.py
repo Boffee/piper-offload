@@ -1,13 +1,9 @@
 """Tests for name-based host module store/instance primitives."""
 
-import tempfile
-from contextlib import contextmanager
-from pathlib import Path
 from typing import Any, cast
 
 import pytest
 import torch
-import torch.distributed as dist
 from torch import nn
 
 from piper_kernels.weights.convrot.int8 import ConvRotInt8Tensor
@@ -20,69 +16,63 @@ from piper_offload import (
     OffloadConfig,
     host_module as host_module_mod,
 )
-from piper_offload._dtensor import DTENSOR_AVAILABLE
-from piper_offload.dtensor_adapter import DTensorAdapter
-from piper_offload.host_buffer import HostBuffer
+from piper_offload._host_weights import (
+    HostParamTarget,
+    HostWeight,
+    accepts_bind_target,
+    capture_host_buffer,
+    capture_host_param,
+    gpu_target_bytes,
+    make_cpu_param,
+    target_layout,
+    weight_cache_bytes,
+)
 from piper_offload.host_module import (
     ParameterOverride,
     HostBufferTarget,
     HostModuleInstance,
     HostModuleStore,
     HostModuleTarget,
-    HostParamTarget,
 )
-from piper_offload.host_param import HostParam
 from tests._gguf_helpers import packed_q4_0
 from tests.conftest import CallbackParameterTransform, activated_model
 
 
-class _FakeHostParam:
-    def __init__(self, target_data: torch.Tensor) -> None:
-        self.allocated = 0
-        self.copied = 0
-        self.is_meta = False
-        self.logical_shape = tuple(target_data.shape)
-        self.target_data = target_data
-        # Stable CPU backing aliased by every make_cpu_param() call,
-        # mirroring real adapters (whose CPU wrapper aliases shared host
-        # storage). A fresh wrapper object each call, but the same storage.
-        self._cpu_data = torch.empty_like(target_data)
-        self.target_layout = HostParam.target_layout_for(
-            nn.Parameter(target_data, requires_grad=False),
+def _patch_cpu_gpu_targets(
+    monkeypatch: pytest.MonkeyPatch,
+) -> dict[str, int]:
+    """Redirect CUDA target allocation/copy helpers to CPU counters for portable unit tests."""
+    counts = {"allocated": 0, "copied": 0}
+
+    def fake_alloc_gpu_target(weight: HostWeight, device: torch.device) -> HostParamTarget:
+        del device
+        counts["allocated"] += 1
+        assert isinstance(weight, torch.Tensor)
+        return HostParamTarget(
+            param=nn.Parameter(torch.empty_like(weight), requires_grad=False),
+            target_layout=target_layout(weight),
+            gpu_target_bytes=gpu_target_bytes(weight),
         )
 
-    @property
-    def cache_bytes(self) -> int:
-        return self.target_data.numel() * self.target_data.element_size()
+    def fake_buffer_allocate_gpu(buf: torch.Tensor, device: torch.device) -> torch.Tensor:
+        del device
+        return torch.empty_like(buf)
 
-    def make_cpu_param(self) -> nn.Parameter:
-        return nn.Parameter(self._cpu_data, requires_grad=False)
-
-    def allocate_gpu_storage(self, device: torch.device) -> object:
-        self.allocated += 1
-        return {"device": device}
-
-    def make_gpu_param(self, target_state: object) -> nn.Parameter:
-        del target_state
-        return nn.Parameter(self.target_data.clone(), requires_grad=False)
-
-    def copy_to_gpu(
-        self,
-        target_state: object,
+    def fake_copy_to_gpu(
+        src: HostWeight,
+        dst: HostParamTarget,
         *,
         non_blocking: bool = False,
     ) -> None:
-        del target_state, non_blocking
-        self.copied += 1
+        del non_blocking
+        counts["copied"] += 1
+        assert isinstance(src, torch.Tensor)
+        dst.param.data.copy_(src)
 
-    def accepts_bind_target(self, param: nn.Parameter) -> bool:
-        return (
-            not param.requires_grad
-            and type(param) is nn.Parameter
-            and type(param.data) is torch.Tensor
-            and param.layout is torch.strided
-            and tuple(param.shape) == self.logical_shape
-        )
+    monkeypatch.setattr(host_module_mod, "alloc_gpu_target", fake_alloc_gpu_target)
+    monkeypatch.setattr(host_module_mod, "buffer_allocate_gpu", fake_buffer_allocate_gpu)
+    monkeypatch.setattr(host_module_mod, "copy_to_gpu", fake_copy_to_gpu)
+    return counts
 
 
 class TestHostModuleStore:
@@ -99,9 +89,9 @@ class TestHostModuleStore:
         assert store.params["left.weight"] is store.params["right.weight"]
         assert module.left.weight is module.right.weight
         assert module.left.weight.data_ptr() == (
-            store.params["left.weight"].make_cpu_param().data_ptr()
+            make_cpu_param(store.params["left.weight"]).data_ptr()
         )
-        assert store.cache_bytes == store.params["left.weight"].cache_bytes
+        assert store.cache_bytes == weight_cache_bytes(store.params["left.weight"])
 
     def test_shares_distinct_params_with_same_storage(
         self,
@@ -116,7 +106,7 @@ class TestHostModuleStore:
         assert set(store.params) == {"a", "b"}
         assert store.params["a"] is store.params["b"]
         assert module.a is module.b
-        assert module.a.data_ptr() == store.params["a"].make_cpu_param().data_ptr()
+        assert module.a.data_ptr() == make_cpu_param(store.params["a"]).data_ptr()
 
     def test_rejects_trainable_parameter_before_mutating_earlier_params(self) -> None:
         module = nn.Module()
@@ -144,8 +134,8 @@ class TestHostModuleStore:
         assert set(store.params) == {"left.weight", "right.weight"}
         assert store.params["left.weight"] is not store.params["right.weight"]
         assert store.cache_bytes == (
-            store.params["left.weight"].cache_bytes
-            + store.params["right.weight"].cache_bytes
+            weight_cache_bytes(store.params["left.weight"])
+            + weight_cache_bytes(store.params["right.weight"])
         )
 
     def test_maps_buffer_aliases_to_shared_backing(self) -> None:
@@ -160,8 +150,9 @@ class TestHostModuleStore:
         assert set(store.buffers) == {"running", "running_alias"}
         assert store.buffers["running"] is store.buffers["running_alias"]
         assert module.running is module.running_alias
-        assert module.running.data_ptr() == store.buffers["running"].tensor.data_ptr()
-        assert store.cache_bytes == store.buffers["running"].cache_bytes
+        assert isinstance(store.buffers["running"], torch.Tensor)
+        assert module.running.data_ptr() == store.buffers["running"].data_ptr()
+        assert store.cache_bytes == store.buffers["running"].nbytes
 
     def test_can_exclude_buffers(self) -> None:
         module = nn.Module()
@@ -172,7 +163,7 @@ class TestHostModuleStore:
 
         assert set(store.params) == {"weight"}
         assert store.buffers == {}
-        assert store.cache_bytes == store.params["weight"].cache_bytes
+        assert store.cache_bytes == weight_cache_bytes(store.params["weight"])
 
     @pytest.mark.parametrize("shared_storage", [False, True], ids=["distinct", "shared"])
     def test_can_include_params_by_name(self, shared_storage: bool) -> None:
@@ -190,7 +181,7 @@ class TestHostModuleStore:
         )
 
         assert set(store.params) == {"keep"}
-        assert module.keep.data_ptr() == store.params["keep"].make_cpu_param().data_ptr()
+        assert module.keep.data_ptr() == make_cpu_param(store.params["keep"]).data_ptr()
         assert module.skip is skipped_param
 
     def test_empty_include_name_sets_pin_nothing(self) -> None:
@@ -236,7 +227,7 @@ class TestHostModuleStore:
 
         assert store.params == {}
         assert set(store.buffers) == {"keep"}
-        assert module.keep is store.buffers["keep"].tensor
+        assert module.keep is store.buffers["keep"]
         assert module.skip is skipped_buffer
 
     def test_rejects_unknown_buffer_include_names(self) -> None:
@@ -255,24 +246,13 @@ class TestHostModuleInstance:
         self,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        original_empty_like = torch.empty_like
-
-        def fake_empty_like(
-            tensor: torch.Tensor,
-            **kwargs: object,
-        ) -> torch.Tensor:
-            device = kwargs.get("device")
-            if device is not None and torch.device(device).type == "cuda":
-                kwargs["device"] = "cpu"
-            return original_empty_like(tensor, **kwargs)
-
-        monkeypatch.setattr(torch, "empty_like", fake_empty_like)
-        host_param = _FakeHostParam(torch.empty(2, 2))
-        host_buffer = HostBuffer.capture(torch.randn(2))
+        counts = _patch_cpu_gpu_targets(monkeypatch)
+        host_param = capture_host_param(nn.Parameter(torch.empty(2, 2), requires_grad=False))
+        host_buffer = capture_host_buffer(torch.randn(2))
         store = HostModuleStore(
             params={
-                "left.weight": cast(HostParam, host_param),
-                "right.weight": cast(HostParam, host_param),
+                "left.weight": host_param,
+                "right.weight": host_param,
             },
             buffers={
                 "running": host_buffer,
@@ -287,7 +267,7 @@ class TestHostModuleInstance:
 
         target = instance.resolve_load_plan().allocate_target(torch.device("cuda"))
 
-        assert host_param.allocated == 1
+        assert counts["allocated"] == 1
         assert target.param_targets["left.weight"] is target.param_targets["right.weight"]
         assert target.buffer_targets["running"] is target.buffer_targets["running_alias"]
 
@@ -302,10 +282,10 @@ class TestHostModuleInstance:
             instance.resolve_load_plan().allocate_target(torch.device("cpu"))
 
     def test_parameter_override_resolves_meta_replacement_source(self) -> None:
-        base = HostParam(
+        base = capture_host_param(
             nn.Parameter(torch.empty(2, device="meta"), requires_grad=False),
         )
-        source = HostParam(
+        source = capture_host_param(
             nn.Parameter(torch.ones(2), requires_grad=False),
         )
         instance = HostModuleInstance(
@@ -330,17 +310,21 @@ class TestHostModuleInstance:
         assert plan.loads["weight"].source is source
         assert plan.loads["weight"].update is None
 
-    def test_load_to_target_copies_and_updates_once_for_aliases(self) -> None:
+    def test_load_to_target_copies_and_updates_once_for_aliases(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        counts = _patch_cpu_gpu_targets(monkeypatch)
         module = nn.Module()
         shared = nn.Linear(2, 2, bias=False)
         shared.weight.requires_grad_(False)
         module.left = shared
         module.right = shared
-        host = _FakeHostParam(torch.ones(2, 2))
+        host = capture_host_param(nn.Parameter(torch.ones(2, 2), requires_grad=False))
         store = HostModuleStore(
             params={
-                "left.weight": cast(HostParam, host),
-                "right.weight": cast(HostParam, host),
+                "left.weight": host,
+                "right.weight": host,
             },
             buffers={},
         )
@@ -363,20 +347,24 @@ class TestHostModuleInstance:
         plan.load_to_target(target)
 
         target_param = target.param_targets["left.weight"].param
-        assert host.copied == 1
+        assert counts["copied"] == 1
         assert update_calls == [target_param]
         assert module.left.weight is target_param
         assert module.right.weight is target_param
         torch.testing.assert_close(target_param, torch.full((2, 2), 2.0))
 
-    def test_copy_to_target_does_not_mutate_module_registries(self) -> None:
+    def test_copy_to_target_does_not_mutate_module_registries(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        counts = _patch_cpu_gpu_targets(monkeypatch)
         module = nn.Module()
         module.weight = nn.Parameter(torch.zeros(2), requires_grad=False)
         original = module.weight
-        host = _FakeHostParam(torch.ones(2))
+        host = capture_host_param(nn.Parameter(torch.ones(2), requires_grad=False))
         instance = HostModuleInstance(
             module=module,
-            params={"weight": cast(HostParam, host)},
+            params={"weight": host},
             buffers={},
         )
         update_calls: list[nn.Parameter] = []
@@ -392,15 +380,19 @@ class TestHostModuleInstance:
         plan.copy_to_target(target)
 
         assert module.weight is original
-        assert host.copied == 1
+        assert counts["copied"] == 1
         assert update_calls == [target.param_targets["weight"].param]
 
-    def test_base_load_plan_is_immutable_and_loads_host_values(self) -> None:
+    def test_base_load_plan_is_immutable_and_loads_host_values(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        _patch_cpu_gpu_targets(monkeypatch)
         module = nn.Module()
         module.weight = nn.Parameter(torch.zeros(2), requires_grad=False)
-        host = _FakeHostParam(torch.ones(2))
+        host = capture_host_param(nn.Parameter(torch.ones(2), requires_grad=False))
         store = HostModuleStore(
-            params={"weight": cast(HostParam, host)},
+            params={"weight": host},
             buffers={},
         )
         instance = HostModuleInstance(
@@ -433,12 +425,14 @@ class TestHostModuleInstance:
         module.register_buffer("running", torch.zeros(2), persistent=False)
         module.register_buffer("running_alias", module.running, persistent=False)
         instance = store.bind(module)
-        assert module.running is store.buffers["running"].tensor
+        running_buf = store.buffers["running"]
+        assert isinstance(running_buf, torch.Tensor)
+        assert module.running is running_buf
         assert module.running_alias is module.running
         assert "running" in module._non_persistent_buffers_set
         assert "running_alias" in module._non_persistent_buffers_set
 
-        target_tensor = torch.empty_like(store.buffers["running"].tensor)
+        target_tensor = torch.empty_like(running_buf)
         buffer_target = HostBufferTarget(target_tensor)
         target = HostModuleTarget(
             param_targets={},
@@ -450,19 +444,23 @@ class TestHostModuleInstance:
 
         instance.resolve_load_plan().load_to_target(target)
 
-        torch.testing.assert_close(target_tensor, store.buffers["running"].tensor)
+        torch.testing.assert_close(target_tensor, running_buf)
         assert module.running is target_tensor
         assert module.running_alias is target_tensor
         assert "running" in module._non_persistent_buffers_set
         assert "running_alias" in module._non_persistent_buffers_set
 
-    def test_load_to_target_rejects_unknown_param_targets_before_copying(self) -> None:
+    def test_load_to_target_rejects_unknown_param_targets_before_copying(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        counts = _patch_cpu_gpu_targets(monkeypatch)
         module = nn.Module()
         module.weight = nn.Parameter(torch.zeros(2), requires_grad=False)
         original = module.weight
-        host = _FakeHostParam(torch.ones(2))
+        host = capture_host_param(nn.Parameter(torch.ones(2), requires_grad=False))
         store = HostModuleStore(
-            params={"weight": cast(HostParam, host)},
+            params={"weight": host},
             buffers={},
         )
         instance = HostModuleInstance(
@@ -473,9 +471,9 @@ class TestHostModuleInstance:
         target = HostModuleTarget(
             param_targets={
                 "extra": HostParamTarget(
-                    object(),
-                    nn.Parameter(torch.empty(2)),
-                    cast(HostParam, host),
+                    param=nn.Parameter(torch.empty(2), requires_grad=False),
+                    target_layout=target_layout(host),
+                    gpu_target_bytes=gpu_target_bytes(host),
                 ),
             },
             buffer_targets={},
@@ -484,14 +482,14 @@ class TestHostModuleInstance:
         with pytest.raises(ValueError, match="entries outside the store.*'extra'"):
             instance.resolve_load_plan().load_to_target(target)
 
-        assert host.copied == 0
+        assert counts["copied"] == 0
         assert module.weight is original
 
     def test_load_to_target_rejects_unknown_buffer_targets_before_copying(self) -> None:
         module = nn.Module()
         module.register_buffer("running", torch.zeros(2))
         original = module.running
-        host = HostBuffer.capture(torch.ones(2))
+        host = capture_host_buffer(torch.ones(2))
         store = HostModuleStore(
             params={},
             buffers={"running": host},
@@ -504,7 +502,7 @@ class TestHostModuleInstance:
         target = HostModuleTarget(
             param_targets={},
             buffer_targets={
-                "running": HostBufferTarget(torch.empty_like(host.tensor)),
+                "running": HostBufferTarget(torch.empty_like(host)),
                 "extra": HostBufferTarget(torch.empty(2)),
             },
         )
@@ -572,10 +570,10 @@ class TestHostModuleInstance:
         second_cpu = second_module.weight
 
         assert first_cpu is not second_cpu
-        assert first_cpu.data_ptr() == host.make_cpu_param().data_ptr()
-        assert second_cpu.data_ptr() == host.make_cpu_param().data_ptr()
-        assert prototype.running is store.buffers["running"].tensor
-        assert second_module.running is store.buffers["running"].tensor
+        assert first_cpu.data_ptr() == make_cpu_param(host).data_ptr()
+        assert second_cpu.data_ptr() == make_cpu_param(host).data_ptr()
+        assert prototype.running is store.buffers["running"]
+        assert second_module.running is store.buffers["running"]
 
     def test_restores_tied_params_with_one_cpu_wrapper(self) -> None:
         prototype = nn.Module()
@@ -600,7 +598,7 @@ class TestHostModuleInstance:
         assert store.params["left.weight"] is store.params["right.weight"]
         assert target.left.weight is cpu_param
         assert target.right.weight is cpu_param
-        assert cpu_param.data_ptr() == host.make_cpu_param().data_ptr()
+        assert cpu_param.data_ptr() == make_cpu_param(host).data_ptr()
 
     def test_non_contiguous_buffer_can_bind_after_store_restore(self) -> None:
         module = nn.Module()
@@ -610,9 +608,11 @@ class TestHostModuleInstance:
         store = HostModuleStore.from_module(module)
         store.bind(module)
 
+        table_buf = store.buffers["table"]
+        assert isinstance(table_buf, torch.Tensor)
         assert not source.is_contiguous()
-        assert store.buffers["table"].tensor.is_contiguous()
-        assert module.table is store.buffers["table"].tensor
+        assert table_buf.is_contiguous()
+        assert module.table is table_buf
 
     def test_rejects_missing_param_name(self) -> None:
         prototype = nn.Module()
@@ -994,14 +994,14 @@ class TestQuantizedMetaPlaceholderBind:
 
         trainable_meta = nn.Module()
         trainable_meta.weight = nn.Parameter(torch.empty((64, 64), device="meta"), requires_grad=True)
-        assert not frozen_host.accepts_bind_target(trainable_meta.weight)
+        assert not accepts_bind_target(frozen_host, trainable_meta.weight)
         with pytest.raises(ValueError, match="frozen"):
             store.bind(trainable_meta)
 
         trainable_quant = nn.Module()
         trainable_quant.weight = nn.Parameter(_make_convrot_int8(seed=3), requires_grad=True)
         with pytest.raises(ValueError, match="requires_grad=False"):
-            HostParam(trainable_quant.weight)
+            capture_host_param(trainable_quant.weight)
         with pytest.raises(ValueError, match="frozen"):
             store.bind(trainable_quant)
 
@@ -1072,7 +1072,7 @@ class TestQuantizedMetaPlaceholderBind:
     def test_meta_host_param_accepts_bind_target_checks_stride_offset_dtype_and_layout(self) -> None:
         base = torch.empty(12, dtype=torch.bfloat16, device="meta")
         meta_param = nn.Parameter(base.as_strided((2, 3), (3, 1), 1), requires_grad=False)
-        host = HostParam(meta_param)
+        host = capture_host_param(meta_param)
 
         def strided_meta(
             stride: tuple[int, int] = (3, 1),
@@ -1085,7 +1085,7 @@ class TestQuantizedMetaPlaceholderBind:
             return nn.Parameter(t, requires_grad=requires_grad)
 
         matching = strided_meta()
-        assert host.accepts_bind_target(matching)
+        assert accepts_bind_target(host, matching)
 
         non_matching = (
             strided_meta(stride=(1, 2)),
@@ -1096,7 +1096,7 @@ class TestQuantizedMetaPlaceholderBind:
             strided_meta(requires_grad=True),
         )
         for bad in non_matching:
-            assert not host.accepts_bind_target(bad)
+            assert not accepts_bind_target(host, bad)
 
     def test_rejects_meta_gguf_and_trellis_wrappers_cleanly(self) -> None:
         packed = packed_q4_0(8, 64)
@@ -1109,7 +1109,7 @@ class TestQuantizedMetaPlaceholderBind:
             GgufTensor.from_quantized(torch.empty_like(packed, device="meta"), quant_type=2),
             requires_grad=False,
         )
-        assert not gguf_store.params["weight"].accepts_bind_target(meta_mod.weight)
+        assert not accepts_bind_target(gguf_store.params["weight"], meta_mod.weight)
         with pytest.raises(ValueError, match="layout mismatch"):
             gguf_store.bind(meta_mod)
 
@@ -1130,177 +1130,9 @@ class TestQuantizedMetaPlaceholderBind:
                 ),
                 requires_grad=False,
             )
-            assert not trellis_store.params["weight"].accepts_bind_target(meta_trellis_mod.weight)
+            assert not accepts_bind_target(trellis_store.params["weight"], meta_trellis_mod.weight)
             with pytest.raises(ValueError, match="layout mismatch"):
                 trellis_store.bind(meta_trellis_mod)
-
-    @staticmethod
-    @contextmanager
-    def _cpu_dtensor_mesh():
-        if not dist.is_gloo_available() or not DTENSOR_AVAILABLE:
-            pytest.skip("CPU Gloo and torch.distributed.tensor required")
-        assert not dist.is_initialized()
-
-        from torch.distributed.tensor import init_device_mesh
-
-        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmpdir:
-            dist.init_process_group(
-                "gloo",
-                store=dist.FileStore(str(Path(tmpdir) / "store"), 1),
-                rank=0,
-                world_size=1,
-            )
-            try:
-                yield init_device_mesh("cpu", (1,), mesh_dim_names=("tp",))
-            finally:
-                dist.destroy_process_group()
-
-    def test_dtensor_cpu_mesh_binds_quantized_weight_and_rejects_mismatches(self) -> None:
-        from torch.distributed.tensor import DTensor, Replicate, Shard, init_device_mesh
-
-        with self._cpu_dtensor_mesh() as mesh:
-            quant = _make_convrot_int8(seed=6)
-            dt_quant = DTensor.from_local(quant, mesh, [Shard(0)], run_check=False)
-            proto = nn.Module()
-            proto.weight = nn.Parameter(dt_quant, requires_grad=False)
-            store = HostModuleStore.from_module(proto)
-
-            sk = nn.Module()
-            sk.weight = nn.Parameter(
-                DTensor.from_local(
-                    torch.empty((64, 64), dtype=torch.float32, device="meta"),
-                    mesh,
-                    [Shard(0)],
-                    run_check=False,
-                ),
-                requires_grad=False,
-            )
-            store.bind(sk)
-            store.bind(sk)
-            assert isinstance(sk.weight.data, DTensor)
-            bound_local = sk.weight.data.to_local()
-            assert isinstance(bound_local, ConvRotInt8Tensor)
-            assert torch.equal(bound_local.qdata, quant.qdata)
-
-            mesh_2d = init_device_mesh("cpu", (1, 1), mesh_dim_names=("dp", "tp"))
-            bad_targets: list[torch.Tensor] = [
-                torch.empty((64, 64), device="meta"),
-                DTensor.from_local(torch.zeros((64, 64), dtype=torch.bfloat16), mesh, [Shard(0)], run_check=False),
-                DTensor.from_local(torch.empty((64, 64), device="meta"), mesh, [Replicate()], run_check=False),
-                DTensor.from_local(torch.empty((128, 64), device="meta"), mesh, [Shard(0)], run_check=False),
-                DTensor.from_local(
-                    torch.empty((32, 64), device="meta"),
-                    mesh,
-                    [Shard(0)],
-                    shape=(64, 64),
-                    stride=(64, 1),
-                    run_check=False,
-                ),
-                DTensor.from_local(
-                    torch.empty((64, 64), device="meta"), mesh_2d, [Replicate(), Shard(0)], run_check=False
-                ),
-            ]
-            for bad in bad_targets:
-                m = nn.Module()
-                m.weight = nn.Parameter(bad, requires_grad=False)
-                with pytest.raises(ValueError, match="layout mismatch"):
-                    store.bind(m)
-
-            # Non-DTensor quantized store rejects direct bind onto DTensor(meta) (accepts_bind_target=False)
-            # and rejects non-projectable DTensor(Shard(1)) on GgufTensor via bind().
-            plain_proto = nn.Module()
-            plain_proto.weight = nn.Parameter(quant, requires_grad=False)
-            plain_store = HostModuleStore.from_module(plain_proto)
-            dt_meta_only = nn.Module()
-            dt_meta_only.weight = nn.Parameter(
-                DTensor.from_local(torch.empty((64, 64), device="meta"), mesh, [Shard(0)], run_check=False),
-                requires_grad=False,
-            )
-            assert not plain_store.params["weight"].accepts_bind_target(dt_meta_only.weight)
-
-            gguf_proto = nn.Module()
-            gguf_proto.weight = nn.Parameter(
-                GgufTensor.from_quantized(packed_q4_0(8, 64), quant_type=2),
-                requires_grad=False,
-            )
-            gguf_store = HostModuleStore.from_module(gguf_proto)
-            dt_gguf_col = nn.Module()
-            dt_gguf_col.weight = nn.Parameter(
-                DTensor.from_local(
-                    torch.empty((8, 32), device="meta"),
-                    mesh,
-                    [Shard(1)],
-                    shape=(8, 64),
-                    stride=(64, 1),
-                    run_check=False,
-                ),
-                requires_grad=False,
-            )
-            with pytest.raises(ValueError, match="layout mismatch"):
-                gguf_store.bind(dt_gguf_col)
-
-    def test_dtensor_cpu_mesh_enforces_regular_bind_and_rejects_unregistered_subclasses(self) -> None:
-        from torch.distributed.tensor import DTensor, Shard
-
-        with self._cpu_dtensor_mesh() as mesh:
-            # DTensor over RegularAdapter accepts dtype-mismatched meta.
-            reg_proto = nn.Module()
-            reg_weights = torch.randn(64, 64, dtype=torch.bfloat16)
-            reg_proto.weight = nn.Parameter(
-                DTensor.from_local(reg_weights, mesh, [Shard(0)], run_check=False),
-                requires_grad=False,
-            )
-            reg_store = HostModuleStore.from_module(reg_proto)
-            reg_meta = nn.Module()
-            reg_meta.weight = nn.Parameter(
-                DTensor.from_local(
-                    torch.empty((64, 64), dtype=torch.float32, device="meta"), mesh, [Shard(0)], run_check=False
-                ),
-                requires_grad=False,
-            )
-            reg_store.bind(reg_meta)
-            assert torch.equal(reg_meta.weight.data.to_local(), reg_weights)
-
-            # DTensor over RegularAdapter rejects mismatched local shard shape or quantized wrapper.
-            quant = _make_convrot_int8(seed=7)
-            for bad_reg_local in (
-                torch.empty((32, 64), device="meta"),
-                quant,
-            ):
-                kwargs: dict[str, Any] = (
-                    {"shape": (64, 64), "stride": (64, 1)} if tuple(bad_reg_local.shape) != (64, 64) else {}
-                )
-                bad_reg = nn.Module()
-                bad_reg.weight = nn.Parameter(
-                    DTensor.from_local(bad_reg_local, mesh, [Shard(0)], run_check=False, **kwargs),
-                    requires_grad=False,
-                )
-                with pytest.raises(ValueError, match="layout mismatch"):
-                    reg_store.bind(bad_reg)
-
-            # DTensor wrapping an unsupported subclass must return False / ValueError("layout mismatch")
-            # rather than crashing with NotImplementedError from select_adapter(local).
-            packed = torch.arange(64 * 128, dtype=torch.int8).reshape(64, 128)
-            unreg_param = nn.Parameter(
-                DTensor.from_local(_wrap_packed(_UnregisteredSubTensor, packed), mesh, [Shard(0)], run_check=False),
-                requires_grad=False,
-            )
-            quant_proto = nn.Module()
-            quant_proto.weight = nn.Parameter(
-                DTensor.from_local(quant, mesh, [Shard(0)], run_check=False),
-                requires_grad=False,
-            )
-            quant_store = HostModuleStore.from_module(quant_proto)
-            assert DTensorAdapter.layout_signature(quant_proto.weight.data) != DTensorAdapter.layout_signature(
-                reg_proto.weight.data
-            )
-
-            for store in (reg_store, quant_store):
-                assert not store.params["weight"].accepts_bind_target(unreg_param)
-                unreg_mod = nn.Module()
-                unreg_mod.weight = unreg_param
-                with pytest.raises(ValueError, match="layout mismatch"):
-                    store.bind(unreg_mod)
 
     @staticmethod
     def _build_convrot_and_meta_nets(convrot_cls: Any):
@@ -1408,11 +1240,12 @@ def test_host_module_instance_caches_slots_and_host_wrappers_across_switches(
     inst1 = HostModuleInstance(module=m1, params=store.params, buffers=store.buffers)
     inst2 = HostModuleInstance(module=m2, params=store.params, buffers=store.buffers)
 
-    # Reuse RegularAdapter target allocations on CPU for portable verification without CUDA.
+    # Reuse CPU target allocations for portable verification without CUDA.
+    left_host = store.params["attn.left"]
     shared_target = HostParamTarget(
-        object(),
-        nn.Parameter(torch.zeros(4), requires_grad=False),
-        store.params["attn.left"],
+        param=nn.Parameter(torch.zeros(4), requires_grad=False),
+        target_layout=target_layout(left_host),
+        gpu_target_bytes=gpu_target_bytes(left_host),
     )
     target = HostModuleTarget(
         param_targets={
@@ -1449,7 +1282,7 @@ def test_host_module_instance_caches_slots_and_host_wrappers_across_switches(
         inst1.install_host()
         assert m1.attn.left is first_left
         assert m1.attn.right is first_left
-        assert m1.attn.inv_freq is store.buffers["attn.inv_freq"].tensor
+        assert m1.attn.inv_freq is store.buffers["attn.inv_freq"]
 
     assert resolve_calls == 3
 
@@ -1461,8 +1294,6 @@ def test_host_module_instance_caches_slots_and_host_wrappers_across_switches(
 
 
 def test_copy_to_target_handles_partial_targets_and_empty_buffers() -> None:
-    from types import SimpleNamespace
-
     module = nn.Module()
     module.first = nn.Parameter(torch.full((2,), 3.0), requires_grad=False)
     module.second = nn.Parameter(torch.full((2,), 7.0), requires_grad=False)
@@ -1471,12 +1302,13 @@ def test_copy_to_target_handles_partial_targets_and_empty_buffers() -> None:
     instance = store.bind(module)
     plan = instance.resolve_load_plan()
     dst_second = torch.zeros(2)
+    second_host = store.params["second"]
     partial_target = HostModuleTarget(
         param_targets={
             "second": HostParamTarget(
-                SimpleNamespace(data=dst_second),
-                nn.Parameter(dst_second, requires_grad=False),
-                store.params["second"],
+                param=nn.Parameter(dst_second, requires_grad=False),
+                target_layout=target_layout(second_host),
+                gpu_target_bytes=gpu_target_bytes(second_host),
             ),
         },
         buffer_targets={},
@@ -1497,12 +1329,13 @@ def test_install_raises_if_cached_param_or_buffer_slot_is_removed() -> None:
     module.register_buffer("running", torch.ones(2))
     store = HostModuleStore.from_module(module)
     instance = store.bind(module)
+    weight_host = store.params["weight"]
     target = HostModuleTarget(
         param_targets={
             "weight": HostParamTarget(
-                object(),
-                nn.Parameter(torch.zeros(2), requires_grad=False),
-                store.params["weight"],
+                param=nn.Parameter(torch.zeros(2), requires_grad=False),
+                target_layout=target_layout(weight_host),
+                gpu_target_bytes=gpu_target_bytes(weight_host),
             ),
         },
         buffer_targets={

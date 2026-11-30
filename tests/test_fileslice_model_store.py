@@ -32,18 +32,18 @@ from piper_offload import (
     merge_adapter,
     transfer_,
 )
-from piper_offload.host_buffer import HostBuffer
-from piper_offload.piper_quantized_adapter import PiperQuantizedAdapter
-from piper_offload.piper_quantized_adapter import _is_canonical_slot
-from piper_offload.tensor_adapters import contiguous_strides
+from piper_offload._host_weights import (
+    alloc_gpu_target,
+    buffer_target_layout,
+    capture_host_buffer,
+    capture_host_value,
+    contiguous_strides,
+    copy_to_gpu,
+    is_meta_weight,
+)
 from tests.conftest import activated_model, offloaded_units, resident_instance
 from tests.test_checkpoint import _write as _write_safetensors
 from tests.test_piper_nvfp4_adapter import _make_piper_nvfp4
-from tests.test_piper_quantized_adapter import (
-    DTENSOR_AVAILABLE,
-    _make_meta_shard_dtensor,
-    _make_trellis_weight,
-)
 
 CUDA = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA or ROCm required")
 _GGUF_FIXTURE = Path(__file__).with_name("fixtures") / "gguf" / "weights.gguf"
@@ -111,6 +111,39 @@ def _build_quant_entry_from_state_dict(
     for slot_name in tensors:
         storage[slot_name] = cast(FileBackedTensor, state_dict[key_map[slot_name]])
     return QuantizedCheckpointTensor(type(weight), storage, meta, tuple(weight.shape))
+
+
+def _make_trellis_weight(
+    out_features: int = 32,
+    in_features: int = 128,
+    *,
+    bpw: int = 3,
+    block_size: int = 16,
+    group_size: int = 64,
+    row_widths: torch.Tensor | None = None,
+    seed: int = 0,
+) -> ConvRotTrellisTensor:
+    gen = torch.Generator(device="cpu").manual_seed(seed)
+    blocks_per_row = in_features // block_size
+    block_scales = torch.randint(0x20, 0x80, (out_features, blocks_per_row), generator=gen, dtype=torch.uint8)
+    scale = torch.rand((out_features, 1), generator=gen, dtype=torch.float32) * 0.5 + 0.25
+    if row_widths is None:
+        resolved_bpb = ((bpw * block_size + 31) // 32) * 4 + 4
+        bitstreams = torch.randint(
+            0, 256, (out_features, blocks_per_row, resolved_bpb), generator=gen, dtype=torch.uint8
+        )
+    else:
+        total_bytes = int(row_widths.sum().item()) * blocks_per_row
+        bitstreams = torch.randint(0, 256, (total_bytes,), generator=gen, dtype=torch.uint8)
+    return ConvRotTrellisTensor.from_quantized(
+        bitstreams,
+        block_scales,
+        scale,
+        block_size=block_size,
+        group_size=group_size,
+        logical_dtype=torch.bfloat16,
+        row_widths=row_widths,
+    )
 
 
 def _make_trellis_param(
@@ -520,13 +553,11 @@ def test_contiguous_strides_non_leading_zero_dim_parity(tmp_path: Path) -> None:
     _write_safetensors(ckpt, {"empty": empty_t})
     m = LazyStateDict.open(ckpt)
     ft = cast(FileBackedTensor, m["empty"])
-    assert HostBuffer.from_file_tensor(ft).target_layout == HostBuffer.capture(empty_t).target_layout
-    assert _is_canonical_slot(empty_t, (4, 0, 8))
-    assert _is_canonical_slot(ft, (4, 0, 8))
+    assert buffer_target_layout(ft) == buffer_target_layout(capture_host_buffer(empty_t))
 
 
 # ---------------------------------------------------------------------------
-# 2. HostParam-driven activation planning & permanent merge
+# 2. Host-weight activation planning & permanent merge
 # ---------------------------------------------------------------------------
 
 
@@ -826,8 +857,8 @@ def test_trellis_entry_corrupt_file_row_widths_rejected_before_gpu_kernel(
         metadata={"block_size": tp.block_size, "group_size": tp.group_size, "dtype": tp.dtype},
         active_type=ConvRotInt8Tensor,
     )
-    host_state, _sig, _dt = PiperQuantizedAdapter.capture_checkpoint_tensor(entry)
-    gpu_state = PiperQuantizedAdapter.alloc_gpu(host_state, torch.device("cuda:0"))
+    host_weight = capture_host_value(entry)
+    gpu_target = alloc_gpu_target(host_weight, torch.device("cuda:0"))
     kernel_calls = 0
 
     def fail_if_kernel_called(*_args: Any, **_kwargs: Any) -> None:
@@ -836,60 +867,13 @@ def test_trellis_entry_corrupt_file_row_widths_rejected_before_gpu_kernel(
 
     monkeypatch.setattr(ConvRotTrellisTensor, "transcode_into", fail_if_kernel_called)
     with pytest.raises(ValueError, match="variable-row widths"):
-        PiperQuantizedAdapter.copy_to_gpu(host_state, gpu_state, non_blocking=False)
+        copy_to_gpu(host_weight, gpu_target, non_blocking=False)
     assert kernel_calls == 0
 
 
 # ---------------------------------------------------------------------------
-# 4. Interim DTensor guard, uncached inference transfer, and CPU sessions
+# 4. Uncached inference transfer and CPU sessions
 # ---------------------------------------------------------------------------
-
-
-def test_dtensor_file_backed_noncontiguous_and_source_bind_rejected(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    if not DTENSOR_AVAILABLE:
-        pytest.skip("DTensor required")
-    from torch.distributed.device_mesh import DeviceMesh
-    from torch.distributed.tensor import Shard
-
-    fix = _create_all_formats_fixture(tmp_path)
-    st = LazyStateDict.open(fix.safetensors_path)
-    gg = LazyStateDict.open(fix.gguf_path)
-    store_dense = ModelStore.from_state_dict({"w": st["dense"]})
-    store_nv = ModelStore.from_state_dict({"w": _build_quant_entry_from_state_dict(st, *fix.key_maps["nv_swiz"])})
-    store_gg = ModelStore.from_state_dict({"w": gg["weight"]})
-
-    def check_rank(_rank: int) -> None:
-        mesh = DeviceMesh("cpu", [0, 1])
-        for store, gshape, lshape, placement in (
-            (store_dense, (64, 64), (64, 32), Shard(1)),
-            (store_nv, (128, 128), (128, 64), Shard(1)),
-            (store_gg, (64, 64), (64, 32), Shard(1)),
-        ):
-            sh = nn.Module()
-            sh.w = _make_meta_shard_dtensor(mesh, gshape, lshape, [placement])
-            sh.eval().requires_grad_(False)
-            with pytest.raises(ValueError, match="layout mismatch"):
-                store.bind(sh)
-
-    with ParallelExecutorHelper() as ex, _spy_disk_reads(monkeypatch) as (buf_reads, direct_reads):
-        ex.run(check_rank)
-    assert not buf_reads and not direct_reads
-
-
-class ParallelExecutorHelper:
-    """Thin wrapper selecting CPU ParallelExecutor for DTensor preflight checks."""
-
-    def __enter__(self) -> Any:
-        from piper_offload.parallel import ParallelExecutor
-
-        self._ex = ParallelExecutor(["cpu", "cpu"])
-        return self._ex.__enter__()
-
-    def __exit__(self, *args: Any) -> Any:
-        return self._ex.__exit__(*args)
 
 
 @CUDA
@@ -1034,7 +1018,7 @@ def test_model_store_from_state_dict_shared_plain_meta_across_units() -> None:
     off = store.bind(shell, OffloadConfig(offload_paths=("b0", "b1")))
     w0 = torch.randn(16, 16, dtype=torch.bfloat16)
     adapter = Adapter.from_state_dict({"b0.w": w0}, allow_partial_targets=True)
-    assert [u.params["w"].is_meta for u in offloaded_units(off)] == [True, True]
+    assert [is_meta_weight(u.params["w"]) for u in offloaded_units(off)] == [True, True]
     try:
         if torch.cuda.is_available():
             x = torch.randn(2, 16, dtype=torch.bfloat16, device="cuda")

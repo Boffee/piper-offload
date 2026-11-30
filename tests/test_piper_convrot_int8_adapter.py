@@ -16,19 +16,35 @@ from piper_offload import (
     ModelStore,
     OffloadConfig,
     ParameterValue,
+    QuantizedCheckpointTensor,
     ScaledLoRAFactor,
     derive_seed,
     merge_adapter,
 )
-from piper_offload.dtensor_adapter import DTensorAdapter
+from piper_offload._host_weights import (
+    HostWeight,
+    alloc_gpu_target,
+    capture_host_param,
+    capture_host_value,
+    compute_dtype,
+    copy_to_gpu,
+    logical_shape,
+    make_cpu_param,
+    materialize_weight,
+    merge_dense_,
+    storage_sources,
+    target_layout_for_tensor,
+    tensor_id,
+    tensor_logical_shape,
+    validate_dense_merge,
+    validate_lora_merge,
+    weight_cache_bytes,
+)
 from piper_offload.host_module import HostModuleStore
-from piper_offload.host_param import HostParam
 from piper_offload.lora import LoRATransform
-from piper_offload.piper_quantized_adapter import PiperQuantizedAdapter
-from piper_offload.tensor_adapter_registry import select_adapter, tensor_id
-from tests.conftest import activated_model
+from tests.conftest import activated_model, resident_instance
 
-_param_target_layout = HostParam.target_layout_for
+_param_target_layout = target_layout_for_tensor
 
 CUDA = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 
@@ -99,13 +115,14 @@ def test_package_import_does_not_require_torchao_or_numpy() -> None:
         "builtins.__import__ = import_without_optional\n"
         "import torch\n"
         "import piper_offload\n"
-        "from piper_offload.piper_quantized_adapter import "
-        "PiperQuantizedAdapter\n"
+        "from piper_offload import QuantizedCheckpointTensor\n"
+        "from piper_offload._host_weights import capture_host_param\n"
         "from piper_kernels.weights.convrot.int8 import ConvRotInt8Tensor\n"
         "from piper_kernels.weights.convrot.nvfp4 import ConvRotNVFP4Tensor\n"
         "from piper_kernels.weights.convrot.trellis import ConvRotTrellisTensor\n"
         "from piper_kernels.weights.nvfp4 import PiperNVFP4Tensor\n"
-        "assert not PiperQuantizedAdapter.matches(torch.zeros(1))\n"
+        "captured = capture_host_param(torch.nn.Parameter(torch.zeros(1), requires_grad=False))\n"
+        "assert not isinstance(captured, QuantizedCheckpointTensor)\n"
     )
     completed = subprocess.run(
         [sys.executable, "-c", script],
@@ -121,21 +138,27 @@ class TestPiperConvRotInt8Adapter:
     def test_matches_and_dispatches_convrot_only(self) -> None:
         convrot = _make_convrot()
 
-        assert PiperQuantizedAdapter.matches(convrot)
-        assert not PiperQuantizedAdapter.matches(torch.zeros(8, 64))
-        assert isinstance(select_adapter(convrot), PiperQuantizedAdapter)
+        captured = capture_host_param(nn.Parameter(convrot, requires_grad=False), repoint_plain=False)
+        assert isinstance(captured, QuantizedCheckpointTensor)
+        assert captured.wrapper_type is _convrot_cls()
+
+        plain = capture_host_param(
+            nn.Parameter(torch.zeros(8, 64), requires_grad=False), repoint_plain=False
+        )
+        assert type(plain) is torch.Tensor
 
     def test_validates_mutated_public_storage(self) -> None:
         convrot: Any = _make_convrot()
         convrot.scale = convrot.scale.to(torch.float16)
 
         with pytest.raises(ValueError, match="scale must be float32"):
-            PiperQuantizedAdapter.matches(convrot)
+            tensor_id(convrot)
 
     def test_meta_layout_preserves_representation(self) -> None:
         convrot = _make_convrot(device="meta")
-        signature = PiperQuantizedAdapter.layout_signature(convrot)
+        layout_kind, signature = target_layout_for_tensor(convrot)
 
+        assert layout_kind == "quantized"
         assert convrot.device.type == "meta"
         assert signature[0] == (8, 64)
         assert signature[1] is torch.bfloat16
@@ -151,20 +174,24 @@ class TestPiperConvRotInt8Adapter:
     def test_capture_preserves_storage_metadata_shape_and_cache_bytes(self) -> None:
         convrot_cls = _convrot_cls()
         source = _make_convrot(dtype=torch.float16)
-        host_param = HostParam(nn.Parameter(source, requires_grad=False))
-        host = host_param.make_cpu_param().data
+        host_weight = capture_host_param(nn.Parameter(source, requires_grad=False))
+        host = make_cpu_param(host_weight).data
+        slots = storage_sources(host_weight)
 
         assert isinstance(host, convrot_cls)
         assert not host.qdata.is_pinned()
         assert not host.scale.is_pinned()
-        assert host.qdata.data_ptr() == host_param.host_state.storage[0].data_ptr()
-        assert host.scale.data_ptr() == host_param.host_state.storage[1].data_ptr()
+        assert isinstance(slots[0], torch.Tensor)
+        assert isinstance(slots[1], torch.Tensor)
+        assert host.qdata.data_ptr() == slots[0].data_ptr()
+        assert host.scale.data_ptr() == slots[1].data_ptr()
         assert host.group_size == 64
         assert host.dtype is torch.float16
         assert tuple(host.shape) == (8, 64)
-        assert host_param.adapter.logical_shape(host) == (8, 64)
-        assert host_param.compute_dtype is torch.float16
-        assert host_param.cache_bytes == source.qdata.nbytes + source.scale.nbytes
+        assert logical_shape(host_weight) == (8, 64)
+        assert tensor_logical_shape(host) == (8, 64)
+        assert compute_dtype(host_weight) is torch.float16
+        assert weight_cache_bytes(host_weight) == source.qdata.nbytes + source.scale.nbytes
         assert torch.equal(host.qdata, source.qdata)
         assert torch.equal(host.scale, source.scale)
 
@@ -182,19 +209,19 @@ class TestPiperConvRotInt8Adapter:
                     requires_grad=False,
                 )
 
-        real_host_param = HostParam
+        real_capture = capture_host_param
         calls = 0
         watched_ref: weakref.ref[nn.Parameter] | None = None
 
-        def wrapped_host_param(param: nn.Parameter) -> HostParam:
+        def wrapped_capture(param: nn.Parameter, *, repoint_plain: bool = True) -> HostWeight:
             nonlocal calls
             if calls == 1:
                 assert watched_ref is not None
                 assert watched_ref() is None
             calls += 1
-            return real_host_param(param)
+            return real_capture(param, repoint_plain=repoint_plain)
 
-        monkeypatch.setattr(host_module, "HostParam", wrapped_host_param)
+        monkeypatch.setattr(host_module, "capture_host_param", wrapped_capture)
 
         model = nn.Module()
         model.blocks = nn.ModuleList([Block(), Block()])
@@ -268,19 +295,6 @@ class TestPiperConvRotInt8Adapter:
 
         assert store.params["first"] is store.params["second"]
         assert module.first is module.second
-
-    def test_dtensor_selection_stays_outermost(
-        self,
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        convrot = _make_convrot()
-        monkeypatch.setattr(
-            DTensorAdapter,
-            "matches",
-            staticmethod(lambda tensor: tensor is convrot),
-        )
-
-        assert isinstance(select_adapter(convrot), DTensorAdapter)
 
     @pytest.mark.parametrize("beta", [1.0, -0.5, 0.0])
     @pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=CUDA)])
@@ -405,7 +419,7 @@ class TestPiperConvRotInt8Adapter:
 
         monkeypatch.setattr(convrot_cls, "add_", recording_add)
 
-        PiperQuantizedAdapter.merge_dense_(
+        merge_dense_(
             convrot,
             update,
             0.125,
@@ -428,7 +442,7 @@ class TestPiperConvRotInt8Adapter:
         )
         value = adapter.targets["weight"]
         assert isinstance(value, ParameterValue)
-        backing = value.backing.make_cpu_param().data
+        backing = make_cpu_param(value.backing).data
         expected = _scaled_value_reference(source, strength if scale_with_strength else 1.0)
         model = nn.Module()
         model.weight = nn.Parameter(
@@ -609,21 +623,19 @@ class TestPiperConvRotInt8Adapter:
 
     def test_advertises_merge_capabilities(self) -> None:
         source = _make_convrot()
-        adapter = select_adapter(source)
 
-        assert isinstance(adapter, PiperQuantizedAdapter)
-        adapter.validate_lora_merge(source)
-        adapter.validate_dense_merge(source)
+        validate_lora_merge(source)
+        validate_dense_merge(source)
 
     @CUDA
     def test_allocate_copy_and_reconstruct_gpu_wrapper(self) -> None:
         convrot_cls = _convrot_cls()
         source = _make_convrot(dtype=torch.float32)
-        host_param = HostParam(nn.Parameter(source, requires_grad=False))
+        host_weight = capture_host_param(nn.Parameter(source, requires_grad=False))
 
-        gpu_state = host_param.allocate_gpu_storage(torch.device("cuda"))
-        gpu_param = host_param.make_gpu_param(gpu_state)
-        host_param.copy_to_gpu(gpu_state, non_blocking=True)
+        gpu_target = alloc_gpu_target(host_weight, torch.device("cuda"))
+        gpu_param = gpu_target.param
+        copy_to_gpu(host_weight, gpu_target, non_blocking=True)
         torch.cuda.synchronize()
 
         assert isinstance(gpu_param.data, convrot_cls)
@@ -1012,3 +1024,96 @@ class TestPiperConvRotInt8Adapter:
 
         assert torch.equal(samples[0], samples[1])
         assert offloader.active_device is None
+
+    def test_capture_host_value_reuses_compatible_quantized_checkpoint_tensor(self) -> None:
+        convrot = _make_convrot()
+        tensors, metadata = convrot.as_storage()
+        qct = QuantizedCheckpointTensor(type(convrot), tensors, metadata, logical_shape=tuple(convrot.shape))
+        assert capture_host_value(qct) is qct
+
+    def test_cpu_activation_and_materialize_inside_inference_mode(self) -> None:
+        convrot_cls = _convrot_cls()
+        torch.manual_seed(3)
+        rows, cols = 64, 64
+        proto = nn.Module()
+        proto.fc1 = nn.Linear(cols, rows, bias=False, dtype=torch.bfloat16)
+        proto.fc1.weight = nn.Parameter(
+            convrot_cls.from_hp(torch.randn(rows, cols, dtype=torch.bfloat16), group_size=64),
+            requires_grad=False,
+        )
+        proto.requires_grad_(False)
+        store = ModelStore.from_module(proto)
+
+        shell = nn.Module()
+        shell.fc1 = nn.Linear(cols, rows, bias=False, device="meta").requires_grad_(False)
+        offloader = store.bind(shell)
+        resident = resident_instance(offloader)
+        assert resident is not None
+        hp1 = resident.params["fc1.weight"]
+
+        x = torch.randn(2, cols, dtype=torch.bfloat16)
+        with torch.inference_mode():
+            with activated_model(offloader, "cpu") as model:
+                assert not model.fc1.weight.is_inference()
+                assert torch.isfinite(model.fc1(x)).all()
+            assert not shell.fc1.weight.is_inference()
+            mat = materialize_weight(hp1, torch.device("cpu"))
+            assert not mat.is_inference()
+
+    @CUDA
+    def test_cuda_activation_and_materialize_inside_inference_mode(self) -> None:
+        convrot_cls = _convrot_cls()
+        torch.manual_seed(3)
+        rows, cols = 64, 64
+        proto = nn.Module()
+        proto.fc1 = nn.Linear(cols, rows, bias=False, dtype=torch.bfloat16)
+        proto.fc2 = nn.Linear(rows, cols, bias=False, dtype=torch.bfloat16)
+        proto.fc1.weight = nn.Parameter(
+            convrot_cls.from_hp(torch.randn(rows, cols, dtype=torch.bfloat16), group_size=64),
+            requires_grad=False,
+        )
+        proto.fc2.weight = nn.Parameter(
+            convrot_cls.from_hp(torch.randn(cols, rows, dtype=torch.bfloat16), group_size=64),
+            requires_grad=False,
+        )
+        proto.requires_grad_(False)
+        store = ModelStore.from_module(proto)
+
+        shell = nn.Module()
+        shell.fc1 = nn.Linear(cols, rows, bias=False, device="meta").requires_grad_(False)
+        shell.fc2 = nn.Linear(rows, cols, bias=False, device="meta").requires_grad_(False)
+        offloader = store.bind(shell)
+        resident = resident_instance(offloader)
+        assert resident is not None
+        hp1 = resident.params["fc1.weight"]
+        hp2 = resident.params["fc2.weight"]
+
+        lora = Adapter.from_state_dict(
+            {
+                "fc1.lora_A.weight": torch.randn(4, cols, dtype=torch.bfloat16) * 0.1,
+                "fc1.lora_B.weight": torch.randn(rows, 4, dtype=torch.bfloat16) * 0.1,
+                "fc2.lora_A.weight": torch.randn(4, rows, dtype=torch.bfloat16) * 0.1,
+                "fc2.lora_B.weight": torch.randn(cols, 4, dtype=torch.bfloat16) * 0.1,
+            }
+        )
+        x = torch.randn(2, cols, dtype=torch.bfloat16, device="cuda")
+        with torch.inference_mode():
+            with activated_model(offloader, "cuda") as model:
+                assert not model.fc1.weight.is_inference()
+                assert not model.fc2.weight.is_inference()
+                assert torch.isfinite(model.fc2(model.fc1(x))).all()
+            assert not shell.fc1.weight.is_inference()
+            assert not shell.fc2.weight.is_inference()
+            with activated_model(
+                offloader,
+                "cuda",
+                adapters=[lora],
+                adapter_strengths=[0.5],
+            ) as model:
+                assert not model.fc1.weight.is_inference()
+                assert not model.fc2.weight.is_inference()
+                assert torch.isfinite(model.fc2(model.fc1(x))).all()
+            mat1 = materialize_weight(hp1, torch.device("cuda"))
+            mat2 = materialize_weight(hp2, torch.device("cuda"))
+            assert not mat1.is_inference()
+            assert not mat2.is_inference()

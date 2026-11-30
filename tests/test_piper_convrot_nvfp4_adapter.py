@@ -9,16 +9,28 @@ from torch import nn
 from piper_offload import (
     Adapter,
     ModelOffloader,
+    QuantizedCheckpointTensor,
     ScaledLoRAFactor,
     merge_adapter,
 )
-from piper_offload.host_param import HostParam
+from piper_offload._host_weights import (
+    alloc_gpu_target,
+    capture_host_param,
+    compute_dtype,
+    copy_to_gpu,
+    make_cpu_param,
+    merge_dense_,
+    merge_lora_,
+    target_layout_for_tensor,
+    tensor_id,
+    validate_dense_merge,
+    validate_lora_merge,
+    weight_cache_bytes,
+)
 from piper_offload.lora import LoRATransform
-from piper_offload.piper_quantized_adapter import PiperQuantizedAdapter
-from piper_offload.tensor_adapter_registry import select_adapter, tensor_id
 from tests.conftest import activated_model
 
-_param_target_layout = HostParam.target_layout_for
+_param_target_layout = target_layout_for_tensor
 
 
 def _exact_sm120_available() -> bool:
@@ -78,13 +90,14 @@ class TestPiperConvRotNVFP4Adapter:
     def test_unified_adapter_selects_convrot_nvfp4(self) -> None:
         convrot, _dense = _make_convrot_nvfp4()
 
-        assert PiperQuantizedAdapter.matches(convrot)
-        assert isinstance(select_adapter(convrot), PiperQuantizedAdapter)
+        captured = capture_host_param(nn.Parameter(convrot, requires_grad=False), repoint_plain=False)
+        assert isinstance(captured, QuantizedCheckpointTensor)
+        assert captured.wrapper_type is type(convrot)
 
     def test_capture_preserves_storage_and_all_metadata(self) -> None:
         convrot, _dense = _make_convrot_nvfp4(group_size=64)
-        host_param = HostParam(nn.Parameter(convrot, requires_grad=False))
-        host = host_param.make_cpu_param().data
+        host_weight = capture_host_param(nn.Parameter(convrot, requires_grad=False))
+        host = make_cpu_param(host_weight).data
 
         assert type(host) is type(convrot)
         assert not host.qdata.is_pinned()
@@ -96,8 +109,8 @@ class TestPiperConvRotNVFP4Adapter:
         assert host.dtype is convrot.dtype
         assert host.is_swizzled_scales is convrot.is_swizzled_scales
         assert host.act_quant == convrot.act_quant
-        assert host_param.compute_dtype is convrot.dtype
-        assert host_param.cache_bytes == sum(
+        assert compute_dtype(host_weight) is convrot.dtype
+        assert weight_cache_bytes(host_weight) == sum(
             storage.nbytes
             for storage in (
                 convrot.qdata,
@@ -110,11 +123,11 @@ class TestPiperConvRotNVFP4Adapter:
 
     def test_reconstructs_same_wrapper_into_reusable_device_storage(self) -> None:
         convrot, _dense = _make_convrot_nvfp4(group_size=16)
-        host_param = HostParam(nn.Parameter(convrot, requires_grad=False))
-        state = host_param.allocate_gpu_storage(torch.device("cpu"))
+        host_weight = capture_host_param(nn.Parameter(convrot, requires_grad=False))
+        target = alloc_gpu_target(host_weight, torch.device("cpu"))
 
-        host_param.copy_to_gpu(state)
-        reconstructed = host_param.make_gpu_param(state).data
+        copy_to_gpu(host_weight, target)
+        reconstructed = target.param.data
 
         assert type(reconstructed) is type(convrot)
         assert reconstructed.group_size == 16
@@ -126,11 +139,11 @@ class TestPiperConvRotNVFP4Adapter:
 
     def test_high_first_metadata_survives_movement(self) -> None:
         convrot, _dense = _make_convrot_nvfp4(high_first=True)
-        host_param = HostParam(nn.Parameter(convrot, requires_grad=False))
-        state = host_param.allocate_gpu_storage(torch.device("cpu"))
+        host_weight = capture_host_param(nn.Parameter(convrot, requires_grad=False))
+        target = alloc_gpu_target(host_weight, torch.device("cpu"))
 
-        host_param.copy_to_gpu(state)
-        reconstructed = host_param.make_gpu_param(state).data
+        copy_to_gpu(host_weight, target)
+        reconstructed = target.param.data
 
         assert reconstructed.high_first is True
         assert torch.equal(reconstructed.qdata, convrot.qdata)
@@ -268,7 +281,7 @@ class TestPiperConvRotNVFP4Adapter:
 
         monkeypatch.setattr(convrot_cls, "add_", recording_add)
 
-        PiperQuantizedAdapter.merge_dense_(
+        merge_dense_(
             convrot,
             update,
             0.125,
@@ -310,7 +323,7 @@ class TestPiperConvRotNVFP4Adapter:
 
         monkeypatch.setattr(convrot_cls, "addmm_", recording_addmm)
 
-        PiperQuantizedAdapter.merge_lora_(
+        merge_lora_(
             convrot,
             mat1,
             mat2,
@@ -328,7 +341,7 @@ class TestPiperConvRotNVFP4Adapter:
 
         def run() -> tuple[torch.Tensor, torch.Tensor]:
             convrot, _dense = _make_convrot_nvfp4(dense=dense)
-            PiperQuantizedAdapter.merge_lora_(
+            merge_lora_(
                 convrot,
                 b,
                 a,
@@ -344,11 +357,9 @@ class TestPiperConvRotNVFP4Adapter:
 
     def test_advertises_merge_capabilities(self) -> None:
         source, _ = _make_convrot_nvfp4()
-        adapter = select_adapter(source)
 
-        assert isinstance(adapter, PiperQuantizedAdapter)
-        adapter.validate_lora_merge(source)
-        adapter.validate_dense_merge(source)
+        validate_lora_merge(source)
+        validate_dense_merge(source)
 
     def test_validates_mutated_rotation_metadata(self) -> None:
         convrot, _dense = _make_convrot_nvfp4()
@@ -356,7 +367,7 @@ class TestPiperConvRotNVFP4Adapter:
         mutated.group_size = 32
 
         with pytest.raises(ValueError, match="group size"):
-            PiperQuantizedAdapter.matches(mutated)
+            tensor_id(mutated)
 
     def test_preflight_rejects_transposed_and_non_contiguous_atomically(self) -> None:
         base, _ = _make_convrot_nvfp4(rows=16, cols=64, group_size=64)

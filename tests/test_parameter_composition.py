@@ -24,13 +24,17 @@ from piper_offload import (
     ParameterDelta,
     merge_adapter,
 )
+import piper_offload._parameter_update as parameter_update_mod
+import piper_offload.lora as lora_mod
+from piper_offload._host_weights import (
+    make_cpu_param,
+    param_representation,
+)
 from piper_offload._parameter_update import (
     _DenseMergeTransform,
     group_adapter_updates,
     plan_parameter_update,
 )
-from piper_offload.tensor_adapter_registry import param_representation, select_adapter
-from piper_offload.tensor_adapters import RegularAdapter
 from tests._block_compile_helpers import _BlockModel
 from tests.conftest import activated_model
 from tests.test_quantized_parameter_value import _make_quantized
@@ -294,7 +298,6 @@ def test_composition_preflight_leaves_all_parameters_unchanged(application, fail
 @pytest.mark.parametrize("value_scale", [1.0, -0.5])
 def test_quantized_composition_encodes_once(application, kind, value_scale, monkeypatch):
     source = _make_quantized(kind)
-    adapter_type = type(select_adapter(source))
     base = source.dequantize().cpu().clone()
     rows, cols = base.shape
     a = torch.full((1, cols), 0.5, dtype=base.dtype)
@@ -302,14 +305,14 @@ def test_quantized_composition_encodes_once(application, kind, value_scale, monk
     dense = torch.full((rows, cols), 0.125, dtype=base.dtype)
     value = Adapter.from_state_dict({"weight": source}, scale_parameter_values=True)
     delta = Adapter({"weight": ParameterDelta.from_tensors(a=a, b=b, dense=dense)})
-    original_merge = adapter_type.merge_dense_
+    original_merge = parameter_update_mod.merge_dense_
     calls = []
 
     def merge_once(target, update, alpha, *, beta=1.0, rounding_seed=None):
         calls.append(rounding_seed)
         original_merge(target, update, alpha, beta=beta, rounding_seed=rounding_seed)
 
-    monkeypatch.setattr(adapter_type, "merge_dense_", staticmethod(merge_once))
+    monkeypatch.setattr(parameter_update_mod, "merge_dense_", merge_once)
     model = nn.Module()
     model.weight = nn.Parameter(torch.empty(rows, cols, device="meta"), requires_grad=False)
     with _application(model, [(delta, 0.5), (value, value_scale)], application):
@@ -331,13 +334,13 @@ def test_quantized_composition_encodes_once(application, kind, value_scale, monk
 @pytest.mark.usefixtures("forbid_dense_merge")
 def test_value_with_loras_retains_one_factorized_merge(application, scale_value, value_strength, shape, monkeypatch):
     calls = []
-    original_merge = RegularAdapter.merge_lora_
+    original_merge = lora_mod.merge_lora_
 
     def record_merge(target, b, a, alpha, *, beta=1.0, rounding_seed=None):
         calls.append((b.shape, a.shape, alpha, beta))
         original_merge(target, b, a, alpha=alpha, beta=beta, rounding_seed=rounding_seed)
 
-    monkeypatch.setattr(RegularAdapter, "merge_lora_", staticmethod(record_merge))
+    monkeypatch.setattr(lora_mod, "merge_lora_", record_merge)
     model = nn.Module()
     model.weight = nn.Parameter(torch.empty(shape, device="meta"), requires_grad=False)
     source = torch.ones(shape)
@@ -355,7 +358,6 @@ def test_value_with_loras_retains_one_factorized_merge(application, scale_value,
 @pytest.mark.usefixtures("forbid_dense_merge")
 def test_scaled_quantized_value_with_loras_uses_one_native_merge(application, kind, monkeypatch):
     source = _make_quantized(kind)
-    adapter_type = type(select_adapter(source))
     base = source.dequantize().float().clone()
     rows, cols = base.shape
     value = Adapter.from_state_dict({"weight": source}, scale_parameter_values=True)
@@ -363,7 +365,7 @@ def test_scaled_quantized_value_with_loras_uses_one_native_merge(application, ki
         a=torch.full((1, cols), 0.5, dtype=torch.bfloat16),
         b=torch.full((rows, 1), 0.25, dtype=torch.bfloat16),
     )})
-    original_merge = adapter_type.merge_lora_
+    original_merge = lora_mod.merge_lora_
     calls = []
 
     def record_merge(target, b, a, alpha, *, beta=1.0, rounding_seed=None):
@@ -372,7 +374,7 @@ def test_scaled_quantized_value_with_loras_uses_one_native_merge(application, ki
         original_merge(target, b, a, alpha=alpha, beta=beta, rounding_seed=rounding_seed)
         assert pointers == (target.qdata.data_ptr(), target.scale.data_ptr())
 
-    monkeypatch.setattr(adapter_type, "merge_lora_", staticmethod(record_merge))
+    monkeypatch.setattr(lora_mod, "merge_lora_", record_merge)
     model = nn.Linear(cols, rows, bias=False, device="meta").requires_grad_(False)
     with _application(model, [(value, -0.5), (delta, 0.25), (delta, -0.125)], application):
         actual = param_representation(model.weight).dequantize().cpu().float()
@@ -494,7 +496,7 @@ def test_cache_composition_preserves_non_resizable_storage_through_switching_and
             assert model.optional.weight.is_meta
             torch.testing.assert_close(model.head.weight.cpu(), physical)
         with cache.lease(value_spec) as captured:
-            assert captured.targets["optional.weight"].backing.make_cpu_param().data_ptr() == ext_weight.data_ptr()
+            assert make_cpu_param(captured.targets["optional.weight"].backing).data_ptr() == ext_weight.data_ptr()
     finally:
         cache.clear()
     for actual, expected in (
@@ -588,7 +590,7 @@ def test_composition_failure_releases_activation_and_preserves_rounding_rng(monk
     offloader = ModelOffloader.from_module(
         nn.Linear(3, 2, bias=False, device="meta").requires_grad_(False),
     )
-    original_merge = RegularAdapter.merge_dense_
+    original_merge = parameter_update_mod.merge_dense_
     leases_before = host_pin_manager.stats.active_leases
 
     def fail_after_merge(*args, **kwargs):
@@ -596,7 +598,7 @@ def test_composition_failure_releases_activation_and_preserves_rounding_rng(monk
         raise RuntimeError("merge failed")
 
     with monkeypatch.context() as patch:
-        patch.setattr(RegularAdapter, "merge_dense_", staticmethod(fail_after_merge))
+        patch.setattr(parameter_update_mod, "merge_dense_", fail_after_merge)
         with pytest.raises(RuntimeError, match="merge failed"):
             offloader.activate("cuda", adapters=[value, delta], adapter_strengths=[0.5, 1.0])
     assert offloader.active_device is None
@@ -607,7 +609,7 @@ def test_composition_failure_releases_activation_and_preserves_rounding_rng(monk
     def record_seed(target, update, alpha, *, beta=1.0, rounding_seed=None):
         seeds.append(rounding_seed)
         original_merge(target, update, alpha, beta=beta, rounding_seed=rounding_seed)
-    monkeypatch.setattr(RegularAdapter, "merge_dense_", staticmethod(record_seed))
+    monkeypatch.setattr(parameter_update_mod, "merge_dense_", record_seed)
     rng_before = torch.get_rng_state()
     cuda_rng_before = torch.cuda.get_rng_state()
     with activated_model(
@@ -711,17 +713,17 @@ def test_value_plan_validates_target_tracks_seeds_and_resets_failed_plan(scale, 
     slot = nn.Parameter(torch.empty(2, 3, device="meta"), requires_grad=False)
     assert plan.source is value.backing
     seeds = []
-    original_merge = RegularAdapter.merge_dense_
+    original_merge = parameter_update_mod.merge_dense_
 
     def record_merge(target, update, alpha, *, beta=1.0, rounding_seed=None):
         seeds.append(rounding_seed)
         original_merge(target, update, alpha, beta=beta, rounding_seed=rounding_seed)
 
-    monkeypatch.setattr(RegularAdapter, "merge_dense_", staticmethod(record_merge))
+    monkeypatch.setattr(parameter_update_mod, "merge_dense_", record_merge)
     if scale == 1.0:
         plan.validate_parameter(slot)
         assert plan.update is None
-        loaded = plan.source.make_cpu_param()
+        loaded = make_cpu_param(plan.source)
         torch.testing.assert_close(loaded, source, rtol=0, atol=0)
         assert seeds == []
         with pytest.raises(ValueError, match="shape mismatch"):

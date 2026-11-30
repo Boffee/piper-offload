@@ -87,14 +87,13 @@ Keep latency and throughput measurements in [benchmarks](../benchmarks).
 | KV chunk pool | VRAM-only descending fixed-drawer KV-chunk manager (`produce`/`read`/`discard`) and `EMPTY`-only frontier reclaim | [kv_chunk_pool.py](../src/piper_offload/kv_chunk_pool.py) |
 | Shared slab pool helpers | Internal CUDA `StreamLease` / `_WaveReleaseTracker` lifecycle helpers shared by Layer 2 pools | [_slab_pool_common.py](../src/piper_offload/_slab_pool_common.py) |
 | Shared Layer 1 substrate | Multi-reader/writer `StreamLease`, shared `DeviceTransferContext`, `VramBudget` coordinator, and single-`uint8` `Uint8DualArena` (`SlotSchema`, `LowSlotLayout`/`HighSlotLayout`, peer frontier reclaimers) + `TypedSidePool` | [stream_lease.py](../src/piper_offload/stream_lease.py), [device_transfer.py](../src/piper_offload/device_transfer.py), [vram_budget.py](../src/piper_offload/vram_budget.py), [dual_arena.py](../src/piper_offload/dual_arena.py) |
-| Host parameters and tensor adapters | Capture, account for, transfer, and reconstruct each tensor representation | [host_param.py](../src/piper_offload/host_param.py), [tensor_adapters.py](../src/piper_offload/tensor_adapters.py) |
+| Host weights | Capture, account for, transfer, and merge `torch.Tensor`, `FileBackedTensor`, and `QuantizedCheckpointTensor` host weights | [_host_weights.py](../src/piper_offload/_host_weights.py) |
 | Model adapters | Immutable LoRA, delta, and value resources merged during weight loading and permanent merge | [adapter.py](../src/piper_offload/adapter.py), [merge.py](../src/piper_offload/merge.py) |
 | Parameter updates | Select merge targets and sources, validate them, and plan arithmetic for activation and permanent merge | [_parameter_update.py](../src/piper_offload/_parameter_update.py), [lora.py](../src/piper_offload/lora.py) |
 | Pin manager | Transfer leases over `torch.Tensor` and `FileBackedTensor` sources, Tier 2a/2b file-slab cache, Direct I/O checkpoint fill, sticky bounce streaming, buffered fallback, and budget accounting | [pin_manager.py](../src/piper_offload/pin_manager.py), [_pin_stores.py](../src/piper_offload/_pin_stores.py) |
 | Transfer priority | Background host-to-device copies wait while foreground transfers move data | [_transfer_priority.py](../src/piper_offload/_transfer_priority.py) |
 | Host arena & direct I/O | Page-aligned direct file reader with 32-idle-handle `FileRef` LRU, OS host region ownership, `PinnedHostBuffer` direct host registration, Tier 2a/2b slab arena, and pinned bounce ring staging | [_direct_io.py](../src/piper_offload/_direct_io.py), [_host_region.py](../src/piper_offload/_host_region.py), [_bounce_ring.py](../src/piper_offload/_bounce_ring.py), [host_arena.py](../src/piper_offload/host_arena.py) |
 | Relay process group | Coordinate collectives, point-to-point operations, and host staging across ranks | [communication.py](../src/piper_offload/communication.py) |
-| In-process multi-rank executors | Coordinate concurrent or serialized multi-rank threads, runtime isolation, and local transports | [sequential.py](../src/piper_offload/sequential.py), [parallel.py](../src/piper_offload/parallel.py), [_sequential_runtime.py](../src/piper_offload/_sequential_runtime.py), [_parallel_collectives.py](../src/piper_offload/_parallel_collectives.py) |
 | Platform host memory | Physical and cgroup memory budgets and aligned OS region allocation | [_host_memory.py](../src/piper_offload/_host_memory.py), [_host_memory_linux.py](../src/piper_offload/_host_memory_linux.py), [_host_memory_windows.py](../src/piper_offload/_host_memory_windows.py) |
 | Block compilation | Compile declared offloaded unit forwards | [block_compile.py](../src/piper_offload/block_compile.py) |
 
@@ -109,11 +108,12 @@ and `ResidencyEngine` orchestrates their CUDA lifecycle and `ElasticVramPool`
 slots during an activation *session*. Deactivation releases device state and
 retains captured host state.
 
-An `Adapter` is an immutable model-update resource. A *tensor adapter*
-interprets the CPU representation (*host state*) held by a `HostParam` and
-owns format-specific arithmetic. Activation load plans and permanent merge
-share parameter-update planning. Each path owns its allocations, leases, and
-installation of results.
+An `Adapter` is an immutable model-update resource. Host parameters are stored
+directly as plain `torch.Tensor`, `FileBackedTensor`, or
+`QuantizedCheckpointTensor` values, with closed-dispatch movement and format
+arithmetic in [_host_weights.py](../src/piper_offload/_host_weights.py).
+Activation load plans and permanent merge share parameter-update planning. Each
+path owns its allocations, leases, and installation of results.
 
 The offloader cleans up partial activation. If construction fails past preflight
 checks, discard the partially modified model. See
@@ -191,34 +191,24 @@ implementation in [resource_cache.py](../src/piper_offload/resource_cache.py).
 
 ## Adding a quantized weight format
 
-Piper Offload dispatches statically over a closed set of built-in
-[TensorAdapter](../src/piper_offload/tensor_adapters.py) subclasses in
-[tensor_adapter_registry.py](../src/piper_offload/tensor_adapter_registry.py):
-plain `torch.Tensor` (`RegularAdapter`), `piper_kernels.weights.QuantizedWeight`
-(`PiperQuantizedAdapter` in
-[piper_quantized_adapter.py](../src/piper_offload/piper_quantized_adapter.py)),
-and `DTensor` (`DTensorAdapter` in
-[dtensor_adapter.py](../src/piper_offload/dtensor_adapter.py)).
+Piper Offload dispatches directly over a closed union of host representations in
+[_host_weights.py](../src/piper_offload/_host_weights.py):
+plain `torch.Tensor`, `FileBackedTensor`, and `QuantizedCheckpointTensor`
+(backing every `piper_kernels.weights.QuantizedWeight` subclass in RAM or on
+disk).
 
 1. Implement a `piper_kernels.weights.QuantizedWeight` subclass in Piper Kernels
    with `as_storage()` / `from_storage(tensors, metadata)`, `capabilities`,
-   `row_slice_plan()` (for contiguous row slicing and `Shard(0)` projection),
+   `row_slice_plan()` (for contiguous row slicing),
    `cpu_validated_slots` / `validate_cpu_slots()` (when untrusted host metadata
    must be validated before GPU launch), and optional `default_active_type` /
    `empty_active()` / `transcode_into()` (for activation-time GPU transcoding).
-   `PiperQuantizedAdapter` handles movement, bind checks, VRAM pool sizing,
-   merge capability dispatch, and `QuantizedCheckpointTensor` ingestion automatically,
-   routing all host-to-device copies through `transfer_()` (see
+   `QuantizedCheckpointTensor` and [_host_weights.py](../src/piper_offload/_host_weights.py)
+   handle movement, bind checks, VRAM pool sizing, and merge capability dispatch
+   automatically, routing all host-to-device copies through `transfer_()` (see
    [custom transfers](memory.md#custom-transfers)).
-2. If the format needs custom column-sharded (`Shard(1)`) or swizzled DTensor
-   projection beyond `row_slice_plan()`, extend
-   `PiperQuantizedAdapter.project_shard()` in
-   [piper_quantized_adapter.py](../src/piper_offload/piper_quantized_adapter.py).
-3. Add the format to the shared tests for its declared capabilities and update
+2. Add the format to the shared tests for its declared capabilities and update
    the [format matrix](formats.md).
-
-For experimental DTensor execution, see [formats](formats.md#dtensor-and-custom-formats)
-and the module contracts linked there.
 
 ## Reviews
 

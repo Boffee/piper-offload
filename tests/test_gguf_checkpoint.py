@@ -28,7 +28,7 @@ from piper_offload import (
     requires_activation,
 )
 from piper_offload._pin_stores import _file_range_key
-from piper_offload.piper_quantized_adapter import PiperQuantizedAdapter
+from piper_offload._host_weights import capture_host_param, capture_host_value, make_cpu_param, storage_sources
 from tests._block_compile_helpers import _BlockModel
 from tests.conftest import offloaded_units
 from tests.test_pin_manager import FakeBackend, _transferred
@@ -87,9 +87,9 @@ def test_capture_checkpoint_tensor_and_host_parameter_semantics(checkpoint):
     assert isinstance(entry, QuantizedCheckpointTensor)
     assert entry.wrapper_type is GgufTensor
     assert entry.resolved_active_type is ConvRotInt8Tensor
-    captured, _sig, _dtype = PiperQuantizedAdapter.capture_checkpoint_tensor(entry)
-    assert captured.storage == (entry.storage["packed"],)
-    assert isinstance(captured.storage[0], FileBackedTensor)
+    captured = capture_host_value(entry)
+    assert storage_sources(captured) == (entry.storage["packed"],)
+    assert isinstance(storage_sources(captured)[0], FileBackedTensor)
 
     weight = entry.read_cpu()
     assert isinstance(weight, GgufTensor)
@@ -99,12 +99,13 @@ def test_capture_checkpoint_tensor_and_host_parameter_semantics(checkpoint):
     model.load_state_dict({"weight": weight}, assign=True)
     model.requires_grad_(False)
     assert model.weight.shape == (64, 64)
-    host = PiperQuantizedAdapter.capture_host(model.weight)
-    assert isinstance(host.storage[0], torch.Tensor)
-    assert host.storage[0].data_ptr() == weight.packed.data_ptr()
-    rebuilt = PiperQuantizedAdapter.cpu_param(host)
+    host = capture_host_param(model.weight)
+    host_slot = storage_sources(host)[0]
+    assert isinstance(host_slot, torch.Tensor)
+    assert host_slot.data_ptr() == weight.packed.data_ptr()
+    rebuilt = make_cpu_param(host)
     assert isinstance(rebuilt.data, GgufTensor)
-    assert rebuilt.data.packed.data_ptr() == host.storage[0].data_ptr()
+    assert rebuilt.data.packed.data_ptr() == host_slot.data_ptr()
     torch.testing.assert_close(rebuilt.data.packed, packed)
 
 
@@ -114,7 +115,7 @@ def test_pins_owned_copy_and_eviction_releases_it(checkpoint):
     path, expected = checkpoint
     entry = LazyStateDict.open(path)["weight"]
     assert isinstance(entry, QuantizedCheckpointTensor)
-    raw = PiperQuantizedAdapter.capture_checkpoint_tensor(entry)[0].storage[0]
+    raw = storage_sources(capture_host_value(entry))[0]
     assert isinstance(raw, FileBackedTensor)
     backend = FakeBackend()
     manager = PinManager(4 * mmap.PAGESIZE, backend=backend)
@@ -195,7 +196,7 @@ def test_file_gguf_blocks_execute_and_preserve_pinning_policy(checkpoint, pins, 
     assert manager.stats.pinned_bytes == 0
     for unit in offloaded_units(offloader):
         hp = unit.params["weight"]
-        assert isinstance(hp.storage_tensors()[0], FileBackedTensor)
+        assert isinstance(storage_sources(hp)[0], FileBackedTensor)
 
 
 # ---------------------------------------------------------------------------

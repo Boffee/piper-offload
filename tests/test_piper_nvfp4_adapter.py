@@ -9,16 +9,28 @@ from torch import nn
 from piper_offload import (
     Adapter,
     ModelOffloader,
+    QuantizedCheckpointTensor,
     ScaledLoRAFactor,
     merge_adapter,
 )
-from piper_offload.host_param import HostParam
+from piper_offload._host_weights import (
+    alloc_gpu_target,
+    capture_host_param,
+    compute_dtype,
+    copy_to_gpu,
+    make_cpu_param,
+    merge_dense_,
+    merge_lora_,
+    target_layout_for_tensor,
+    tensor_id,
+    validate_dense_merge,
+    validate_lora_merge,
+    weight_cache_bytes,
+)
 from piper_offload.lora import LoRATransform
-from piper_offload.piper_quantized_adapter import PiperQuantizedAdapter
-from piper_offload.tensor_adapter_registry import select_adapter, tensor_id
 from tests.conftest import activated_model
 
-_param_target_layout = HostParam.target_layout_for
+_param_target_layout = target_layout_for_tensor
 
 
 def _exact_sm120_available() -> bool:
@@ -93,19 +105,19 @@ class TestPiperNvfp4Adapter:
             high_first=piper_w.high_first,
         )
 
-        assert PiperQuantizedAdapter.matches(piper_w)
-        assert PiperQuantizedAdapter.matches(convrot_w)
-        assert isinstance(select_adapter(piper_w), PiperQuantizedAdapter)
-        assert isinstance(select_adapter(convrot_w), PiperQuantizedAdapter)
+        cap_piper = capture_host_param(nn.Parameter(piper_w, requires_grad=False), repoint_plain=False)
+        cap_convrot = capture_host_param(nn.Parameter(convrot_w, requires_grad=False), repoint_plain=False)
+        assert isinstance(cap_piper, QuantizedCheckpointTensor)
+        assert isinstance(cap_convrot, QuantizedCheckpointTensor)
+        assert cap_piper.wrapper_type is type(piper_w)
+        assert cap_convrot.wrapper_type is type(convrot_w)
         assert tensor_id(piper_w) != tensor_id(convrot_w)
-        assert PiperQuantizedAdapter.layout_signature(piper_w) != PiperQuantizedAdapter.layout_signature(
-            convrot_w
-        )
+        assert target_layout_for_tensor(piper_w) != target_layout_for_tensor(convrot_w)
 
     def test_capture_and_reconstruct_preserve_storage_and_metadata(self) -> None:
         piper_w, _dense = _make_piper_nvfp4(high_first=True, act_per_tensor_scale=torch.tensor(0.25))
-        host_param = HostParam(nn.Parameter(piper_w, requires_grad=False))
-        host = host_param.make_cpu_param().data
+        host_weight = capture_host_param(nn.Parameter(piper_w, requires_grad=False))
+        host = make_cpu_param(host_weight).data
 
         assert type(host) is type(piper_w)
         assert not host.qdata.is_pinned()
@@ -113,16 +125,16 @@ class TestPiperNvfp4Adapter:
         assert host.high_first is True
         assert host.per_tensor_scale is not None
         assert host.act_per_tensor_scale is not None
-        assert host_param.compute_dtype is piper_w.dtype
-        assert host_param.cache_bytes == sum(
+        assert compute_dtype(host_weight) is piper_w.dtype
+        assert weight_cache_bytes(host_weight) == sum(
             s.nbytes
             for s in (piper_w.qdata, piper_w.scale, piper_w.per_tensor_scale, piper_w.act_per_tensor_scale)
             if s is not None
         )
 
-        state = host_param.allocate_gpu_storage(torch.device("cpu"))
-        host_param.copy_to_gpu(state)
-        reconstructed = host_param.make_gpu_param(state).data
+        target = alloc_gpu_target(host_weight, torch.device("cpu"))
+        copy_to_gpu(host_weight, target)
+        reconstructed = target.param.data
         assert type(reconstructed) is type(piper_w)
         assert reconstructed.high_first is True
         assert torch.equal(reconstructed.qdata, piper_w.qdata)
@@ -235,8 +247,8 @@ class TestPiperNvfp4Adapter:
         monkeypatch.setattr(piper_cls, "addmm_", rec_addmm)
         monkeypatch.setattr(piper_cls, "add_", rec_add)
 
-        PiperQuantizedAdapter.merge_lora_(piper_w, b, a, 0.125, beta=-0.5, rounding_seed=456)
-        PiperQuantizedAdapter.merge_dense_(piper_w, update, 0.25, beta=-0.75, rounding_seed=789)
+        merge_lora_(piper_w, b, a, 0.125, beta=-0.5, rounding_seed=456)
+        merge_dense_(piper_w, update, 0.25, beta=-0.75, rounding_seed=789)
 
         assert addmm_calls == [(0.125, -0.5, 456)]
         assert add_calls == [(0.25, -0.75, 789)]
@@ -249,17 +261,17 @@ class TestPiperNvfp4Adapter:
             is_swizzled_scales=True,
         )
         with pytest.raises(ValueError, match="does not support in-place"):
-            PiperQuantizedAdapter.validate_lora_merge(w3)
+            validate_lora_merge(w3)
         with pytest.raises(ValueError, match="does not support in-place"):
-            PiperQuantizedAdapter.validate_dense_merge(w3)
+            validate_dense_merge(w3)
 
         w2, _ = _make_piper_nvfp4(rows=16, cols=64, is_swizzled_scales=False)
         wt = w2.t()
         assert wt.transposed
         with pytest.raises(NotImplementedError, match="transposed weight"):
-            PiperQuantizedAdapter.validate_lora_merge(wt)
+            validate_lora_merge(wt)
         with pytest.raises(NotImplementedError, match="transposed weight"):
-            PiperQuantizedAdapter.validate_dense_merge(wt)
+            validate_dense_merge(wt)
 
     def test_preflight_rejects_non_scalar_per_tensor_scale_atomically(self) -> None:
         base: Any = _make_piper_nvfp4(rows=16, cols=64, is_swizzled_scales=False)[0]
@@ -298,12 +310,15 @@ class TestPiperNvfp4Adapter:
             per_tensor_scale=None if base.per_tensor_scale is None else base.per_tensor_scale.clone(),
             is_swizzled_scales=False,
         )
-        assert PiperQuantizedAdapter.matches(flat_weight)
-        PiperQuantizedAdapter.validate_lora_merge(flat_weight)
-        PiperQuantizedAdapter.validate_dense_merge(flat_weight)
+        assert isinstance(
+            capture_host_param(nn.Parameter(flat_weight, requires_grad=False), repoint_plain=False),
+            QuantizedCheckpointTensor,
+        )
+        validate_lora_merge(flat_weight)
+        validate_dense_merge(flat_weight)
         delta = torch.randn(16, 64, dtype=base.dtype) * 0.05
-        PiperQuantizedAdapter.merge_dense_(base, delta, 1.0)
-        PiperQuantizedAdapter.merge_dense_(flat_weight, delta, 1.0)
+        merge_dense_(base, delta, 1.0)
+        merge_dense_(flat_weight, delta, 1.0)
         torch.testing.assert_close(flat_weight.dequantize(), base.dequantize(), rtol=0, atol=0)
 
         w3 = piper_cls.from_hp(
@@ -350,7 +365,7 @@ class TestPiperNvfp4Adapter:
 
         def run() -> tuple[torch.Tensor, torch.Tensor]:
             piper_w, _ = _make_piper_nvfp4(dense=dense)
-            PiperQuantizedAdapter.merge_lora_(piper_w, b, a, 0.125, rounding_seed=456)
+            merge_lora_(piper_w, b, a, 0.125, rounding_seed=456)
             return piper_w.qdata.clone(), piper_w.scale.clone()
 
         first = run()
@@ -358,41 +373,11 @@ class TestPiperNvfp4Adapter:
         assert torch.equal(first[0], replay[0])
         assert torch.equal(first[1].view(torch.uint8), replay[1].view(torch.uint8))
 
-    def test_3d_per_expert_swizzled_projection_roundtrip(self) -> None:
-        piper_cls = _piper_cls()
-        torch.manual_seed(11)
-        w3 = piper_cls.from_hp(
-            torch.randn(4, 192, 80, dtype=torch.bfloat16),
-            per_tensor_scale=torch.tensor([0.2, 0.4, 0.6, 0.8], dtype=torch.float32).view(4, 1, 1),
-            is_swizzled_scales=True,
-        )
-        host = PiperQuantizedAdapter.capture_host(w3)
-        proj, _ = PiperQuantizedAdapter.project_shard(
-            host, offsets=(2, 128, 64), local_shape=(2, 64, 16)
-        )
-        assert proj.target_shapes is not None
-        assert tuple(proj.storage[2].shape) == (2, 1, 1)  # type: ignore[union-attr]
-        slots = tuple(
-            None
-            if tensor is None
-            else (
-                tensor.contiguous()
-                if shape is None
-                else tensor.contiguous().view(shape)
-            )
-            for tensor, shape in zip(proj.storage, proj.target_shapes, strict=True)
-        )
-        rebuilt = PiperQuantizedAdapter._reconstruct(slots, proj.meta)
-        ref = w3.dequantize()[2:4, 128:192, 64:80]
-        torch.testing.assert_close(rebuilt.dequantize(), ref, rtol=0, atol=0)
-
     def test_advertises_expected_capabilities(self) -> None:
         source, _ = _make_piper_nvfp4()
-        adapter = select_adapter(source)
 
-        assert isinstance(adapter, PiperQuantizedAdapter)
-        adapter.validate_lora_merge(source)
-        adapter.validate_dense_merge(source)
+        validate_lora_merge(source)
+        validate_dense_merge(source)
 
     @SM120
     def test_model_offloader_cuda_forward_preserves_piper_nvfp4(self) -> None:

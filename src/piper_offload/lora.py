@@ -7,22 +7,32 @@ this module owns the complete low-rank update family beneath it.
 import math
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Any, Self
+from typing import Self
 
 import torch
 from torch import nn
 
-from .file_tensor import FileBackedTensor, narrow_file_tensor_contiguous
-from .host_param import HostParam
-from .pin_manager import HostSource
-from .seeding import derive_seed
-from .tensor_adapter_registry import param_representation, select_adapter
-from .tensor_adapters import (
-    RegularAdapter,
-    TensorAdapter,
-    adapter_name,
-    transfer_,
+from ._host_weights import (
+    HostWeight,
+    capture_host_tensor,
+    is_meta_weight,
+    merge_lora_,
+    param_representation,
+    tensor_compute_dtype,
+    tensor_logical_shape,
+    validate_broadcast_merge,
+    validate_lora_merge,
+    validation_representation,
 )
+from ._host_weights import (
+    compute_dtype as weight_compute_dtype,
+)
+from ._host_weights import (
+    logical_shape as weight_logical_shape,
+)
+from .file_tensor import FileBackedTensor
+from .pin_manager import HostSource, transfer_
+from .seeding import derive_seed
 
 type _FactorSource = torch.Tensor | FileBackedTensor
 
@@ -36,7 +46,8 @@ def _validate_factor_source(
     name: str,
     source: object,
     *,
-    dtype: torch.dtype | None,
+    dtype: torch.dtype | None = None,
+    require_cpu: bool = False,
 ) -> _FactorSource:
     """Validate one LoRA A/B entry (plain tensor or :class:`FileBackedTensor`) without disk I/O."""
     if isinstance(source, FileBackedTensor):
@@ -59,8 +70,20 @@ def _validate_factor_source(
             raise ValueError(f"{name} must be frozen (requires_grad=False).")
         if source.is_meta:
             raise ValueError(f"{name} must own physical values, not meta storage.")
+        if require_cpu and source.device.type != "cpu":
+            raise ValueError(f"{name} must reside on CPU; got {source.device}.")
+        if require_cpu and source.is_pinned():
+            raise ValueError(
+                f"{name} must use pageable CPU storage, not pinned memory; "
+                "use LoRAFactor.from_tensors() to copy into pageable host storage."
+            )
         if source.layout is not torch.strided:
             raise ValueError(f"{name} must have strided layout; got {source.layout}.")
+        if require_cpu and not source.is_contiguous():
+            raise ValueError(
+                f"{name} must be contiguous; "
+                "use LoRAFactor.from_tensors() to capture a contiguous host copy."
+            )
         if not source.is_floating_point():
             raise ValueError(
                 f"LoRA factors must be floating-point; got {name}.dtype={source.dtype}."
@@ -75,11 +98,12 @@ def _validate_factor_pair(
     a: object,
     b: object,
     *,
-    dtype: torch.dtype | None,
+    dtype: torch.dtype | None = None,
+    require_cpu: bool = False,
 ) -> tuple[_FactorSource, _FactorSource]:
     """Validate one A/B entry pair and its shared rank without disk I/O."""
-    a_source = _validate_factor_source("LoRA A", a, dtype=dtype)
-    b_source = _validate_factor_source("LoRA B", b, dtype=dtype)
+    a_source = _validate_factor_source("LoRA A", a, dtype=dtype, require_cpu=require_cpu)
+    b_source = _validate_factor_source("LoRA B", b, dtype=dtype, require_cpu=require_cpu)
     shape_a = tuple(a_source.shape)
     shape_b = tuple(b_source.shape)
     if len(shape_a) != 2 or len(shape_b) != 2 or shape_a[0] != shape_b[1]:
@@ -91,58 +115,6 @@ def _validate_factor_pair(
     return a_source, b_source
 
 
-def _validate_factor_hosts(a: HostParam, b: HostParam) -> None:
-    """Validate captured :class:`HostParam` factor pair invariants without disk I/O."""
-    for name, host in (("LoRA A", a), ("LoRA B", b)):
-        if not isinstance(host, HostParam):
-            raise ValueError(f"{name} must be a HostParam; got {type(host).__name__}.")
-        if host.is_meta:
-            raise ValueError(f"{name} must own physical values, not meta storage.")
-        if host.is_file_backed:
-            if not isinstance(host.adapter, RegularAdapter):
-                raise ValueError(
-                    f"{name} must be a plain torch.Tensor or RegularAdapter FileBackedTensor; "
-                    f"got {adapter_name(host.adapter)}."
-                )
-        elif not isinstance(host.adapter, RegularAdapter):
-            rep = param_representation(host.make_cpu_param())
-            if type(rep) is not torch.Tensor or rep.device.type != "cpu":
-                raise ValueError(
-                    f"{name} must be a plain torch.Tensor; "
-                    f"got {type(rep).__name__} on {rep.device}."
-                )
-            if rep.layout is not torch.strided:
-                raise ValueError(f"{name} must have strided layout; got {rep.layout}.")
-    if not a.compute_dtype.is_floating_point or not b.compute_dtype.is_floating_point:
-        raise ValueError(
-            f"LoRA factors must be floating-point; got A.dtype={a.compute_dtype}, "
-            f"B.dtype={b.compute_dtype}."
-        )
-    if len(a.shape) != 2 or len(b.shape) != 2 or a.shape[0] != b.shape[1]:
-        raise ValueError(
-            f"LoRA factor shape mismatch: A.shape={tuple(a.shape)}, "
-            f"B.shape={tuple(b.shape)}. Expected A=(rank, in_dim), "
-            "B=(out_dim, rank) with A.shape[0] == B.shape[1]."
-        )
-
-
-def _plain_host_source(host: HostParam) -> _FactorSource:
-    """Return the underlying plain CPU tensor or :class:`FileBackedTensor`."""
-    if isinstance(host.adapter, RegularAdapter):
-        return RegularAdapter.host_data(host.host_state)
-    if host.is_file_backed:
-        raise TypeError(
-            f"Expected RegularAdapter host backing; got {adapter_name(host.adapter)}."
-        )
-    source = param_representation(host.make_cpu_param())
-    if type(source) is not torch.Tensor or source.device.type != "cpu":
-        raise TypeError(
-            f"Expected plain CPU torch.Tensor host backing; "
-            f"got {type(source).__name__} on {source.device}."
-        )
-    return source
-
-
 def _validate_factor_scaling(scaling: float) -> None:
     if isinstance(scaling, bool) or not math.isfinite(scaling):
         raise ValueError(f"LoRA scaling must be finite; got {scaling}.")
@@ -152,16 +124,12 @@ def _capture_plain_source(
     source: _FactorSource,
     *,
     dtype: torch.dtype | None,
-) -> HostParam:
-    """Capture a validated plain tensor or :class:`FileBackedTensor` additive-update entry.
-
-    ``dtype`` casts an in-memory tensor; a ``FileBackedTensor`` is captured
-    handle-free and must already match it.
-    """
+) -> _FactorSource:
+    """Capture a validated plain tensor or :class:`FileBackedTensor` additive-update entry."""
     if isinstance(source, FileBackedTensor):
-        return HostParam.capture(source)
+        return source
     tensor = source if dtype is None or source.dtype is dtype else source.to(dtype=dtype)
-    return HostParam(nn.Parameter(tensor, requires_grad=False))
+    return capture_host_tensor(tensor, memory_format=torch.contiguous_format)
 
 
 @dataclass(slots=True, frozen=True)
@@ -169,34 +137,25 @@ class LoRAFactor:
     """A LoRA's host-backed tensors for one target weight.
 
     ``a`` is the ``(rank, in_dim)`` down-projection and ``b`` the
-    ``(out_dim, rank)`` up-projection, each held as a :class:`HostParam`.
-    :meth:`from_tensors` validates the pair before capture. Direct construction
-    enforces the same invariant. Matching against a concrete target shape
-    happens when the target is known.
-
-    Merge targets accept a product that broadcasts to their logical shape
-    when their tensor adapter supports it.
-
-    Two scalars meet here and they are not the same thing. ``scale`` is
-    *intrinsic*: the checkpoint's own ``alpha / rank`` magnitude, a property of
-    these tensors. Strength is *extrinsic*, supplied when the adapter is bound
-    to a target. Carrying ``scale`` here rather than folding it into the
-    tensors keeps a disk-backed :class:`~piper_offload.FileBackedTensor` factor
-    handle-free and streamable through :class:`PinManager`; folding is host
-    arithmetic that would eagerly materialize the weights into RAM.
-
-    :meth:`scaled` binds the extrinsic strength without discarding the host
-    representation, so the merge path can stage factors onto the target device.
+    ``(out_dim, rank)`` up-projection, each held directly as a frozen CPU
+    ``torch.Tensor`` or handle-free :class:`FileBackedTensor`.
+    :meth:`from_tensors` validates and captures the pair. Direct construction
+    enforces the same invariants.
     """
 
-    a: HostParam
-    b: HostParam
+    a: _FactorSource
+    b: _FactorSource
     scaling: float = 1.0
 
     def __post_init__(self) -> None:
         """Keep direct construction subject to the same data invariants without disk I/O."""
         _validate_factor_scaling(self.scaling)
-        _validate_factor_hosts(self.a, self.b)
+        for name, src in (("LoRA A", self.a), ("LoRA B", self.b)):
+            if not isinstance(src, (torch.Tensor, FileBackedTensor)):
+                raise ValueError(
+                    f"{name} must be a torch.Tensor or FileBackedTensor; got {type(src).__name__}."
+                )
+        _validate_factor_pair(self.a, self.b, require_cpu=True)
 
     @classmethod
     def from_tensors(
@@ -210,7 +169,9 @@ class LoRAFactor:
         """Capture dense RAM or file-backed factors with intrinsic scaling of ``alpha / rank`` when supplied."""
         for name, source in (("LoRA A", a), ("LoRA B", b)):
             if not isinstance(source, (torch.Tensor, FileBackedTensor)):
-                raise ValueError(f"{name} must be a torch.Tensor or FileBackedTensor; got {type(source).__name__}.")
+                raise ValueError(
+                    f"{name} must be a torch.Tensor or FileBackedTensor; got {type(source).__name__}."
+                )
         if dtype is not None and not dtype.is_floating_point:
             raise ValueError(f"LoRA dtype must be floating-point; got {dtype}.")
         if alpha is not None:
@@ -228,7 +189,7 @@ class LoRAFactor:
     @property
     def cache_bytes(self) -> int:
         """Host-backing bytes held by this target's adapter tensors."""
-        return self.a.cache_bytes + self.b.cache_bytes
+        return self.a.nbytes + self.b.nbytes
 
     def scaled(self, strength: float) -> ScaledLoRAFactor:
         """Bind this pair to ``strength``, composing it with the factor's intrinsic scaling."""
@@ -239,19 +200,7 @@ class LoRAFactor:
 
 @dataclass(slots=True, frozen=True)
 class ScaledLoRAFactor:
-    """Host-backed LoRA tensors bound to an application ``strength``.
-
-    The application-side carrier used by parameter updates. Keeping
-    :class:`HostParam` retains the host storage backing and cache accounting
-    across repeated loads. The contribution to the base weight is
-    ``coefficient * (b @ a)``.
-
-    One scalar, not two: :attr:`coefficient` is the caller's strength already
-    composed with the factor's intrinsic scaling, so no application path has to
-    remember to combine them. Build it through :meth:`LoRAFactor.scaled`,
-    which does that composition, or :meth:`from_tensors` to construct one
-    directly from source tensors.
-    """
+    """Host-backed LoRA tensors bound to an application ``strength``."""
 
     factor: LoRAFactor
     coefficient: float
@@ -267,48 +216,33 @@ class ScaledLoRAFactor:
         b: torch.Tensor | FileBackedTensor,
         strength: float,
     ) -> Self:
-        """Capture unbound adapter tensors and bind them to ``strength``.
-
-        These factors declare no alpha, so their scale is neutral and the
-        composed coefficient is ``strength`` itself.
-        """
+        """Capture unbound adapter tensors and bind them to ``strength``."""
         return cls(LoRAFactor.from_tensors(a, b), strength)
 
     @property
-    def a(self) -> HostParam:
+    def a(self) -> _FactorSource:
         return self.factor.a
 
     @property
-    def b(self) -> HostParam:
+    def b(self) -> _FactorSource:
         return self.factor.b
 
     @property
     def rank(self) -> int:
-        return self.a.shape[0]
+        return int(self.a.shape[0])
 
     @property
     def in_dim(self) -> int:
-        return self.a.shape[1]
+        return int(self.a.shape[1])
 
     @property
     def out_dim(self) -> int:
-        return self.b.shape[0]
+        return int(self.b.shape[0])
 
     @property
     def produced_shape(self) -> tuple[int, int]:
         """Shape of ``b @ a`` before any target-side broadcasting."""
-        return (self.b.shape[0], self.a.shape[1])
-
-
-@dataclass(slots=True, frozen=True)
-class _MaterializedWeightFactor:
-    """One scaled weight factor exposed as plain host or contiguous :class:`FileBackedTensor` sources."""
-
-    coefficient: float
-    a: _FactorSource
-    b: _FactorSource
-    a_shape: tuple[int, int]
-    b_shape: tuple[int, int]
+        return (int(self.b.shape[0]), int(self.a.shape[1]))
 
 
 def _copy_host_to_gpu(dst: torch.Tensor, src: _FactorSource) -> None:
@@ -323,191 +257,51 @@ def _copy_host_to_gpu(dst: torch.Tensor, src: _FactorSource) -> None:
 def _stage(
     tensor: _FactorSource,
     *,
-    target_shape: tuple[int, int],
     device: torch.device,
     dtype: torch.dtype,
 ) -> torch.Tensor:
     """A contiguous ``dtype`` copy of a host source on ``device``, read from its pinned copy if any."""
-    staged = torch.empty(target_shape, dtype=dtype, device=device)
-    _copy_host_to_gpu(staged, tensor)
+    staged = torch.empty(tensor.shape, dtype=dtype, device=device)
+    transfer_(staged, tensor, non_blocking=True)
     return staged
 
 
-def _materialize_weight_factors(
-    factors: Sequence[ScaledLoRAFactor],
-) -> list[_MaterializedWeightFactor]:
-    """Expose scaled factors as plain host tensors or :class:`FileBackedTensor`s."""
-    materialized: list[_MaterializedWeightFactor] = []
-    for factor in factors:
-        a = _plain_host_source(factor.a)
-        b = _plain_host_source(factor.b)
-        materialized.append(
-            _MaterializedWeightFactor(
-                coefficient=factor.coefficient,
-                a=a,
-                b=b,
-                a_shape=(int(a.shape[0]), int(a.shape[1])),
-                b_shape=(int(b.shape[0]), int(b.shape[1])),
-            )
-        )
-    return materialized
-
-
-def _localize_factor_a(
-    src: _FactorSource,
-    in_offset: int,
-    in_size: int,
-) -> tuple[_FactorSource, tuple[int, int]]:
-    rank = int(src.shape[0])
-    if isinstance(src, torch.Tensor):
-        local = src.expand(-1, in_size) if src.shape[1] == 1 else src.narrow(1, in_offset, in_size)
-        return local, (rank, in_size)
-    if rank == 0:
-        return FileBackedTensor(src.file, src.offset, src.dtype, (0, in_size)), (0, in_size)
-    if src.shape[1] == 1:
-        if in_size == 0:
-            return FileBackedTensor(src.file, src.offset, src.dtype, (rank, 0)), (rank, 0)
-        return src, (rank, in_size)
-    if rank > 1 and (in_offset != 0 or in_size != src.shape[1]):
-        raise NotImplementedError(
-            "Non-contiguous FileBackedTensor LoRA factor localization (Shard(1) with rank > 1) is not yet supported."
-        )
-    localized = narrow_file_tensor_contiguous(
-        src,
-        offsets=(0, in_offset),
-        local_shape=(rank, in_size),
-    )
-    if localized is None:
-        raise NotImplementedError(
-            "Non-contiguous FileBackedTensor LoRA factor localization (Shard(1) with rank > 1) is not yet supported."
-        )
-    return localized, (rank, in_size)
-
-
-def _localize_factor_b(
-    src: _FactorSource,
-    out_offset: int,
-    out_size: int,
-) -> tuple[_FactorSource, tuple[int, int]]:
-    rank = int(src.shape[1])
-    if isinstance(src, torch.Tensor):
-        local = src.expand(out_size, -1) if src.shape[0] == 1 else src.narrow(0, out_offset, out_size)
-        return local, (out_size, rank)
-    if rank == 0:
-        return FileBackedTensor(src.file, src.offset, src.dtype, (out_size, 0)), (out_size, 0)
-    if src.shape[0] == 1:
-        if out_size == 0:
-            return FileBackedTensor(src.file, src.offset, src.dtype, (0, rank)), (0, rank)
-        return src, (out_size, rank)
-    localized = narrow_file_tensor_contiguous(
-        src,
-        offsets=(out_offset, 0),
-        local_shape=(out_size, rank),
-    )
-    if localized is None:
-        raise NotImplementedError(
-            "Non-contiguous FileBackedTensor LoRA factor localization is not yet supported."
-        )
-    return localized, (out_size, rank)
-
-
-def _localize_materialized_weight_factors(
-    factors: Sequence[_MaterializedWeightFactor],
-    *,
-    out_range: tuple[int, int],
-    in_range: tuple[int, int],
-) -> list[_MaterializedWeightFactor]:
-    """Slice factors to a local region, retaining broadcast singleton axes."""
-    out_offset, out_size = out_range
-    in_offset, in_size = in_range
-    localized: list[_MaterializedWeightFactor] = []
-    for factor in factors:
-        local_a, a_shape = _localize_factor_a(factor.a, in_offset, in_size)
-        local_b, b_shape = _localize_factor_b(factor.b, out_offset, out_size)
-        localized.append(
-            _MaterializedWeightFactor(
-                coefficient=factor.coefficient,
-                a=local_a,
-                b=local_b,
-                a_shape=a_shape,
-                b_shape=b_shape,
-            )
-        )
-    return localized
-
-
-def _pack_materialized_weight_factors(
+def _pack_weight_factors(
     data: torch.Tensor,
-    factors: Sequence[_MaterializedWeightFactor],
+    factors: Sequence[ScaledLoRAFactor],
     *,
     compute_dtype: torch.dtype,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Pack LoRAs at their common matrix shape, without repeating stacked heads.
-
-    Host sources copy directly into their destination slices through transfer_;
-    singleton expansion happens during staging. Factors pack across the rank
-    dimension in the target's compute dtype. Each coefficient scales only its
-    staged A slice, so the combined merge uses ``alpha=1``. The packed buffers
-    die after the merge.
-    """
-    rows, cols = torch.broadcast_shapes(*[
-        (factor.b_shape[0], factor.a_shape[1]) for factor in factors
-    ])
-    total_rank = sum(factor.a_shape[0] for factor in factors)
-    a_packed = torch.empty(
-        (total_rank, cols),
-        device=data.device,
-        dtype=compute_dtype,
-    )
-    b_packed = torch.empty(
-        (rows, total_rank),
-        device=data.device,
-        dtype=compute_dtype,
-    )
+    """Pack LoRAs at their common matrix shape, without repeating stacked heads."""
+    rows, cols = torch.broadcast_shapes(*(factor.produced_shape for factor in factors))
+    total_rank = sum(factor.rank for factor in factors)
+    a_packed = torch.empty((total_rank, cols), device=data.device, dtype=compute_dtype)
+    b_packed = torch.empty((rows, total_rank), device=data.device, dtype=compute_dtype)
 
     rank_offset = 0
     for factor in factors:
-        next_offset = rank_offset + factor.a_shape[0]
+        next_offset = rank_offset + factor.rank
         a_slice = a_packed[rank_offset:next_offset]
         b_slice = b_packed[:, rank_offset:next_offset]
         _copy_host_to_gpu(a_slice, factor.a)
         _copy_host_to_gpu(b_slice, factor.b)
         if factor.coefficient != 1.0:
-            # Scaling the contiguous A slice keeps B's strided destination
-            # copy as the only non-contiguous operation for each factor.
             a_slice.mul_(factor.coefficient)
         rank_offset = next_offset
 
     return a_packed, b_packed
 
 
-@dataclass(slots=True, frozen=True)
-class _LoRAWeightPlan:
-    """Validated, device-independent inputs for repeated weight merges."""
-
-    adapter: TensorAdapter[Any, Any]
-    factors: tuple[_MaterializedWeightFactor, ...]
-    compute_dtype: torch.dtype
-
-
 class LoRATransform:
-    """Apply low-rank factors to one weight.
-
-    Holds references to Adapter-owned host tensors — no cloning or capture
-    happens here. Multiple ordinary factors are packed into transient buffers
-    and applied as one update with ``beta * weight`` before terminal encoding.
-    ``beta`` must be finite and defaults to preserving the starting weight.
-    Validation builds a reusable execution plan,
-    keeping validation-only work out of repeated offload copy hooks.
-    """
+    """Apply low-rank factors to one weight."""
 
     __slots__ = (
         "_beta",
+        "_compute_dtype",
         "_factors",
         "_merge_index",
         "_stochastic_rounding",
         "_target_key",
-        "_weight_plan",
     )
 
     def __init__(
@@ -529,7 +323,7 @@ class LoRATransform:
         self._stochastic_rounding = stochastic_rounding
         self._target_key = target_key
         self._merge_index = 0
-        self._weight_plan: _LoRAWeightPlan | None = None
+        self._compute_dtype: torch.dtype | None = None
 
     def _rounding_seed(self) -> int | None:
         if not self._stochastic_rounding:
@@ -538,86 +332,65 @@ class LoRATransform:
 
     def validate_parameter(self, param: nn.Parameter) -> None:
         """Validate ``param`` and prepare subsequent applications."""
-        self._weight_plan = None
-        self._weight_plan = self._build_weight_plan(param)
-
-    def validate_host_param(self, host: HostParam) -> None:
-        """Validate bound :class:`HostParam` state without reading file backing."""
-        self._weight_plan = None
-        self._weight_plan = self._build_weight_plan_from_host(host)
-
-    def _build_weight_plan_from_host(self, host: HostParam) -> _LoRAWeightPlan:
-        """Validate bound :class:`HostParam` metadata/structure and return its reusable plan."""
-        if host.is_meta:
-            raise ValueError(
-                "Meta parameters can be populated only by parameter values; low-rank A/B factors are unsupported."
-            )
-        representation = host.validation_representation()
-        adapter = select_adapter(representation)
-        compute_dtype = host.compute_dtype
-        if not compute_dtype.is_floating_point:
-            raise ValueError(f"LoRA merge requires a floating-point compute dtype, got {compute_dtype}.")
-        logical_shape = host.logical_shape
-        rounding_seed = self._rounding_seed()
-        _validate_factor_shapes(self._factors, logical_shape)
-        if any(factor.produced_shape != logical_shape for factor in self._factors):
-            adapter.validate_broadcast_merge(representation)
-        factors = self._localize_weight_factors(
-            representation,
-            adapter,
-            _materialize_weight_factors(self._factors),
-        )
-        adapter.validate_lora_merge(representation, rounding_seed=rounding_seed)
-        return _LoRAWeightPlan(
-            adapter,
-            tuple(factors),
-            compute_dtype,
-        )
-
-    def _build_weight_plan(self, param: nn.Parameter) -> _LoRAWeightPlan:
-        """Validate a weight target and return its reusable merge plan."""
+        self._compute_dtype = None
         representation = param_representation(param)
         if representation.is_meta:
             raise ValueError(
                 "Meta parameters can be populated only by parameter values; low-rank A/B factors are unsupported."
             )
-        adapter = _select_lora_merge_adapter(representation)
-        logical_shape = adapter.logical_shape(representation)
-        compute_dtype = adapter.compute_dtype(representation)
-        rounding_seed = self._rounding_seed()
-        _validate_factor_shapes(
-            self._factors,
-            logical_shape,
+        try:
+            logical_shape = tensor_logical_shape(representation)
+        except NotImplementedError as exc:
+            raise ValueError(
+                f"Tensor type {type(representation).__name__} is unsupported. "
+                "Merge requires a supported tensor representation with LoRA merge support."
+            ) from exc
+        self._compute_dtype = self._validate_target(
+            representation,
+            logical_shape=logical_shape,
+            compute_dtype=tensor_compute_dtype(representation),
         )
+
+    def validate_host_param(self, host: HostWeight) -> None:
+        """Validate bound host weight state without reading file backing."""
+        self._compute_dtype = None
+        if is_meta_weight(host):
+            raise ValueError(
+                "Meta parameters can be populated only by parameter values; low-rank A/B factors are unsupported."
+            )
+        self._compute_dtype = self._validate_target(
+            validation_representation(host),
+            logical_shape=weight_logical_shape(host),
+            compute_dtype=weight_compute_dtype(host),
+        )
+
+    def _validate_target(
+        self,
+        representation: torch.Tensor,
+        *,
+        logical_shape: tuple[int, ...],
+        compute_dtype: torch.dtype,
+    ) -> torch.dtype:
+        if not compute_dtype.is_floating_point:
+            raise ValueError(f"LoRA merge requires a floating-point compute dtype, got {compute_dtype}.")
+        _validate_factor_shapes(self._factors, logical_shape)
         if any(factor.produced_shape != logical_shape for factor in self._factors):
-            adapter.validate_broadcast_merge(representation)
-        factors = self._localize_weight_factors(
-            representation,
-            adapter,
-            _materialize_weight_factors(self._factors),
-        )
-        adapter.validate_lora_merge(
-            representation,
-            rounding_seed=rounding_seed,
-        )
-        return _LoRAWeightPlan(
-            adapter,
-            tuple(factors),
-            compute_dtype,
-        )
+            validate_broadcast_merge(representation)
+        validate_lora_merge(representation)
+        return compute_dtype
 
     def apply_parameter(self, param: nn.Parameter) -> None:
         """Apply this transform to a previously validated weight target."""
-        plan = self._weight_plan
-        if plan is None:
+        compute_dtype = self._compute_dtype
+        if compute_dtype is None:
             raise RuntimeError("LoRA weight target must be validated before application.")
         data = param_representation(param)
         b, a, alpha = self._stage_single_or_packed_update(
             data,
-            plan.factors,
-            compute_dtype=plan.compute_dtype,
+            self._factors,
+            compute_dtype=compute_dtype,
         )
-        plan.adapter.merge_lora_(
+        merge_lora_(
             data,
             b,
             a,
@@ -629,65 +402,24 @@ class LoRATransform:
 
     def storage_tensors(self) -> tuple[HostSource, ...]:
         """Return the host sources used to stage all factors."""
-        if self._weight_plan is not None:
-            return tuple(
-                src
-                for factor in self._weight_plan.factors
-                for src in (factor.a, factor.b)
-            )
-        return tuple(
-            tensor
-            for factor in self._factors
-            for backing in (factor.a, factor.b)
-            for tensor in backing.storage_tensors()
-        )
-
-    @staticmethod
-    def _localize_weight_factors(
-        data: torch.Tensor,
-        adapter: TensorAdapter[Any, Any],
-        factors: Sequence[_MaterializedWeightFactor],
-    ) -> list[_MaterializedWeightFactor]:
-        """Slice host-backed factors to an adapter-local merge region."""
-        locality = adapter.merge_local_shape_and_offsets(data)
-        if locality is None:
-            return list(factors)
-
-        local_shape, offsets = locality
-        out_size, in_size = local_shape[-2:]
-        out_offset, in_offset = offsets[-2:]
-        return _localize_materialized_weight_factors(
-            factors,
-            out_range=(out_offset, out_size),
-            in_range=(in_offset, in_size),
-        )
+        return tuple(src for factor in self._factors for src in (factor.a, factor.b))
 
     @staticmethod
     def _stage_single_or_packed_update(
         data: torch.Tensor,
-        factors: Sequence[_MaterializedWeightFactor],
+        factors: Sequence[ScaledLoRAFactor],
         *,
         compute_dtype: torch.dtype,
     ) -> tuple[torch.Tensor, torch.Tensor, float]:
         if len(factors) == 1:
             factor = factors[0]
             return (
-                _stage(
-                    factor.b,
-                    target_shape=factor.b_shape,
-                    device=data.device,
-                    dtype=compute_dtype,
-                ),
-                _stage(
-                    factor.a,
-                    target_shape=factor.a_shape,
-                    device=data.device,
-                    dtype=compute_dtype,
-                ),
+                _stage(factor.b, device=data.device, dtype=compute_dtype),
+                _stage(factor.a, device=data.device, dtype=compute_dtype),
                 factor.coefficient,
             )
 
-        a, b = _pack_materialized_weight_factors(
+        a, b = _pack_weight_factors(
             data,
             factors,
             compute_dtype=compute_dtype,
@@ -699,29 +431,9 @@ def _validate_factor_shapes(
     factors: Sequence[ScaledLoRAFactor],
     target_shape: tuple[int, ...],
 ) -> None:
-    # Per-pair validity (2-D, matching inner rank) is guaranteed by
-    # ScaledLoRAFactor construction; only the match against this concrete
-    # target shape is checked here.
     for factor in factors:
         if torch.broadcast_shapes(factor.produced_shape, target_shape) != target_shape:
             raise ValueError(
                 "LoRA update would expand the target: "
                 f"B@A produces {factor.produced_shape}, target shape is {target_shape}."
             )
-
-
-def _select_lora_merge_adapter(
-    data: torch.Tensor,
-) -> TensorAdapter[Any, Any]:
-    try:
-        adapter = select_adapter(data)
-    except NotImplementedError as exc:
-        raise ValueError(
-            f"Tensor type {type(data).__name__} is unsupported. "
-            "Merge requires a supported tensor representation with LoRA merge support."
-        ) from exc
-
-    compute_dtype = adapter.compute_dtype(data)
-    if not compute_dtype.is_floating_point:
-        raise ValueError(f"LoRA merge requires a floating-point compute dtype, got {compute_dtype}.")
-    return adapter

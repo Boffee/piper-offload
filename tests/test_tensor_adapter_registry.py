@@ -1,4 +1,4 @@
-"""Tests for static tensor-adapter dispatch and package import hygiene."""
+"""Tests for closed host-weight dispatch and package import hygiene."""
 
 import subprocess
 import sys
@@ -6,20 +6,14 @@ from typing import cast
 
 import pytest
 import torch
-from piper_kernels.weights.convrot.int8 import ConvRotInt8Tensor
 from piper_kernels.weights.gguf import GgufTensor
 
 import piper_offload
-from piper_offload.dtensor_adapter import DTensorAdapter
-from piper_offload.piper_quantized_adapter import (
-    PiperQuantizedAdapter,
-    StructuredHost,
-    _PiperQuantizedMeta,
-    _ProjectedStructuredShard,
-    _ProjectedStructuredShardAdapter,
+from piper_offload._host_weights import (
+    requires_activation,
+    target_layout_for_tensor,
+    tensor_id,
 )
-from piper_offload.tensor_adapter_registry import select_adapter, tensor_id
-from piper_offload.tensor_adapters import RegularAdapter
 from tests._gguf_helpers import packed_q4_0
 
 
@@ -46,22 +40,20 @@ def test_package_import_does_not_require_triton() -> None:
     assert completed.returncode == 0, completed.stderr
 
 
-def test_package_import_does_not_require_dtensor() -> None:
+def test_package_import_does_not_require_optional_modules() -> None:
     script = """
 import sys
-# Model a minimal installation without optional distributed modules.
+# Model a minimal installation without optional third-party or distributed modules.
 sys.modules['torchao'] = None
 sys.modules['numpy'] = None
 sys.modules['torch.distributed.tensor'] = None
 import torch
 import piper_offload
-from piper_offload._dtensor import DTENSOR_AVAILABLE
-from piper_offload.host_param import HostParam
+from piper_offload._host_weights import capture_host_param, make_cpu_param
 
-assert not DTENSOR_AVAILABLE
 weight = torch.nn.Parameter(torch.arange(6.0), requires_grad=False)
-host = HostParam(weight)
-assert torch.equal(host.make_cpu_param(), weight)
+host = capture_host_param(weight)
+assert torch.equal(make_cpu_param(host), weight)
 """
     completed = subprocess.run(
         [sys.executable, "-c", script],
@@ -96,46 +88,19 @@ def test_external_adapter_registration_is_not_public() -> None:
 
 def test_static_adapter_dispatch_and_unsupported_rejection() -> None:
     plain = torch.arange(4, dtype=torch.float32)
-    assert isinstance(select_adapter(plain), RegularAdapter)
     assert tensor_id(plain)[0] == "regular"
+    assert target_layout_for_tensor(plain)[0] == "regular"
+    assert not requires_activation(plain)
 
     gguf = GgufTensor.from_quantized(packed_q4_0(8, 64), quant_type=2)
-    assert isinstance(select_adapter(gguf), PiperQuantizedAdapter)
-    assert tensor_id(gguf)[0] == PiperQuantizedAdapter._TAG
+    assert tensor_id(gguf)[0] == "piper-kernels-quantized"
+    assert requires_activation(gguf)
 
-    proj = _ProjectedStructuredShard(
-        StructuredHost(
-            storage=(
-                torch.empty((8, 64), dtype=torch.int8),
-                torch.empty((8, 1), dtype=torch.float32),
-            ),
-            meta=_PiperQuantizedMeta(
-                wrapper_type=ConvRotInt8Tensor,
-                storage_names=("qdata", "scale"),
-                metadata=(("dtype", torch.bfloat16), ("group_size", 64)),
-                active_type=ConvRotInt8Tensor,
-            ),
-            logical_shape=(8, 64),
-            target_shapes=((8, 64), (8, 1)),
-        ),
-        torch.empty((8, 64), dtype=torch.bfloat16, device="meta"),
-        ("proj",),
-    )
-    assert isinstance(select_adapter(proj), _ProjectedStructuredShardAdapter)
-
+    ext = _external_tensor()
     with pytest.raises(NotImplementedError, match="Unsupported tensor type"):
-        select_adapter(_external_tensor())
-
-
-def test_dtensor_outer_wrapper_precedes_inner_adapters(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(
-        DTensorAdapter,
-        "matches",
-        classmethod(lambda _cls, _tensor: True),
-    )
-    assert isinstance(select_adapter(torch.zeros(1)), DTensorAdapter)
+        tensor_id(ext)
+    with pytest.raises(NotImplementedError, match="Unsupported tensor type"):
+        target_layout_for_tensor(ext)
 
 
 def test_removed_torchao_formats_are_not_matched() -> None:
@@ -168,4 +133,6 @@ def test_removed_torchao_formats_are_not_matched() -> None:
     ]
     for sample in samples:
         with pytest.raises(NotImplementedError, match="Unsupported tensor type"):
-            select_adapter(sample)
+            tensor_id(sample)
+        with pytest.raises(NotImplementedError, match="Unsupported tensor type"):
+            target_layout_for_tensor(sample)
