@@ -28,7 +28,7 @@ from ._host_region import (
     _validate_int,
 )
 from ._host_registration import HostRegistrationBackend, HostRegistrationError, RuntimeHostRegistration
-from .file_tensor import FileRef, FileSlice
+from .file_tensor import FileRef, _FileSlice
 
 DEFAULT_BOUNCE_SLOT_BYTES = 4 * 1024 * 1024
 DEFAULT_BOUNCE_SLOTS = 4
@@ -532,7 +532,7 @@ class PinnedBounceRing:
 
     @staticmethod
     def _build_file_chunks(
-        source: FileSlice,
+        source: _FileSlice,
         view_offset_bytes: int,
         nbytes: int,
         max_slot_bytes: int,
@@ -573,7 +573,7 @@ class PinnedBounceRing:
     def _validate_stream_request(
         self,
         destination: torch.Tensor,
-        source: FileSlice,
+        source: _FileSlice,
         stream: torch.cuda.Stream | None,
         view_offset_bytes: int,
         view_nbytes: int | None,
@@ -599,7 +599,7 @@ class PinnedBounceRing:
         if nbytes < 0 or view_offset_bytes + nbytes > source.length:
             raise ValueError(
                 f"Requested byte span [{view_offset_bytes}, {view_offset_bytes + nbytes}) exceeds "
-                f"FileSlice length {source.length}."
+                f"_FileSlice length {source.length}."
             )
         if nbytes != destination.nbytes:
             raise ValueError(
@@ -683,7 +683,7 @@ class PinnedBounceRing:
         self,
         chunks: list[tuple[int, int, AlignedSpan]],
         dst_u8: torch.Tensor,
-        source: FileSlice,
+        source: _FileSlice,
         reader: DirectFileReader,
         device: torch.device,
         target_stream: torch.cuda.Stream,
@@ -743,7 +743,7 @@ class PinnedBounceRing:
         self,
         chunks: list[tuple[int, int, AlignedSpan]],
         dst_u8: torch.Tensor,
-        source: FileSlice,
+        source: _FileSlice,
         reader: DirectFileReader,
         device: torch.device,
         target_stream: torch.cuda.Stream,
@@ -772,7 +772,7 @@ class PinnedBounceRing:
     def stream_file_slice_to_device(
         self,
         destination: torch.Tensor,
-        source: FileSlice,
+        source: _FileSlice,
         *,
         reader: DirectFileReader,
         stream: torch.cuda.Stream | None = None,

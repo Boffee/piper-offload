@@ -812,7 +812,7 @@ def optional_tensor_id(t: torch.Tensor | FileTensor | None) -> tuple[object, ...
     if isinstance(t, FileTensor):
         if t.nbytes == 0:
             return ("file-empty", id(t), t.dtype, t.shape)
-        return ("file", t.file_ref, t.slice.offset, t.slice.length, t.dtype, t.shape)
+        return ("file", t.file, t.offset, t.nbytes, t.dtype, t.shape)
     return _physical_tensor_id(t)
 
 

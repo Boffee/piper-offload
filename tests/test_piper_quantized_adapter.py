@@ -957,7 +957,7 @@ class TestConvRotTrellisDTensorProjection:
             )
             assert isinstance(s0_bits, FileTensor)
             assert s0_bits.file_ref == host_bits.file_ref
-            assert s0_bits.slice.offset == host_bits.slice.offset + expected_range.offset
+            assert s0_bits.offset == host_bits.offset + expected_range.offset
             assert s0_bits.nbytes == expected_range.length
             torch.testing.assert_close(
                 cast(ConvRotTrellisTensor, PiperQuantizedAdapter.materialize_cpu_param(s0).data).dequantize(),

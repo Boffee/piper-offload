@@ -35,7 +35,7 @@ from piper_offload import (
 )
 from piper_offload._direct_io import DirectFileReader
 from piper_offload.dual_arena import HighSlotLayout
-from piper_offload.file_tensor import FileRef, FileSlice, FileTensor
+from piper_offload.file_tensor import FileRef, FileTensor
 from piper_offload.stream_lease import StreamLease
 
 CUDA = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
@@ -1546,7 +1546,7 @@ def _write_file_tensor_experts(
         ref = FileRef.from_fd(path, f.fileno())
     return [
         {
-            name: FileTensor(FileSlice(ref, off, nbytes), dtype, shape)
+            name: FileTensor(ref, off, dtype, shape)
             for name, (off, nbytes, dtype, shape) in spec.items()
         }
         for spec in layout
@@ -1603,7 +1603,7 @@ def test_file_tensor_expert_slab_pool_validation_without_disk_reads(
             pool.register_group(
                 "bad_dtype",
                 [{
-                    "up": FileTensor(FileSlice(ref, 0, 64), torch.int8, (64,)),
+                    "up": FileTensor(ref, 0, torch.int8, (64,)),
                     "down": ft_experts[0]["down"],
                     "scale": ft_experts[0]["scale"],
                 }],
@@ -1612,7 +1612,7 @@ def test_file_tensor_expert_slab_pool_validation_without_disk_reads(
             pool.register_group(
                 "empty_arena",
                 [{
-                    "up": FileTensor(FileSlice(ref, 0, 0), torch.uint8, (0,)),
+                    "up": FileTensor(ref, 0, torch.uint8, (0,)),
                     "down": ft_experts[0]["down"],
                     "scale": ft_experts[0]["scale"],
                 }],
@@ -1621,7 +1621,7 @@ def test_file_tensor_expert_slab_pool_validation_without_disk_reads(
             pool.register_group(
                 "oversized_arena",
                 [{
-                    "up": FileTensor(FileSlice(ref, 0, 257), torch.uint8, (257,)),
+                    "up": FileTensor(ref, 0, torch.uint8, (257,)),
                     "down": ft_experts[0]["down"],
                     "scale": ft_experts[0]["scale"],
                 }],
@@ -1632,7 +1632,7 @@ def test_file_tensor_expert_slab_pool_validation_without_disk_reads(
                 [{
                     "up": ft_experts[0]["up"],
                     "down": ft_experts[0]["down"],
-                    "scale": FileTensor(FileSlice(ref, 0, 8), torch.float32, (2,)),
+                    "scale": FileTensor(ref, 0, torch.float32, (2,)),
                 }],
             )
         assert read_spans == []
@@ -1665,9 +1665,9 @@ def test_file_tensor_expert_slab_pool_cpu_lazy_reads(
             with pool.waves("ft_moe", [0]) as waves:
                 _assert_wave_contents(next(waves), expected)
             assert read_spans == [
-                (ft_experts[0]["up"].slice.offset, 192),
-                (ft_experts[0]["down"].slice.offset, 96),
-                (ft_experts[0]["scale"].slice.offset, 16),
+                (ft_experts[0]["up"].offset, 192),
+                (ft_experts[0]["down"].offset, 96),
+                (ft_experts[0]["scale"].offset, 16),
             ]
 
             # Warm cache hit performs zero disk reads; cold miss on expert 2 reads only expert 2.
@@ -1681,9 +1681,9 @@ def test_file_tensor_expert_slab_pool_cpu_lazy_reads(
             with pool.waves("ft_moe", [2]) as waves:
                 _assert_wave_contents(next(waves), expected)
             assert read_spans == [
-                (ft_experts[2]["up"].slice.offset, 128),
-                (ft_experts[2]["down"].slice.offset, 64),
-                (ft_experts[2]["scale"].slice.offset, 16),
+                (ft_experts[2]["up"].offset, 128),
+                (ft_experts[2]["down"].offset, 64),
+                (ft_experts[2]["scale"].offset, 16),
             ]
 
             # Mixed group (FileTensor arena + plain CPU torch.Tensor side) works cleanly.
@@ -1696,8 +1696,8 @@ def test_file_tensor_expert_slab_pool_cpu_lazy_reads(
             with pool.waves("mixed", [0]) as waves:
                 _assert_wave_contents(next(waves), [expected[1]])
             assert read_spans == [
-                (ft_experts[1]["up"].slice.offset, 256),
-                (ft_experts[1]["down"].slice.offset, 128),
+                (ft_experts[1]["up"].offset, 256),
+                (ft_experts[1]["down"].offset, 128),
             ]
     finally:
         pm.clear()
@@ -1738,9 +1738,9 @@ def test_cuda_file_tensor_expert_slab_pool_bypass_and_decode(
                     _gather_wave_to_gpu(next(waves), out_scale, out_up)
             assert pin_mgr.stats.registrations == 0
             assert disk_reads == [
-                (ft_experts[0]["up"].slice.offset, 200),
-                (ft_experts[0]["down"].slice.offset, 96),
-                (ft_experts[0]["scale"].slice.offset, 16),
+                (ft_experts[0]["up"].offset, 200),
+                (ft_experts[0]["down"].offset, 96),
+                (ft_experts[0]["scale"].offset, 16),
             ]
 
             # bypass=False: pins expert 1 into Tier 2a via DirectFileReader and stages onto CUDA.
@@ -1749,9 +1749,9 @@ def test_cuda_file_tensor_expert_slab_pool_bypass_and_decode(
                 _gather_wave_to_gpu(next(waves), out_scale, out_up)
             assert pin_mgr.stats.registrations == 3
             assert sorted(disk_reads) == sorted([
-                (ft_experts[1]["up"].slice.offset, 256),
-                (ft_experts[1]["down"].slice.offset, 128),
-                (ft_experts[1]["scale"].slice.offset, 16),
+                (ft_experts[1]["up"].offset, 256),
+                (ft_experts[1]["down"].offset, 128),
+                (ft_experts[1]["scale"].offset, 16),
             ])
 
             # Evict expert 1, then reload it from warm Tier 2a with zero disk reads.

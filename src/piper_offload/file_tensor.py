@@ -1,4 +1,4 @@
-"""Handle-free file identity, byte slices, and strictly contiguous file-backed tensors."""
+"""Handle-free file identity and strictly contiguous file-backed tensors."""
 
 from __future__ import annotations
 
@@ -111,8 +111,12 @@ class FileRef:
 
 
 @dataclass(frozen=True, slots=True)
-class FileSlice:
-    """Byte range ``[offset, offset + length)`` in an immutable :class:`FileRef`."""
+class _FileSlice:
+    """Internal byte range ``[offset, offset + length)`` in an immutable :class:`FileRef`.
+
+    Raw byte readers (Direct I/O, bounce staging, and Tier 2a fills) consume
+    spans; callers describe file-backed payloads with :class:`FileTensor`.
+    """
 
     file: FileRef
     offset: int
@@ -120,12 +124,12 @@ class FileSlice:
 
     def __post_init__(self) -> None:
         if not isinstance(self.file, FileRef):
-            raise TypeError(f"FileSlice.file must be a FileRef, got {type(self.file).__name__}.")
-        _validate_int(self.offset, "FileSlice.offset", minimum=0)
-        _validate_int(self.length, "FileSlice.length", minimum=0)
+            raise TypeError(f"_FileSlice.file must be a FileRef, got {type(self.file).__name__}.")
+        _validate_int(self.offset, "_FileSlice.offset", minimum=0)
+        _validate_int(self.length, "_FileSlice.length", minimum=0)
         if self.offset + self.length > self.file.size:
             raise ValueError(
-                f"FileSlice [{self.offset}, {self.offset + self.length}) exceeds "
+                f"_FileSlice [{self.offset}, {self.offset + self.length}) exceeds "
                 f"FileRef size {self.file.size} for {self.file.path}."
             )
 
@@ -252,7 +256,7 @@ def _read_source_buffered(
 
 
 def read_file_slice_buffered(
-    source: FileSlice,
+    source: _FileSlice,
     destination: memoryview,
     *,
     view_offset_bytes: int = 0,
@@ -272,7 +276,7 @@ def read_file_slice_buffered(
     if nbytes < 0 or view_offset_bytes + nbytes > source.length:
         raise ValueError(
             f"Requested byte span [{view_offset_bytes}, {view_offset_bytes + nbytes}) exceeds "
-            f"FileSlice length {source.length}."
+            f"_FileSlice length {source.length}."
         )
     if destination.readonly:
         raise ValueError("Buffered read destination must be writable.")
@@ -297,41 +301,48 @@ def read_file_slice_buffered(
 
 @dataclass(frozen=True, slots=True, weakref_slot=True)
 class FileTensor:
-    """Strictly contiguous, handle-free tensor descriptor over a :class:`FileRef` byte slice.
+    """Strictly contiguous, handle-free tensor descriptor at ``offset`` in a :class:`FileRef`.
 
-    Holds no OS file descriptor, no stride, and no storage offset:
-    ``nbytes == numel * dtype.itemsize == slice.length``.
+    Holds no OS file descriptor, no stride, and no storage offset. The payload
+    occupies ``[offset, offset + nbytes)`` with
+    ``nbytes == numel * dtype.itemsize``, and construction rejects ranges that
+    fall outside ``file.size``.
     """
 
-    slice: FileSlice
+    file: FileRef
+    offset: int
     dtype: torch.dtype
     shape: tuple[int, ...]
 
     def __post_init__(self) -> None:
-        if not isinstance(self.slice, FileSlice):
-            raise TypeError(f"FileTensor.slice must be a FileSlice, got {type(self.slice).__name__}.")
+        if not isinstance(self.file, FileRef):
+            raise TypeError(f"FileTensor.file must be a FileRef, got {type(self.file).__name__}.")
+        _validate_int(self.offset, "FileTensor.offset", minimum=0)
         if not isinstance(self.dtype, torch.dtype):
             raise TypeError(f"FileTensor.dtype must be a torch.dtype, got {type(self.dtype).__name__}.")
         if not isinstance(self.shape, tuple):
             raise TypeError(f"FileTensor.shape must be a tuple[int, ...], got {type(self.shape).__name__}.")
         for dim in self.shape:
             _validate_int(dim, "FileTensor.shape dimension", minimum=0)
-        expected = math.prod(self.shape) * self.dtype.itemsize
-        if expected != self.slice.length:
+        end = self.offset + self.nbytes
+        if end > self.file.size:
             raise ValueError(
-                f"FileTensor byte length mismatch: shape {self.shape} with dtype {self.dtype} "
-                f"requires {expected} bytes, got FileSlice length {self.slice.length}."
+                f"FileTensor [{self.offset}, {end}) with shape {self.shape} and dtype {self.dtype} "
+                f"exceeds FileRef size {self.file.size} for {self.file.path}."
             )
 
     @property
     def file_ref(self) -> FileRef:
-        """The immutable :class:`FileRef` backing this tensor."""
-        return self.slice.file
+        """The immutable :class:`FileRef` backing this tensor (alias of :attr:`file`)."""
+        return self.file
 
     @property
     def nbytes(self) -> int:
         """Exact byte size of the contiguous tensor payload."""
-        return self.slice.length
+        return math.prod(self.shape) * self.dtype.itemsize
+
+    def _span(self) -> _FileSlice:
+        return _FileSlice(self.file, self.offset, self.nbytes)
 
     @property
     def numel(self) -> int:
@@ -373,7 +384,7 @@ class FileTensor:
                 f"Cannot reshape FileTensor of {current_numel} elements into shape {tuple(dims)}."
             )
 
-        return FileTensor(slice=self.slice, dtype=self.dtype, shape=tuple(dims))
+        return FileTensor(self.file, self.offset, self.dtype, tuple(dims))
 
     def slice_dim0(self, start: int, end: int) -> FileTensor:
         """Return a metadata-only contiguous dim-0 byte sub-slice for ``0 <= start <= end <= shape[0]``."""
@@ -387,14 +398,8 @@ class FileTensor:
                 f"slice_dim0 bounds [{start}, {end}) out of range for dim-0 size {dim0}."
             )
         row_bytes = math.prod(self.shape[1:]) * self.dtype.itemsize
-        new_offset = self.slice.offset + start * row_bytes
-        new_length = (end - start) * row_bytes
         new_shape = (end - start, *self.shape[1:])
-        return FileTensor(
-            slice=FileSlice(self.slice.file, new_offset, new_length),
-            dtype=self.dtype,
-            shape=new_shape,
-        )
+        return FileTensor(self.file, self.offset + start * row_bytes, self.dtype, new_shape)
 
     def _enforce_max_bytes(self, max_bytes: int | None, *, required: bool) -> None:
         if not required and max_bytes is None:
@@ -414,7 +419,7 @@ class FileTensor:
         with open_verified_file_ref(self.file_ref) as handle:
             buf = bytearray(self.nbytes)
             with memoryview(buf) as mv:
-                _read_opened_exact(handle, self.slice.offset, mv)
+                _read_opened_exact(handle, self.offset, mv)
         return bytes(buf)
 
     def read_cpu(self, *, max_bytes: int | None = None) -> torch.Tensor:
@@ -426,7 +431,7 @@ class FileTensor:
         with open_verified_file_ref(self.file_ref) as handle:
             buf = bytearray(self.nbytes)
             with memoryview(buf) as mv:
-                _read_opened_exact(handle, self.slice.offset, mv)
+                _read_opened_exact(handle, self.offset, mv)
         with torch.inference_mode(False):
             return torch.frombuffer(buf, dtype=self.dtype).reshape(self.shape)
 
@@ -487,11 +492,7 @@ def narrow_file_tensor_contiguous(
     if logical_shape is None and tuple(local_shape) == source.shape and all(off == 0 for off in offsets):
         return source
     if any(size == 0 for size in local_shape):
-        return FileTensor(
-            FileSlice(source.file_ref, source.slice.offset, 0),
-            source.dtype,
-            tuple(local_shape),
-        )
+        return FileTensor(source.file, source.offset, source.dtype, tuple(local_shape))
     if not _is_contiguous_box(base_shape, offsets, local_shape):
         return None
     elem_offset = 0
@@ -500,15 +501,7 @@ def narrow_file_tensor_contiguous(
         elem_offset += off * stride
         stride *= dim_size
     elem_bytes = source.dtype.itemsize
-    return FileTensor(
-        FileSlice(
-            source.file_ref,
-            source.slice.offset + elem_offset * elem_bytes,
-            math.prod(local_shape) * elem_bytes,
-        ),
-        source.dtype,
-        tuple(local_shape),
-    )
+    return FileTensor(source.file, source.offset + elem_offset * elem_bytes, source.dtype, tuple(local_shape))
 
 
-__all__ = ["FileRef", "FileSlice", "FileTensor", "narrow_file_tensor_contiguous"]
+__all__ = ["FileRef", "FileTensor", "narrow_file_tensor_contiguous"]

@@ -18,7 +18,6 @@ import piper_offload.file_tensor as file_tensor_module
 from piper_offload import (
     CheckpointError,
     CheckpointManifest,
-    FileSlice,
     FileTensor,
     GgufEntry,
     GgufParameter,
@@ -155,12 +154,12 @@ def test_pins_owned_copy_and_eviction_releases_it(checkpoint):
         alloc = manager._file_cache.entries[_file_range_key(raw)].alloc
         assert isinstance(alloc, ArenaAllocation)
         assert not alloc.released
-        assert manager.stats.copy_bytes > 0
+        assert manager.stats.pinned_bytes > 0
         torch.testing.assert_close(_transferred(manager, raw), expected)
     manager.clear()
     assert alloc.released
     assert backend.registered == {}
-    assert manager.stats.copy_bytes == manager.stats.pinned_bytes == 0
+    assert manager.stats.pinned_bytes == 0
     torch.testing.assert_close(raw.read_cpu(), expected)
 
 
@@ -221,12 +220,12 @@ def test_file_gguf_blocks_execute_and_preserve_pinning_policy(checkpoint, pins, 
             with torch.inference_mode():
                 actual = model(value)
             torch.testing.assert_close(actual, expected)
-            assert (manager.stats.copy_bytes > 0) == (mode == "streaming")
+            assert (manager.stats.pinned_bytes > 0) == (mode == "streaming")
         finally:
             offloader.deactivate()
     assert len(backend.registrations) == (1 if mode == "streaming" else 0)
     manager.clear()
-    assert manager.stats.pinned_bytes == manager.stats.copy_bytes == 0
+    assert manager.stats.pinned_bytes == 0
     for unit in offloaded_units(offloader):
         hp = unit.params["weight"]
         assert isinstance(hp.storage_tensors()[0], FileTensor)
@@ -379,14 +378,14 @@ def test_manifest_gguf_selective_skip_and_mixed_header_without_mmap(monkeypatch:
             assert isinstance(entry, GgufEntry)
             assert entry.quant_type == quant_type
             assert entry.data.shape == packed_shape
-            assert entry.data.slice.offset == offset
+            assert entry.data.offset == offset
             loaded = manifest.read_tensor(name, max_bytes=nbytes)
             assert isinstance(loaded, GgufParameter)
             assert loaded.quant_type == quant_type
             raw = bytes(loaded.as_tensor().flatten().tolist())
         else:
             assert isinstance(entry, FileTensor)
-            assert entry.slice.offset == offset
+            assert entry.offset == offset
             loaded = manifest.read_tensor(name, max_bytes=nbytes)
             assert type(loaded) is torch.Tensor
             raw = bytes(loaded.view(torch.uint8).flatten().tolist())
@@ -415,12 +414,12 @@ def test_gguf_entry_slice_rows_and_read_cpu(checkpoint, monkeypatch: pytest.Monk
     assert full == entry
     assert mid.shape == (16, 64)
     assert mid.nbytes == 16 * 36
-    assert mid.data.slice.offset == entry.data.slice.offset + 10 * 36
+    assert mid.data.offset == entry.data.offset + 10 * 36
     assert chained.shape == (8, 64)
-    assert chained.data.slice.offset == entry.data.slice.offset + 14 * 36
+    assert chained.data.offset == entry.data.offset + 14 * 36
     assert empty_mid.shape == (0, 64) and empty_mid.nbytes == 0
     assert empty_end.shape == (0, 64) and empty_end.nbytes == 0
-    assert empty_end.data.slice.offset == entry.data.slice.offset + entry.nbytes
+    assert empty_end.data.offset == entry.data.offset + entry.nbytes
 
     mid_param = mid.read_cpu(max_bytes=mid.nbytes)
     assert isinstance(mid_param, GgufParameter)
@@ -491,7 +490,7 @@ def test_gguf_entry_validation_and_immutability(checkpoint) -> None:
     with pytest.raises(ValueError, match="rows must be >= 0"):
         GgufEntry(entry.data, 2, (-1, 64))
     with pytest.raises(ValueError, match="cols must be > 0"):
-        empty_zero_col = FileTensor(FileSlice(ref, 0, 0), torch.uint8, (4, 0))
+        empty_zero_col = FileTensor(ref, 0, torch.uint8, (4, 0))
         GgufEntry(empty_zero_col, 2, (4, 0))
     with pytest.raises(ValueError, match="divisible by Q4_0 block size 32"):
         GgufEntry(entry.data, 2, (64, 48))

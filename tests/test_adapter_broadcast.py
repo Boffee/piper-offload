@@ -331,7 +331,7 @@ class _StackedModel(nn.Module):
 
 
 def _assert_file_delta_sources(adapter, sources):
-    expected_slices = {ft.slice for ft in sources.values()}
+    expected_spans = {(ft.file, ft.offset, ft.nbytes) for ft in sources.values()}
     for delta in adapter.targets.values():
         assert isinstance(delta, ParameterDelta)
         backings = [] if delta.lora is None else [delta.lora.a, delta.lora.b]
@@ -340,7 +340,7 @@ def _assert_file_delta_sources(adapter, sources):
         for backing in backings:
             (ft,) = backing.storage_tensors()
             assert isinstance(ft, FileTensor)
-            assert ft.slice in expected_slices
+            assert (ft.file, ft.offset, ft.nbytes) in expected_spans
 
 
 @CUDA

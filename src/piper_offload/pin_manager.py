@@ -72,7 +72,7 @@ from ._pin_stores import (
     _page_rounded,
     _PreparedFileCopy,
 )
-from .file_tensor import FileSlice, FileTensor, open_verified_file_ref
+from .file_tensor import FileTensor, _FileSlice, open_verified_file_ref
 from .host_arena import (
     DEFAULT_BOUNCE_SLOT_BYTES,
     DEFAULT_BOUNCE_SLOTS,
@@ -108,8 +108,8 @@ def _validate_int(value: int | None, name: str, *, allow_none: bool = False, pos
 class PinStats:
     """Registration counts and host memory accounting across Tier 2a, Tier 2b, and bounce ring.
 
-    ``pinned_bytes`` and ``copy_bytes`` both report Tier 2a pinned slab
-    reservation bytes bounded by ``max_pinned_bytes``. ``bounce_bytes`` reports
+    ``pinned_bytes`` reports Tier 2a pinned slab reservation bytes bounded by
+    ``max_pinned_bytes``. ``bounce_bytes`` reports
     the sticky ``PinnedBounceRing`` reservation separately, and
     ``private_copy_bytes`` counts Tier 2b private pageable slab reservations under
     ``max_private_bytes``.
@@ -122,7 +122,6 @@ class PinStats:
     active_leases: int
     registration_failures: int
     unregistration_failures: int
-    copy_bytes: int
     max_private_bytes: int | None
     private_copy_bytes: int
     bounce_bytes: int
@@ -131,7 +130,7 @@ class PinStats:
 @dataclass(slots=True)
 class _Request:
     size: int
-    source_slice: FileSlice
+    source_slice: _FileSlice
     tensors: list[FileTensor]
 
 
@@ -441,16 +440,14 @@ class PinManager:
         bounce_reserved = 0 if ring is None else ring.reserved_bytes
         bounce_reg_fails = retired_bounce_reg + (0 if ring is None else ring.registration_failures)
         bounce_unreg_fails = retired_bounce_unreg + (0 if ring is None else ring.unregistration_failures)
-        copy_bytes = tier2a_stats.reserved_bytes
         return PinStats(
             max_pinned_bytes=max_pinned,
-            pinned_bytes=copy_bytes,
+            pinned_bytes=tier2a_stats.reserved_bytes,
             registrations=registrations,
             idle_registrations=idle,
             active_leases=active_leases,
             registration_failures=tier2a_stats.registration_failures + bounce_reg_fails,
             unregistration_failures=tier2a_stats.unregistration_failures + bounce_unreg_fails,
-            copy_bytes=copy_bytes,
             max_private_bytes=max_private,
             private_copy_bytes=tier2b_stats.reserved_bytes,
             bounce_bytes=bounce_reserved,
@@ -474,7 +471,7 @@ class PinManager:
                 key = _file_range_key(item)
                 req = file_requests.get(key)
                 if req is None:
-                    file_requests[key] = _Request(item.nbytes, item.slice, [item])
+                    file_requests[key] = _Request(item.nbytes, item._span(), [item])
                 else:
                     req.tensors.append(item)
                 continue
@@ -1392,10 +1389,19 @@ class PinManager:
             return self._run_slow_acquire(slow_state)
 
     def forget(self, tensors: Iterable[HostSource]) -> None:
-        """Release cached Tier 2a/2b copies for ``tensors`` once active leases close."""
-        parsed = self._requests(tensors)
-        requests = parsed.file_requests
-        if not requests:
+        """Release cached Tier 2a/2b copies of ``FileTensor`` spans once active leases close.
+
+        Only ``FileTensor`` spans are cached, so plain ``torch.Tensor`` items are
+        accepted and ignored.
+        """
+        keys: set[FileKey] = set()
+        for item in tensors:
+            if isinstance(item, FileTensor):
+                if item.nbytes:
+                    keys.add(_file_range_key(item))
+            elif not isinstance(item, torch.Tensor):
+                raise TypeError("PinManager.forget requires torch.Tensor or FileTensor items")
+        if not keys:
             return
         while True:
             reaped_states: list[_LeaseState] = []
@@ -1404,9 +1410,9 @@ class PinManager:
             wait_ev: threading.Event | None = None
             with self._lock:
                 self._reap_abandoned_leases_locked(reaped_states, drop_2a, drop_2b)
-                wait_ev = self._first_in_flight_locked(requests)
+                wait_ev = self._first_in_flight_locked(keys)
                 if wait_ev is None:
-                    for key in requests:
+                    for key in keys:
                         entry = self._entry_locked(key)
                         if entry is None:
                             continue
@@ -1666,7 +1672,7 @@ class PinManager:
         self,
         ring: PinnedBounceRing,
         destination: torch.Tensor,
-        source_slice: FileSlice,
+        source_slice: _FileSlice,
     ) -> bool:
         try:
             return ring.stream_file_slice_to_device(
@@ -1699,7 +1705,7 @@ class PinManager:
             ring = self._get_or_create_bounce_ring()
             if ring is not None:
                 with ring.use() as ok:
-                    if ok and self._stream_file_slice_with_ring(ring, destination, source.slice):
+                    if ok and self._stream_file_slice_with_ring(ring, destination, source._span()):
                         if not non_blocking:
                             torch.cuda.current_stream(destination.device).synchronize()
                         return
@@ -1722,11 +1728,11 @@ class PinManager:
                 dst_u8 = _as_flat_uint8(destination)
                 if to_cuda and non_blocking:
                     items = _buffered_async_cuda_copy(
-                        handle, source.slice.offset, source.nbytes, dst_u8, destination.device
+                        handle, source.offset, source.nbytes, dst_u8, destination.device
                     )
                     self._record_pending_staging(items)
                 else:
-                    _buffered_sync_copy(handle, source.slice.offset, source.nbytes, dst_u8)
+                    _buffered_sync_copy(handle, source.offset, source.nbytes, dst_u8)
             return
 
         staged = source.read_cpu()

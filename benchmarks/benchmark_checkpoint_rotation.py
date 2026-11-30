@@ -56,7 +56,6 @@ def _acquire(manager: PinManager, tensors: list[FileTensor], label: str, out: di
         "seconds": round(seconds, 3),
         "read_bytes": read,
         "pinned_bytes": stats.pinned_bytes,
-        "copy_bytes": stats.copy_bytes,
         "private_copy_bytes": stats.private_copy_bytes,
         "bounce_bytes": stats.bounce_bytes,
         "resident_bytes": held.resident,
@@ -64,7 +63,7 @@ def _acquire(manager: PinManager, tensors: list[FileTensor], label: str, out: di
     }
     print(
         f"{label:<26} {seconds:8.3f} s  read {read / 1e9:6.2f} GB  "
-        f"pinned {stats.pinned_bytes / 2**30:5.1f}  copies {stats.copy_bytes / 2**30:5.1f}  "
+        f"pinned {stats.pinned_bytes / 2**30:5.1f}  "
         f"private {stats.private_copy_bytes / 2**30:5.1f}  bounce {stats.bounce_bytes / 2**30:5.2f} GiB  "
         f"resident {held.resident / 2**30:6.1f}  commit {held.committed / 2**30:6.1f} GiB",
         flush=True,

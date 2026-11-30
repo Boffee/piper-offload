@@ -17,7 +17,7 @@ from . import _transfer_priority as transfer_priority
 from . import file_tensor as _file_tensor
 from ._direct_io import DirectFileReader, DirectReadRequest
 from ._host_registration import HostRegistrationBackend
-from .file_tensor import FileRef, FileSlice, FileTensor
+from .file_tensor import FileRef, FileTensor, _FileSlice
 from .host_arena import ArenaAllocation, HostSlabArena
 
 type HostSource = torch.Tensor | FileTensor
@@ -90,7 +90,7 @@ def _page_rounded(nbytes: int) -> int:
 
 
 def _file_range_key(tensor: FileTensor) -> tuple[FileRef, int, int]:
-    return (tensor.file_ref, tensor.slice.offset, tensor.slice.length)
+    return (tensor.file, tensor.offset, tensor.nbytes)
 
 
 def _alloc_view_for_source(alloc: ArenaAllocation, source: FileTensor) -> torch.Tensor:
@@ -131,7 +131,7 @@ class _PreparedFileCopy:
 
     key: FileKey
     size: int
-    source: FileSlice
+    source: _FileSlice
     alloc: ArenaAllocation
     tensors: list[FileTensor]
     error: str | None = None

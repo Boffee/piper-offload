@@ -18,7 +18,6 @@ from piper_offload import (
     CheckpointError,
     CheckpointManifest,
     FileRef,
-    FileSlice,
     FileTensor,
     GgufEntry,
 )
@@ -228,11 +227,13 @@ def test_public_exports_include_manifest_and_exclude_legacy_mmap_symbols() -> No
         "CheckpointError",
         "CheckpointManifest",
         "FileRef",
-        "FileSlice",
         "FileTensor",
         "GgufEntry",
     } <= top_all
     assert "MappedCheckpoint" not in top_all
+    assert "FileSlice" not in top_all
+    assert not hasattr(piper_offload, "FileSlice")
+    assert "FileSlice" not in checkpoint_module.__all__
     assert "file_slice" not in top_all
     assert not hasattr(piper_offload, "MappedCheckpoint")
     assert not hasattr(piper_offload, "file_slice")
@@ -241,7 +242,6 @@ def test_public_exports_include_manifest_and_exclude_legacy_mmap_symbols() -> No
     assert "file_slice" not in checkpoint_module.__all__
     assert piper_offload.CheckpointManifest is CheckpointManifest
     assert piper_offload.FileRef is FileRef
-    assert piper_offload.FileSlice is FileSlice
     assert piper_offload.FileTensor is FileTensor
     assert piper_offload.GgufEntry is GgufEntry
 

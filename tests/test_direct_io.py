@@ -1,4 +1,4 @@
-"""Tests for Layer 1 Direct I/O FileSlice reader (`_direct_io.py`)."""
+"""Tests for Layer 1 Direct I/O _FileSlice reader (`_direct_io.py`)."""
 
 from __future__ import annotations
 
@@ -37,7 +37,7 @@ from piper_offload._direct_io import (
     read_file_slice,
 )
 from piper_offload._host_memory import allocate_aligned_region
-from piper_offload.file_tensor import FileRef, FileSlice
+from piper_offload.file_tensor import FileRef, _FileSlice
 
 _WORKSPACE_TMP_ROOT = Path(__file__).resolve().parent.parent / ".pytest_cache"
 
@@ -126,7 +126,7 @@ class TestDirectFileReaderPosix:
                 assert reader.sector_size(raw_ref) == DEFAULT_SECTOR_SIZE
 
                 # Unaligned slice straddling sector boundaries.
-                fs_mid = FileSlice(raw_ref, offset=4090, length=500)
+                fs_mid = _FileSlice(raw_ref, offset=4090, length=500)
                 span_mid = align_span(fs_mid.offset, fs_mid.length)
                 reg_mid = allocate_aligned_region(_page_align(span_mid.aligned_length))
                 try:
@@ -141,7 +141,7 @@ class TestDirectFileReaderPosix:
                 # Tail slice ending at an unaligned EOF.
                 tail_off = 4096 * 4 + 17
                 tail_len = len(raw_bytes) - tail_off
-                fs_tail = FileSlice(raw_ref, offset=tail_off, length=tail_len)
+                fs_tail = _FileSlice(raw_ref, offset=tail_off, length=tail_len)
                 span_tail = align_span(fs_tail.offset, fs_tail.length)
                 reg_tail = allocate_aligned_region(_page_align(span_tail.aligned_length))
                 try:
@@ -161,8 +161,8 @@ class TestDirectFileReaderPosix:
             manifest = CheckpointManifest.open(st_path)
             a_ft, b_ft = manifest["a"], manifest["b"]
             assert isinstance(a_ft, FileTensor) and isinstance(b_ft, FileTensor)
-            fs_a = a_ft.slice
-            fs_b = b_ft.slice
+            fs_a = a_ft._span()
+            fs_b = b_ft._span()
 
             out_a = bytearray(fs_a.length)
             out_b = bytearray(fs_b.length)
@@ -208,10 +208,10 @@ class TestDirectFileReaderPosix:
             out2 = bytearray(500)
             out3 = bytearray(200)
             reqs = [
-                DirectReadRequest(FileSlice(ref, 100, 300), memoryview(out0), aligned_target=False),
-                DirectReadRequest(FileSlice(ref, 12000, 400), memoryview(out1), aligned_target=False),
-                DirectReadRequest(FileSlice(ref, 25000, 500), memoryview(out2), aligned_target=False),
-                DirectReadRequest(FileSlice(ref, 35000, 200), memoryview(out3), aligned_target=False),
+                DirectReadRequest(_FileSlice(ref, 100, 300), memoryview(out0), aligned_target=False),
+                DirectReadRequest(_FileSlice(ref, 12000, 400), memoryview(out1), aligned_target=False),
+                DirectReadRequest(_FileSlice(ref, 25000, 500), memoryview(out2), aligned_target=False),
+                DirectReadRequest(_FileSlice(ref, 35000, 200), memoryview(out3), aligned_target=False),
             ]
             reader.read_into(reqs)
             for req in reqs:
@@ -231,7 +231,7 @@ class TestDirectFileReaderPosix:
             large_reg = allocate_aligned_region(_page_align(span.aligned_length))
             try:
                 with memoryview(large_reg) as large_mv:
-                    req = DirectReadRequest(FileSlice(ref, large_off, large_len), large_mv, head_pad=span.head_pad)
+                    req = DirectReadRequest(_FileSlice(ref, large_off, large_len), large_mv, head_pad=span.head_pad)
                     reader.read_into([req])
                     assert bytes(large_mv[span.head_pad : span.head_pad + large_len]) == (
                         payload[large_off : large_off + large_len]
@@ -243,7 +243,7 @@ class TestDirectFileReaderPosix:
             # Large unaligned request (> coalesce_max_bytes) chunks through thread-local scratch.
             unaligned_buf = bytearray(large_len)
             with memoryview(unaligned_buf) as umv:
-                reader.read_into([DirectReadRequest(FileSlice(ref, large_off, large_len), umv, aligned_target=False)])
+                reader.read_into([DirectReadRequest(_FileSlice(ref, large_off, large_len), umv, aligned_target=False)])
             assert bytes(unaligned_buf) == payload[large_off : large_off + large_len]
 
     def test_unaligned_short_read_downgrades_to_buffered(
@@ -292,7 +292,7 @@ class TestDirectFileReaderPosix:
         with DirectFileReader() as reader:
             assert reader.is_direct(ref)
             with memoryview(out) as mv:
-                reader.read_into([DirectReadRequest(FileSlice(ref, 0, 8192), mv, aligned_target=False)])
+                reader.read_into([DirectReadRequest(_FileSlice(ref, 0, 8192), mv, aligned_target=False)])
             assert not reader.is_direct(ref)
             assert bytes(out) == data[:8192]
 
@@ -305,28 +305,28 @@ class TestDirectFileReaderPosix:
 
         empty_buf = bytearray(0)
         with memoryview(empty_buf) as empty_mv:
-            read_file_slice(FileSlice(ref, 0, 0), empty_mv, aligned_target=False, direct_io=False)
+            read_file_slice(_FileSlice(ref, 0, 0), empty_mv, aligned_target=False, direct_io=False)
 
         readonly_mv = memoryview(b"0" * 16)
         with pytest.raises(ValueError, match="writable"):
-            read_file_slice(FileSlice(ref, 0, 16), readonly_mv, aligned_target=False, direct_io=False)
+            read_file_slice(_FileSlice(ref, 0, 16), readonly_mv, aligned_target=False, direct_io=False)
 
         strided = memoryview(bytearray(32))[::2]
         with pytest.raises(ValueError, match="C-contiguous"):
-            read_file_slice(FileSlice(ref, 0, 16), strided, aligned_target=False, direct_io=False)
+            read_file_slice(_FileSlice(ref, 0, 16), strided, aligned_target=False, direct_io=False)
 
         unaligned = bytearray(8192)
         with memoryview(unaligned) as un_mv:
             with pytest.raises(ValueError, match="head_pad"):
-                read_file_slice(FileSlice(ref, 5, 16), un_mv, head_pad=0, aligned_target=True, direct_io=False)
+                read_file_slice(_FileSlice(ref, 5, 16), un_mv, head_pad=0, aligned_target=True, direct_io=False)
             with pytest.raises(ValueError, match="length"):
                 read_file_slice(
-                    FileSlice(ref, 0, 400), un_mv[:256], head_pad=0, aligned_target=True, direct_io=False
+                    _FileSlice(ref, 0, 400), un_mv[:256], head_pad=0, aligned_target=True, direct_io=False
                 )
             unaligned_slice = mmap.mmap(-1, 8192)
             try:
                 with memoryview(unaligned_slice)[1:4097] as off1_mv, pytest.raises(ValueError, match="aligned"):
-                    read_file_slice(FileSlice(ref, 0, 100), off1_mv, head_pad=0, aligned_target=True, direct_io=False)
+                    read_file_slice(_FileSlice(ref, 0, 100), off1_mv, head_pad=0, aligned_target=True, direct_io=False)
             finally:
                 unaligned_slice.close()
 
@@ -334,7 +334,7 @@ class TestDirectFileReaderPosix:
         monkeypatch.setattr(FileRef, "verify_fd", lambda self, fd: None)
         too_short = bytearray(600)
         with memoryview(too_short) as short_mv, pytest.raises(OSError, match="checkpoint ended"):
-            read_file_slice(FileSlice(ref, 0, 600), short_mv, aligned_target=False, direct_io=False)
+            read_file_slice(_FileSlice(ref, 0, 600), short_mv, aligned_target=False, direct_io=False)
 
     def test_read_aligned_validation_and_closed_reader_rejections(self, tmp_path: Path) -> None:
         path = tmp_path / "val.bin"
@@ -410,9 +410,9 @@ class TestDirectFileReaderPosix:
             with memoryview(out_f32).cast("f", shape=(4, 4)) as mv_2d, memoryview(dup_a) as ma, memoryview(dup_b) as mb:
                 reader.read_into(
                     [
-                        DirectReadRequest(FileSlice(ref, 100, 64), mv_2d, aligned_target=False),
-                        DirectReadRequest(FileSlice(ref, 120, 400), ma, aligned_target=False),
-                        DirectReadRequest(FileSlice(ref, 120, 400), mb, aligned_target=False),
+                        DirectReadRequest(_FileSlice(ref, 100, 64), mv_2d, aligned_target=False),
+                        DirectReadRequest(_FileSlice(ref, 120, 400), ma, aligned_target=False),
+                        DirectReadRequest(_FileSlice(ref, 120, 400), mb, aligned_target=False),
                     ]
                 )
             assert bytes(out_f32) == payload[100:164]
@@ -443,7 +443,7 @@ class TestDirectFileReaderPosix:
         reader = DirectFileReader(direct_io=False)
         close_done = threading.Event()
         with memoryview(out) as mv:
-            req = DirectReadRequest(FileSlice(ref, 0, 4096), mv, aligned_target=False)
+            req = DirectReadRequest(_FileSlice(ref, 0, 4096), mv, aligned_target=False)
             t_read = threading.Thread(target=lambda: reader.read_into([req]))
             t_read.start()
             assert entered.wait(timeout=3.0)
@@ -475,8 +475,8 @@ class TestDirectFileReaderPosix:
             with memoryview(b0) as mv0, memoryview(b1) as mv1, pytest.raises(KeyboardInterrupt):
                 k_reader.read_into(
                     [
-                        DirectReadRequest(FileSlice(ref, 0, 4096), mv0, aligned_target=False),
-                        DirectReadRequest(FileSlice(ref, 8192, 4096), mv1, aligned_target=False),
+                        DirectReadRequest(_FileSlice(ref, 0, 4096), mv0, aligned_target=False),
+                        DirectReadRequest(_FileSlice(ref, 8192, 4096), mv1, aligned_target=False),
                     ]
                 )
 
@@ -589,8 +589,8 @@ class TestDirectFileReaderWindowsEmulation:
                     with memoryview(b0) as mv_b0, memoryview(b1) as mv_b1:
                         reader.read_into(
                             [
-                                DirectReadRequest(FileSlice(ref, 10, 400), mv_b0, aligned_target=False),
-                                DirectReadRequest(FileSlice(ref, 50000, 400), mv_b1, aligned_target=False),
+                                DirectReadRequest(_FileSlice(ref, 10, 400), mv_b0, aligned_target=False),
+                                DirectReadRequest(_FileSlice(ref, 50000, 400), mv_b1, aligned_target=False),
                             ]
                         )
                 assert bytes(b0) == file_bytes[10:410]
@@ -612,7 +612,7 @@ class TestDirectFileReaderWindowsEmulation:
         with DirectFileReader(win32_io=win32) as reader_fb:
             assert reader_fb.is_direct(ref)
             with memoryview(out_fb) as mv_fb:
-                reader_fb.read_into([DirectReadRequest(FileSlice(ref, 50, 1200), mv_fb, aligned_target=False)])
+                reader_fb.read_into([DirectReadRequest(_FileSlice(ref, 50, 1200), mv_fb, aligned_target=False)])
             assert not reader_fb.is_direct(ref)
             assert bytes(out_fb) == file_bytes[50:1250]
         assert closed_handles
@@ -624,7 +624,7 @@ class TestDirectFileReaderWindowsEmulation:
             assert not reader_open_fb.is_direct(ref)
             with memoryview(out_open_fb) as mv_open_fb:
                 reader_open_fb.read_into(
-                    [DirectReadRequest(FileSlice(ref, 50, 1200), mv_open_fb, aligned_target=False)]
+                    [DirectReadRequest(_FileSlice(ref, 50, 1200), mv_open_fb, aligned_target=False)]
                 )
             assert bytes(out_open_fb) == file_bytes[50:1250]
 
@@ -642,7 +642,7 @@ class TestDirectFileReaderWindowsEmulation:
 
                 def step(target_buf: bytearray = out_ephem) -> None:
                     with memoryview(target_buf) as mv_e:
-                        req = DirectReadRequest(FileSlice(ref, 100, 1024), mv_e, aligned_target=False)
+                        req = DirectReadRequest(_FileSlice(ref, 100, 1024), mv_e, aligned_target=False)
                         reader_pool.read_into([req])
 
                 t = threading.Thread(target=step)
@@ -653,7 +653,7 @@ class TestDirectFileReaderWindowsEmulation:
             fail_read_error[0] = 1
             out_downgrade = bytearray(1024)
             with memoryview(out_downgrade) as mv_dg:
-                reader_pool.read_into([DirectReadRequest(FileSlice(ref, 50, 1024), mv_dg, aligned_target=False)])
+                reader_pool.read_into([DirectReadRequest(_FileSlice(ref, 50, 1024), mv_dg, aligned_target=False)])
             assert not reader_pool.is_direct(ref)
         assert len(closed_handles) == len(set(closed_handles)) == len(opened_threads)
 
@@ -737,8 +737,8 @@ class TestDirectFileReaderRegressions:
                     with memoryview(out1) as mv1, memoryview(out2) as mv2:
                         reader.read_into(
                             [
-                                DirectReadRequest(FileSlice(ref1, 123, 6000), mv1, aligned_target=False),
-                                DirectReadRequest(FileSlice(ref2, 321, 7000), mv2, aligned_target=False),
+                                DirectReadRequest(_FileSlice(ref1, 123, 6000), mv1, aligned_target=False),
+                                DirectReadRequest(_FileSlice(ref2, 321, 7000), mv2, aligned_target=False),
                             ]
                         )
                 except BaseException as exc:
@@ -760,7 +760,7 @@ class TestDirectFileReaderRegressions:
             assert bytes(out1) == data1[123:6123]
             assert bytes(out2) == data2[321:7321]
             with memoryview(out1) as mv1, pytest.raises(RuntimeError, match="closed"):
-                reader.read_into([DirectReadRequest(FileSlice(ref1, 0, 16), mv1, aligned_target=False)])
+                reader.read_into([DirectReadRequest(_FileSlice(ref1, 0, 16), mv1, aligned_target=False)])
         finally:
             reader.close()
 
@@ -786,8 +786,8 @@ class TestDirectFileReaderRegressions:
             with memoryview(s0) as mv0, memoryview(s1) as mv1:
                 reader.read_into(
                     [
-                        DirectReadRequest(FileSlice(ref, 0, 100), mv0, aligned_target=False),
-                        DirectReadRequest(FileSlice(ref, 8192, 100), mv1, aligned_target=False),
+                        DirectReadRequest(_FileSlice(ref, 0, 100), mv0, aligned_target=False),
+                        DirectReadRequest(_FileSlice(ref, 8192, 100), mv1, aligned_target=False),
                     ]
                 )
             small_calls = len(alloc_sizes)
@@ -795,16 +795,16 @@ class TestDirectFileReaderRegressions:
             with memoryview(b0) as mb0, memoryview(b1) as mb1:
                 reader.read_into(
                     [
-                        DirectReadRequest(FileSlice(ref, 0, large_len), mb0, aligned_target=False),
-                        DirectReadRequest(FileSlice(ref, large_len, large_len), mb1, aligned_target=False),
+                        DirectReadRequest(_FileSlice(ref, 0, large_len), mb0, aligned_target=False),
+                        DirectReadRequest(_FileSlice(ref, large_len, large_len), mb1, aligned_target=False),
                     ]
                 )
                 after_large1 = len(alloc_sizes)
                 assert after_large1 > small_calls
                 reader.read_into(
                     [
-                        DirectReadRequest(FileSlice(ref, 0, large_len), mb0, aligned_target=False),
-                        DirectReadRequest(FileSlice(ref, large_len, large_len), mb1, aligned_target=False),
+                        DirectReadRequest(_FileSlice(ref, 0, large_len), mb0, aligned_target=False),
+                        DirectReadRequest(_FileSlice(ref, large_len, large_len), mb1, aligned_target=False),
                     ]
                 )
                 assert len(alloc_sizes) == after_large1
@@ -823,8 +823,8 @@ class TestDirectFileReaderRegressions:
         with memoryview(b0) as mv0, memoryview(b1) as mv1:
             reader.read_into(
                 [
-                    DirectReadRequest(FileSlice(ref0, 0, 500), mv0, aligned_target=False),
-                    DirectReadRequest(FileSlice(ref1, 0, 500), mv1, aligned_target=False),
+                    DirectReadRequest(_FileSlice(ref0, 0, 500), mv0, aligned_target=False),
+                    DirectReadRequest(_FileSlice(ref1, 0, 500), mv1, aligned_target=False),
                 ]
             )
         assert reader._pool is not None
@@ -942,7 +942,7 @@ class TestDirectFileReaderFileRef:
                 reg = allocate_aligned_region(_page_align(span.aligned_length))
                 try:
                     with memoryview(reg) as mv:
-                        req = DirectReadRequest(FileSlice(ref, 4100, 48 * 1024), mv, head_pad=span.head_pad)
+                        req = DirectReadRequest(_FileSlice(ref, 4100, 48 * 1024), mv, head_pad=span.head_pad)
                         reader.read_into([req])
                         assert bytes(mv[span.head_pad : span.head_pad + 48 * 1024]) == payload[4100 : 4100 + 48 * 1024]
                 finally:
@@ -953,9 +953,9 @@ class TestDirectFileReaderFileRef:
                 with memoryview(b0) as mv0, memoryview(b1) as mv1, memoryview(bytearray(0)) as mv_empty:
                     reader.read_into(
                         [
-                            DirectReadRequest(FileSlice(ref, 123, 300), mv0, aligned_target=False),
-                            DirectReadRequest(FileSlice(ref, 10000, 400), mv1, aligned_target=False),
-                            DirectReadRequest(FileSlice(ref, ref.size, 0), mv_empty, aligned_target=False),
+                            DirectReadRequest(_FileSlice(ref, 123, 300), mv0, aligned_target=False),
+                            DirectReadRequest(_FileSlice(ref, 10000, 400), mv1, aligned_target=False),
+                            DirectReadRequest(_FileSlice(ref, ref.size, 0), mv_empty, aligned_target=False),
                         ]
                     )
                 assert bytes(b0) == payload[123:423]
@@ -970,7 +970,7 @@ class TestDirectFileReaderFileRef:
         path2.write_bytes(data2)
         ref2 = _ref_for_path(path2)
         with memoryview(out_one) as mv_one:
-            read_file_slice(FileSlice(ref2, 100, 512), mv_one, aligned_target=False, direct_io=False)
+            read_file_slice(_FileSlice(ref2, 100, 512), mv_one, aligned_target=False, direct_io=False)
         assert bytes(out_one) == data2[100:612]
 
     def test_fileref_posix_einval_downgrades_to_verified_buffered(
@@ -1019,7 +1019,7 @@ class TestDirectFileReaderFileRef:
             with DirectFileReader() as reader_fb:
                 assert reader_fb.is_direct(ref)
                 with memoryview(out_fb) as mv_fb:
-                    req = DirectReadRequest(FileSlice(ref, 0, len(data)), mv_fb, aligned_target=False)
+                    req = DirectReadRequest(_FileSlice(ref, 0, len(data)), mv_fb, aligned_target=False)
                     reader_fb.read_into([req])
                 assert not reader_fb.is_direct(ref)
                 assert bytes(out_fb) == data
@@ -1076,7 +1076,7 @@ class TestDirectFileReaderFileRef:
         views = [memoryview(buf) for buf in outputs]
         try:
             requests = [
-                DirectReadRequest(FileSlice(ref, 128, 512), mv, aligned_target=False)
+                DirectReadRequest(_FileSlice(ref, 128, 512), mv, aligned_target=False)
                 for ref, mv in zip(refs, views, strict=True)
             ]
             with self._track_dir_fds(tmp_path, monkeypatch) as (live_fds, stats):
@@ -1127,7 +1127,7 @@ class TestDirectFileReaderFileRef:
         with DirectFileReader(direct_io=False, max_idle_handles=0, max_workers=1) as reader0:
             buf = bytearray(256)
             with memoryview(buf) as mv:
-                reader0.read_into([DirectReadRequest(FileSlice(ref_a, 0, 256), mv, aligned_target=False)])
+                reader0.read_into([DirectReadRequest(_FileSlice(ref_a, 0, 256), mv, aligned_target=False)])
             assert bytes(buf) == orig_a[:256]
             assert reader0.idle_handle_count == 0
 
@@ -1135,10 +1135,10 @@ class TestDirectFileReaderFileRef:
         with DirectFileReader(direct_io=False, max_idle_handles=2, max_workers=1) as reader:
             buf = bytearray(256)
             with memoryview(buf) as mv:
-                reader.read_into([DirectReadRequest(FileSlice(ref_a, 0, 256), mv, aligned_target=False)])
+                reader.read_into([DirectReadRequest(_FileSlice(ref_a, 0, 256), mv, aligned_target=False)])
                 assert reader.idle_handle_count == 1
-                reader.read_into([DirectReadRequest(FileSlice(ref_b, 0, 256), mv, aligned_target=False)])
-                reader.read_into([DirectReadRequest(FileSlice(ref_c, 0, 256), mv, aligned_target=False)])
+                reader.read_into([DirectReadRequest(_FileSlice(ref_b, 0, 256), mv, aligned_target=False)])
+                reader.read_into([DirectReadRequest(_FileSlice(ref_c, 0, 256), mv, aligned_target=False)])
                 assert reader.idle_handle_count == 2
 
                 with p_a.open("r+b") as wf:
@@ -1147,17 +1147,17 @@ class TestDirectFileReaderFileRef:
                 os.utime(p_a, ns=(ref_a.mtime_ns + 5_000_000, ref_a.mtime_ns + 5_000_000))
 
                 with pytest.raises(OSError, match="changed since FileRef"):
-                    reader.read_into([DirectReadRequest(FileSlice(ref_a, 0, 256), mv, aligned_target=False)])
+                    reader.read_into([DirectReadRequest(_FileSlice(ref_a, 0, 256), mv, aligned_target=False)])
 
                 # Atomic replace with equal-size file after evicting B also fails loudly on reopen.
                 ref_a2 = _ref_for_path(p_a)
-                reader.read_into([DirectReadRequest(FileSlice(ref_a2, 0, 256), mv, aligned_target=False)])
-                reader.read_into([DirectReadRequest(FileSlice(ref_c, 0, 256), mv, aligned_target=False)])
+                reader.read_into([DirectReadRequest(_FileSlice(ref_a2, 0, 256), mv, aligned_target=False)])
+                reader.read_into([DirectReadRequest(_FileSlice(ref_c, 0, 256), mv, aligned_target=False)])
                 staged = tmp_path / "b_staged.bin"
                 staged.write_bytes(b"Y" * 4096)
                 staged.replace(p_b)
                 with pytest.raises(OSError, match="changed since FileRef"):
-                    reader.read_into([DirectReadRequest(FileSlice(ref_b, 0, 256), mv, aligned_target=False)])
+                    reader.read_into([DirectReadRequest(_FileSlice(ref_b, 0, 256), mv, aligned_target=False)])
 
         # 3. Premature mid-read EOF retires the FileRef handle without parking it idle.
         if hasattr(os, "preadv"):
@@ -1169,7 +1169,7 @@ class TestDirectFileReaderFileRef:
                     ctx.setattr(os, "preadv", lambda _fd, _bufs, _off: 0)
                     out_t = bytearray(512)
                     with memoryview(out_t) as mv_t, pytest.raises(OSError, match="checkpoint ended"):
-                        reader_t.read_into([DirectReadRequest(FileSlice(ref_t, 0, 512), mv_t, aligned_target=False)])
+                        reader_t.read_into([DirectReadRequest(_FileSlice(ref_t, 0, 512), mv_t, aligned_target=False)])
                 assert reader_t.idle_handle_count == 0
 
     def test_windows_emulation_fileref_downgrade_and_eviction(self, tmp_path: Path) -> None:
@@ -1190,7 +1190,7 @@ class TestDirectFileReaderFileRef:
 
             out1 = bytearray(1024)
             with memoryview(out1) as mv1:
-                reader.read_into([DirectReadRequest(FileSlice(ref1, 100, 1024), mv1, aligned_target=False)])
+                reader.read_into([DirectReadRequest(_FileSlice(ref1, 100, 1024), mv1, aligned_target=False)])
             assert bytes(out1) == d1[100:1124]
             assert reader.idle_handle_count == 1
             assert len(opened_threads) == 1
@@ -1199,7 +1199,7 @@ class TestDirectFileReaderFileRef:
             fail_read_error[0] = 87
             out1_fb = bytearray(1024)
             with memoryview(out1_fb) as mv1_fb:
-                reader.read_into([DirectReadRequest(FileSlice(ref1, 200, 1024), mv1_fb, aligned_target=False)])
+                reader.read_into([DirectReadRequest(_FileSlice(ref1, 200, 1024), mv1_fb, aligned_target=False)])
             assert bytes(out1_fb) == d1[200:1224]
             assert not reader.is_direct(ref1)
             assert len(closed_handles) == 1
@@ -1208,7 +1208,7 @@ class TestDirectFileReaderFileRef:
             fail_read_error[0] = None
             out2 = bytearray(512)
             with memoryview(out2) as mv2:
-                reader.read_into([DirectReadRequest(FileSlice(ref2, 0, 512), mv2, aligned_target=False)])
+                reader.read_into([DirectReadRequest(_FileSlice(ref2, 0, 512), mv2, aligned_target=False)])
             assert reader.idle_handle_count == 1
 
             with p1.open("r+b") as wf:
@@ -1216,7 +1216,7 @@ class TestDirectFileReaderFileRef:
                 wf.flush()
             os.utime(p1, ns=(ref1.mtime_ns + 5_000_000, ref1.mtime_ns + 5_000_000))
             with memoryview(out1) as mv1, pytest.raises(OSError, match="changed since FileRef"):
-                reader.read_into([DirectReadRequest(FileSlice(ref1, 0, 512), mv1, aligned_target=False)])
+                reader.read_into([DirectReadRequest(_FileSlice(ref1, 0, 512), mv1, aligned_target=False)])
         assert len(closed_handles) == len(set(closed_handles)) == len(opened_threads)
 
     def test_win32_open_osfhandle_sole_ownership_and_cleanup(self, tmp_path: Path) -> None:
@@ -1286,9 +1286,9 @@ class TestDirectFileReaderFileRef:
         path.write_bytes(prefix + small_bytes + b"\x00" * 19 + large_bytes)
         ref = _ref_for_path(path)
 
-        fs_small = FileSlice(ref, len(prefix), len(small_bytes))
-        fs_large = FileSlice(ref, large_off, len(large_bytes))
-        fs_empty = FileSlice(ref, ref.size, 0)
+        fs_small = _FileSlice(ref, len(prefix), len(small_bytes))
+        fs_large = _FileSlice(ref, large_off, len(large_bytes))
+        fs_empty = _FileSlice(ref, ref.size, 0)
 
         with DirectFileReader(max_idle_handles=4) as reader, PinnedBounceRing(
             slot_bytes=8 * page, num_slots=4, min_bounce_bytes=0
@@ -1378,7 +1378,7 @@ class TestDirectFileReaderFileRef:
             ctx.setattr(os, "preadv", spy_preadv)
             with DirectFileReader(direct_io=True, max_idle_handles=0, max_workers=1) as reader:
                 with memoryview(out) as mv:
-                    reader.read_into([DirectReadRequest(FileSlice(ref, 128, 2048), mv, aligned_target=False)])
+                    reader.read_into([DirectReadRequest(_FileSlice(ref, 128, 2048), mv, aligned_target=False)])
                 assert reader.idle_handle_count == 0
         assert bytes(out) == data[128 : 128 + 2048]
         assert max_open == 1
@@ -1408,7 +1408,7 @@ class TestDirectFileReaderFileRef:
             ctx.setattr(direct_io_mod._WindowsFileRefBackend, "_open_verified_buffered", spy_open_buf)
             with DirectFileReader(win32_io=win32, max_idle_handles=0, max_workers=1) as reader:
                 with memoryview(out) as mv:
-                    reader.read_into([DirectReadRequest(FileSlice(ref, 256, 1024), mv, aligned_target=False)])
+                    reader.read_into([DirectReadRequest(_FileSlice(ref, 256, 1024), mv, aligned_target=False)])
                 assert reader.idle_handle_count == 0
         assert bytes(out) == data[256 : 256 + 1024]
         assert active_direct_at_buffered_open == [0]
@@ -1483,7 +1483,7 @@ class TestDirectFileReaderFileRef:
             def _read_fifo(r: FileRef = ref, d: bool = direct_flag) -> None:
                 buf = bytearray(512)
                 with memoryview(buf) as mv, DirectFileReader(direct_io=d, max_workers=1) as reader:
-                    reader.read_into([DirectReadRequest(FileSlice(r, 0, 512), mv, aligned_target=False)])
+                    reader.read_into([DirectReadRequest(_FileSlice(r, 0, 512), mv, aligned_target=False)])
 
             with pytest.raises(OSError, match="not a regular file"):
                 self._run_fifo_bounded(path, _read_fifo)
@@ -1538,7 +1538,7 @@ class TestDirectFileReaderFileRef:
                     DirectFileReader(direct_io=True, max_idle_handles=0, max_workers=1) as reader,
                 ):
                     reader.read_into(
-                        [DirectReadRequest(FileSlice(downgrade_ref, 0, 1024), mv, aligned_target=False)]
+                        [DirectReadRequest(_FileSlice(downgrade_ref, 0, 1024), mv, aligned_target=False)]
                     )
 
             with pytest.raises(OSError, match="not a regular file"):

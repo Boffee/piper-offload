@@ -12,7 +12,7 @@ from typing import Any, Self
 import torch
 from torch import nn
 
-from .file_tensor import FileSlice, FileTensor, narrow_file_tensor_contiguous
+from .file_tensor import FileTensor, narrow_file_tensor_contiguous
 from .host_param import HostParam
 from .pin_manager import HostSource
 from .seeding import derive_seed
@@ -368,10 +368,10 @@ def _localize_factor_a(
         local = src.expand(-1, in_size) if src.shape[1] == 1 else src.narrow(1, in_offset, in_size)
         return local, (rank, in_size)
     if rank == 0:
-        return FileTensor(FileSlice(src.file_ref, src.slice.offset, 0), src.dtype, (0, in_size)), (0, in_size)
+        return FileTensor(src.file, src.offset, src.dtype, (0, in_size)), (0, in_size)
     if src.shape[1] == 1:
         if in_size == 0:
-            return FileTensor(FileSlice(src.file_ref, src.slice.offset, 0), src.dtype, (rank, 0)), (rank, 0)
+            return FileTensor(src.file, src.offset, src.dtype, (rank, 0)), (rank, 0)
         return src, (rank, in_size)
     if rank > 1 and (in_offset != 0 or in_size != src.shape[1]):
         raise NotImplementedError(
@@ -399,10 +399,10 @@ def _localize_factor_b(
         local = src.expand(out_size, -1) if src.shape[0] == 1 else src.narrow(0, out_offset, out_size)
         return local, (out_size, rank)
     if rank == 0:
-        return FileTensor(FileSlice(src.file_ref, src.slice.offset, 0), src.dtype, (out_size, 0)), (out_size, 0)
+        return FileTensor(src.file, src.offset, src.dtype, (out_size, 0)), (out_size, 0)
     if src.shape[0] == 1:
         if out_size == 0:
-            return FileTensor(FileSlice(src.file_ref, src.slice.offset, 0), src.dtype, (0, rank)), (0, rank)
+            return FileTensor(src.file, src.offset, src.dtype, (0, rank)), (0, rank)
         return src, (out_size, rank)
     localized = narrow_file_tensor_contiguous(
         src,

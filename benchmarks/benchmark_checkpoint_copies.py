@@ -29,7 +29,7 @@ from pathlib import Path
 import _process_memory as process_memory
 import torch
 
-from piper_offload import CheckpointManifest, FileSlice, FileTensor, GgufEntry, PinManager
+from piper_offload import CheckpointManifest, FileTensor, GgufEntry, PinManager
 from piper_offload._direct_io import DirectReadRequest
 from piper_offload._host_registration import RuntimeHostRegistration
 
@@ -41,14 +41,9 @@ EXCLUDED_PREFIXES = ("token_refiner.", "condition_proj.", "context_embedder.")
 def _chunks(tensors: list[FileTensor]) -> Iterator[FileTensor]:
     for tensor in tensors:
         nbytes = tensor.nbytes
-        base_offset = tensor.slice.offset
         for start in range(0, nbytes, CHUNK):
             length = min(CHUNK, nbytes - start)
-            yield FileTensor(
-                FileSlice(tensor.file_ref, base_offset + start, length),
-                torch.uint8,
-                (length,),
-            )
+            yield FileTensor(tensor.file, tensor.offset + start, torch.uint8, (length,))
 
 
 class _Timed(RuntimeHostRegistration):
@@ -119,7 +114,6 @@ class _Phases:
             "committed_bytes": held.committed,
             "shared_resident_bytes": held.shared,
             "pinned_bytes": stats.pinned_bytes,
-            "copy_bytes": stats.copy_bytes,
             "private_copy_bytes": stats.private_copy_bytes,
             "bounce_bytes": stats.bounce_bytes,
         }
@@ -127,7 +121,7 @@ class _Phases:
             f"{name:<22} {seconds:8.3f} s  fill {self.fill_s:7.3f}  register {backend.register_s:7.3f}  "
             f"unregister {backend.unregister_s:7.3f}  read {read / 1e9:6.2f} GB  "
             f"resident {held.resident / 2**30:6.1f} GiB  commit {held.committed / 2**30:6.1f} GiB  "
-            f"pinned {stats.pinned_bytes / 2**30:5.1f}  copies {stats.copy_bytes / 2**30:5.1f}  "
+            f"pinned {stats.pinned_bytes / 2**30:5.1f}  "
             f"private {stats.private_copy_bytes / 2**30:5.1f}  bounce {stats.bounce_bytes / 2**30:5.2f} GiB",
             flush=True,
         )
@@ -140,13 +134,9 @@ def _expected_chunk_edges(chunks: list[FileTensor]) -> list[tuple[int, int] | No
         if not chunk.nbytes:
             edges.append(None)
             continue
-        first_byte = int(
-            FileTensor(FileSlice(chunk.file_ref, chunk.slice.offset, 1), torch.uint8, (1,)).read_cpu()[0].item()
-        )
+        first_byte = int(FileTensor(chunk.file, chunk.offset, torch.uint8, (1,)).read_cpu()[0].item())
         last_byte = int(
-            FileTensor(
-                FileSlice(chunk.file_ref, chunk.slice.offset + chunk.nbytes - 1, 1), torch.uint8, (1,)
-            ).read_cpu()[0].item()
+            FileTensor(chunk.file, chunk.offset + chunk.nbytes - 1, torch.uint8, (1,)).read_cpu()[0].item()
         )
         edges.append((first_byte, last_byte))
     return edges

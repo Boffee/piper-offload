@@ -205,9 +205,9 @@ def test_single_safetensors_manifest_pin_manager_and_transfer_lease(
         entries[name] = entry
 
     # Leading 1-byte "pad" tensor forces an odd, non-page-aligned offset (head_pad != 0).
-    assert entries["weight"].slice.offset % 4096 != 0
-    assert entries["weight"].slice.offset % 4 != 0
-    assert entries["scalar"].slice.offset % 4096 != 0
+    assert entries["weight"].offset % 4096 != 0
+    assert entries["weight"].offset % 4 != 0
+    assert entries["scalar"].offset % 4096 != 0
 
     device = torch.device(device_name)
     non_blocking = device.type == "cuda"
@@ -340,7 +340,7 @@ def test_sharded_hf_hub_symlink_manifest_pin_manager_and_transfer_lease(
         entries[name] = entry
     assert entries["layer.0.weight"].file_ref.path == blob_s1.resolve()
     assert entries["layer.1.weight"].file_ref.path == blob_s2.resolve()
-    assert entries["layer.0.weight"].slice.offset % 4 != 0
+    assert entries["layer.0.weight"].offset % 4 != 0
 
     device = torch.device(device_name)
     non_blocking = device.type == "cuda"
@@ -479,8 +479,8 @@ def test_gguf_manifest_slice_rows_expert_slab_pool_lazy_waves(
                     torch.cuda.synchronize(device)
                 _assert_gguf_wave_matches(wave0, expected)
             assert reads == [
-                (experts[0]["qweight"].slice.offset, experts[0]["qweight"].nbytes),
-                (experts[0]["bias"].slice.offset, experts[0]["bias"].nbytes),
+                (experts[0]["qweight"].offset, experts[0]["qweight"].nbytes),
+                (experts[0]["bias"].offset, experts[0]["bias"].nbytes),
             ]
 
             reads.clear()
@@ -490,10 +490,10 @@ def test_gguf_manifest_slice_rows_expert_slab_pool_lazy_waves(
                         torch.cuda.synchronize(device)
                     _assert_gguf_wave_matches(wave, expected)
             assert sorted(reads) == sorted([
-                (experts[1]["qweight"].slice.offset, experts[1]["qweight"].nbytes),
-                (experts[1]["bias"].slice.offset, experts[1]["bias"].nbytes),
-                (experts[2]["qweight"].slice.offset, experts[2]["qweight"].nbytes),
-                (experts[2]["bias"].slice.offset, experts[2]["bias"].nbytes),
+                (experts[1]["qweight"].offset, experts[1]["qweight"].nbytes),
+                (experts[1]["bias"].offset, experts[1]["bias"].nbytes),
+                (experts[2]["qweight"].offset, experts[2]["qweight"].nbytes),
+                (experts[2]["bias"].offset, experts[2]["bias"].nbytes),
             ])
 
             # Warm resident hit performs zero disk reads.
@@ -569,7 +569,7 @@ def test_cuda_delayed_stream_async_buffered_fallback_exact(
     ft_large = manifest["large"]
     assert isinstance(ft_med, FileTensor)
     assert isinstance(ft_large, FileTensor)
-    assert ft_med.slice.offset % 4096 != 0 and ft_med.slice.offset % 4 != 0
+    assert ft_med.offset % 4096 != 0 and ft_med.offset % 4 != 0
 
     device = torch.device("cuda")
     pm, buffered_reads, dst_med, dst_large = _setup_forced_buffered_fallback(mode, monkeypatch, device, medium, large)

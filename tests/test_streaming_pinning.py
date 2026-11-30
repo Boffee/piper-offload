@@ -679,7 +679,7 @@ def test_file_tensor_checkpoint_streams_from_owned_copies(compiled, pins, tmp_pa
             any(ptr <= view_ptr < ptr + size for ptr, size in registered.items())
             for view_ptr in resolved_pointers
         )
-        assert manager.stats.copy_bytes == manager.stats.pinned_bytes > 0
+        assert manager.stats.pinned_bytes > 0
         manager.clear()
         assert manager.stats.pinned_bytes == 0
     finally:
@@ -826,7 +826,7 @@ def test_rotating_file_tensor_models_promotes_between_tier2a_and_tier2b(tmp_path
         # Steady-state rotations promote from Tier 2b in RAM with zero extra disk reads or unregistrations.
         assert len(disk_reads) == cold_reads_after_round0
         assert manager.stats.private_copy_bytes > 0
-        assert manager.stats.copy_bytes <= one_model
+        assert manager.stats.pinned_bytes <= one_model
         assert len(backend.registrations) == 1
         assert not backend.unregistrations
     finally:
