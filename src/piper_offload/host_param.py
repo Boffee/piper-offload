@@ -39,6 +39,13 @@ from .tensor_adapters import (
 )
 from .trellis_adapter import TrellisAdapter
 
+type HostEntry = torch.Tensor | FileTensor | QuantizedEntry | TrellisEntry | GgufEntry
+"""One flat store or adapter entry accepted by :meth:`HostParam.from_entry`.
+
+Public as :data:`~piper_offload.model_store.ModelEntry` and
+:data:`~piper_offload.adapter.AdapterEntry`.
+"""
+
 
 class HostParam:
     """Host storage for one frozen parameter, with GPU-load helpers.
@@ -213,10 +220,7 @@ class HostParam:
         return constructed
 
     @classmethod
-    def from_entry(
-        cls,
-        entry: torch.Tensor | FileTensor | QuantizedEntry | TrellisEntry | GgufEntry,
-    ) -> Self:
+    def from_entry(cls, entry: HostEntry) -> Self:
         """Capture one raw tensor, :class:`FileTensor`, or quantized entry without disk I/O."""
         if isinstance(entry, FileTensor):
             r_adapter = RegularAdapter()

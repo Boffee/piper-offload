@@ -15,7 +15,7 @@ from .file_tensor import FileTensor
 from .gguf_adapter import GgufAdapter
 from .host_buffer import HostBuffer
 from .host_module import HostModuleStore
-from .host_param import HostParam
+from .host_param import HostEntry, HostParam
 from .model_offloader import ModelOffloader
 from .model_partition import _bind_module_store, reserve_shell
 from .offload_config import OffloadConfig, resolve_offload_config
@@ -24,7 +24,7 @@ from .structured_adapter import StructuredHost
 from .tensor_adapters import RegularAdapter, metadata_key, optional_tensor_id
 from .trellis_adapter import TrellisAdapter
 
-type ModelEntry = torch.Tensor | FileTensor | QuantizedEntry | TrellisEntry | GgufEntry
+ModelEntry = HostEntry
 
 
 @dataclass(frozen=True, slots=True)

@@ -12,9 +12,9 @@ from typing import cast
 import torch
 from torch import nn
 
-from .adapter import Adapter
+from .adapter import Adapter, AdapterEntry
 from .model_offloader import ModelOffloader
-from .model_store import ModelStore
+from .model_store import ModelEntry, ModelStore
 from .offload_config import OffloadConfig, validate_offload_config
 from .protocols import ResourceStore
 
@@ -29,10 +29,20 @@ class ModelSpec[M: nn.Module]:
     ``vram_budget_bytes``, and optional compilation for the bound runtime. The factory
     transfers compatible pageable CPU storage to the cached runtime,
     preserving checkpoint-backed mappings.
+
+    With ``entries``, the runtime's weights come from handle-free entries
+    instead: ``entries`` returns the flat parameter/buffer mapping (for
+    example, from a :class:`~piper_offload.CheckpointManifest`) and
+    ``factory`` returns a frozen shell, typically on ``meta``, whose names
+    match it. The spec builds
+    ``ModelStore.from_entries(entries()).bind(factory(), config)`` without
+    reading weight payloads. File-backed weights rest on ``meta`` until
+    activation.
     """
 
     key: str
     factory: Callable[[], M]
+    entries: Callable[[], Mapping[str, ModelEntry]] | None = None
     estimated_cache_bytes: int = 0
     config: OffloadConfig = field(default_factory=OffloadConfig)
 
@@ -41,7 +51,10 @@ class ModelSpec[M: nn.Module]:
 
     def build_store(self) -> ModelOffloader:
         """Build, capture, and bind the cached model runtime."""
-        return ModelOffloader.from_module(self.factory(), self.config)
+        if self.entries is None:
+            return ModelOffloader.from_module(self.factory(), self.config)
+        store = ModelStore.from_entries(self.entries())
+        return store.bind(self.factory(), self.config)
 
     def value(self, store: ResourceStore) -> ModelOffloader:
         """Return the leased model runtime."""
@@ -50,20 +63,25 @@ class ModelSpec[M: nn.Module]:
 
 @dataclass(frozen=True, kw_only=True, slots=True)
 class ModelStoreSpec:
-    """Reusable host-backing store resource built from a frozen model factory.
+    """Reusable host-backing store resource built from a model or entry factory.
 
-    ``factory`` runs once to build a flat :class:`ModelStore` whose host bytes
-    can be bound across multiple target models or offload configurations via
-    :meth:`ModelStore.bind`.
+    ``factory`` runs once and returns either a frozen model, captured with
+    :meth:`ModelStore.from_module`, or a flat parameter/buffer entry mapping,
+    captured handle-free with :meth:`ModelStore.from_entries`. The resulting
+    :class:`ModelStore` can be bound across multiple target models or offload
+    configurations via :meth:`ModelStore.bind`.
     """
 
     key: str
-    factory: Callable[[], nn.Module]
+    factory: Callable[[], nn.Module | Mapping[str, ModelEntry]]
     estimated_cache_bytes: int = 0
 
     def build_store(self) -> ModelStore:
         """Build and capture this reusable flat model store."""
-        return ModelStore.from_module(self.factory())
+        source = self.factory()
+        if isinstance(source, nn.Module):
+            return ModelStore.from_module(source)
+        return ModelStore.from_entries(source)
 
     def value(self, store: ResourceStore) -> ModelStore:
         """Return the leased model store."""
@@ -72,16 +90,17 @@ class ModelStoreSpec:
 
 @dataclass(frozen=True, kw_only=True, slots=True)
 class AdapterSpec:
-    """Adapter resource built from a state-dict factory.
+    """Adapter resource built from a state-dict or entry factory.
 
-    ``dtype`` is forwarded to :meth:`Adapter.from_state_dict`; matching the
+    The factory returns tensors and/or handle-free entries forwarded to
+    :meth:`Adapter.from_entries`, together with ``dtype``; matching the
     model's compute dtype avoids conversion work during merge staging.
     Compatible complete pageable CPU allocations and non-empty views into
     non-resizable storage transfer to the resource, so the caller must not
     mutate factory values after construction. The factory's reserved
-    LoRA-suffixed entries form factor pairs; every other entry is an exact
-    parameter-name physical value used to populate a frozen floating-point
-    meta target.
+    LoRA- and delta-suffixed entries form additive updates; every other entry
+    is an exact parameter-name physical value used to populate a frozen
+    floating-point meta target.
     ``allow_partial_targets`` ignores absent target names and, during merge,
     skips deltas to meta parameters without an active complete value.
     See :class:`Adapter` for composition with strict adapters.
@@ -90,7 +109,7 @@ class AdapterSpec:
     """
 
     key: str
-    factory: Callable[[], Mapping[str, torch.Tensor]]
+    factory: Callable[[], Mapping[str, AdapterEntry]]
     estimated_cache_bytes: int = 0
     dtype: torch.dtype | None = None
     allow_partial_targets: bool = False
@@ -98,7 +117,7 @@ class AdapterSpec:
 
     def build_store(self) -> Adapter:
         """Build and capture this reusable adapter resource."""
-        return Adapter.from_state_dict(
+        return Adapter.from_entries(
             self.factory(),
             dtype=self.dtype,
             allow_partial_targets=self.allow_partial_targets,
