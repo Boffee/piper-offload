@@ -1,4 +1,4 @@
-"""Budgeted host registrations, Tier 2a/2b slab arenas, Direct I/O, and sticky bounce staging.
+"""Budgeted Tier 2a/2b slab arenas, Direct I/O, and sticky bounce staging.
 
 Use the process-wide ``host_pin_manager`` for application registrations. Its
 default budgets are derived from physical RAM (and on Linux the tightest cgroup
@@ -13,31 +13,30 @@ Isolated ``PinManager`` instances can use an injected backend for testing.
 
 Every host transfer runs under a lease, so nothing is read or written while
 it could be evicted, and only transfers that repeat ask the lease to pin:
-streaming/budgeted unit offloading registers its storage; a
-one-shot resident upload leases it pageable.
+streaming/budgeted unit offloading registers its checkpoint spans; a
+one-shot resident upload leases them pageable.
 
-Storage without checkpoint file provenance registers in place using whole
-storage byte ranges (rounded up to whole pages; distinct overlapping raw
-storages are unsupported). Handle-free :class:`FileTensor` descriptors are
-never pinned in place: file backing stays unmodified while Tier 2a allocates a
-page-aligned span inside a pre-pinned ``HostSlabArena`` filled via
-``DirectFileReader`` (``O_DIRECT`` / ``FILE_FLAG_NO_BUFFERING`` with buffered
-fallback). Evicting an idle Tier 2a
-copy under pin pressure demotes it to a Tier 2b private pageable
-``HostSlabArena`` when ``max_private_bytes`` allows, and a later pinning
-acquisition promotes it back in RAM without re-reading disk. Entries stay
-cached under LRU until evicted by budget pressure, invalidated explicitly via
-:meth:`PinManager.forget` or :meth:`PinManager.clear` (deferring until active
-leases close), or finalized with the manager.
+Handle-free :class:`FileTensor` descriptors are cached in chunked slab arenas:
+Tier 2a allocates a page-aligned span inside a pre-pinned ``HostSlabArena``
+filled via ``DirectFileReader`` (``O_DIRECT`` / ``FILE_FLAG_NO_BUFFERING`` with
+buffered fallback). Evicting an idle Tier 2a copy under pin pressure demotes it
+to a Tier 2b private pageable ``HostSlabArena`` when ``max_private_bytes``
+allows, and a later pinning acquisition promotes it back in RAM without
+re-reading disk. Entries stay cached under LRU until evicted by budget
+pressure, invalidated explicitly via :meth:`PinManager.forget` or
+:meth:`PinManager.clear` (deferring until active leases close), or finalized
+with the manager. Plain CPU :class:`torch.Tensor` inputs are never pinned in
+place; they remain pageable on leases and stream to CUDA through the sticky
+``PinnedBounceRing`` when eligible.
 
 Transfers go through :func:`transfer_`, which reuses pre-resolved views on
 open leases without acquiring the manager lock when pinned, or streams
-Tier 2b / uncached checkpoint / pageable CUDA copies through a sticky lazily
+Tier 2b / uncached checkpoint / pageable CPU copies through a sticky lazily
 initialized ``PinnedBounceRing`` when eligible (reported separately via
 ``stats.bounce_bytes``, disabled when ``max_pinned_bytes == 0`` or
 ``bounce_slots == 0``), falling back to bounded positional buffered reads for
-uncached ``FileTensor`` sources. An asynchronous transfer of pinned storage
-outside a lease raises, while a synchronous transfer completes cleanly.
+uncached ``FileTensor`` sources. An asynchronous transfer of pinned Tier 2a
+storage outside a lease raises, while a synchronous transfer completes cleanly.
 """
 
 from __future__ import annotations
@@ -57,10 +56,9 @@ import torch
 
 from . import _host_memory as host_memory
 from . import _transfer_priority as transfer_priority
-from ._host_region import _as_flat_uint8, _retain_storage
+from ._host_region import _as_flat_uint8
 from ._host_registration import HostRegistrationBackend, RuntimeHostRegistration
 from ._pin_stores import (
-    EntryKey,
     FileKey,
     HostSource,
     Tier,
@@ -71,8 +69,6 @@ from ._pin_stores import (
     _file_range_key,
     _FileCache,
     _FileEntry,
-    _InPlaceEntry,
-    _InPlacePool,
     _page_rounded,
     _PreparedFileCopy,
 )
@@ -112,8 +108,8 @@ def _validate_int(value: int | None, name: str, *, allow_none: bool = False, pos
 class PinStats:
     """Registration counts and host memory accounting across Tier 2a, Tier 2b, and bounce ring.
 
-    ``pinned_bytes`` equals in-place pinned OS pages (page-rounded) plus
-    ``copy_bytes`` (Tier 2a pinned slab reservation). ``bounce_bytes`` reports
+    ``pinned_bytes`` and ``copy_bytes`` both report Tier 2a pinned slab
+    reservation bytes bounded by ``max_pinned_bytes``. ``bounce_bytes`` reports
     the sticky ``PinnedBounceRing`` reservation separately, and
     ``private_copy_bytes`` counts Tier 2b private pageable slab reservations under
     ``max_private_bytes``.
@@ -135,64 +131,56 @@ class PinStats:
 @dataclass(slots=True)
 class _Request:
     size: int
-    storage: torch.UntypedStorage | None
-    source_slice: FileSlice | None
-    tensors: list[HostSource]
+    source_slice: FileSlice
+    tensors: list[FileTensor]
+
+
+@dataclass(slots=True)
+class _ParsedRequests:
+    file_requests: dict[FileKey, _Request]
+    plain_tensors: tuple[torch.Tensor, ...]
+    plain_pageable_bytes: int
 
 
 @dataclass(slots=True)
 class _LeaseState:
-    pinned: deque[_InPlaceEntry | _FileEntry]
+    pinned: deque[_FileEntry]
     private: deque[_FileEntry]
-    pageable: deque[EntryKey]
+    pageable: deque[FileKey]
     tensors: tuple[HostSource, ...]
     view_ids: deque[int]
 
 
 @dataclass(slots=True)
 class _AcquireState:
-    requests: dict[EntryKey, _Request]
-    held_pinned: dict[EntryKey, _InPlaceEntry | _FileEntry] = field(default_factory=dict)
+    requests: dict[FileKey, _Request]
+    plain_tensors: tuple[torch.Tensor, ...] = ()
+    plain_pageable_bytes: int = 0
+    held_pinned: dict[FileKey, _FileEntry] = field(default_factory=dict)
     held_private: dict[FileKey, _FileEntry] = field(default_factory=dict)
-    created: list[_InPlaceEntry | _FileEntry] = field(default_factory=list)
-    pageable_keys: list[EntryKey] = field(default_factory=list)
-    in_place_misses: list[tuple[int, _Request]] = field(default_factory=list)
+    created: list[_FileEntry] = field(default_factory=list)
+    pageable_keys: list[FileKey] = field(default_factory=list)
     promote_items: list[tuple[_FileEntry, _Request]] = field(default_factory=list)
     cold_misses: list[tuple[FileKey, _Request]] = field(default_factory=list)
     unpromoted_holds: list[_FileEntry] = field(default_factory=list)
     prepared_cold: list[_PreparedFileCopy] = field(default_factory=list)
     prebuilt_views: dict[int, torch.Tensor] = field(default_factory=dict)
-    in_flight: dict[EntryKey, threading.Event] = field(default_factory=dict)
-    protected: set[EntryKey] = field(default_factory=set)
+    in_flight: dict[FileKey, threading.Event] = field(default_factory=dict)
+    protected: set[FileKey] = field(default_factory=set)
 
 
 @dataclass(slots=True)
 class _CleanupState:
     """GC-safe owner holding native resources without referencing ``PinManager``."""
 
-    backend: HostRegistrationBackend
-    in_place_entries: dict[int, _InPlaceEntry]
     file_cache: _FileCache
     bounce_ring: PinnedBounceRing | None = None
     pending_staging: deque[tuple[torch.cuda.Event, torch.Tensor]] = field(default_factory=deque)
-    pending_unregisters: deque[_InPlaceEntry] = field(default_factory=deque)
-
-
-def _unregister_or_retain(backend: HostRegistrationBackend, entry: _InPlaceEntry) -> None:
-    try:
-        backend.unregister(entry.pointer)
-    except Exception:
-        _retain_storage(entry.storage)
 
 
 def _finalize_cleanup_state(state: _CleanupState) -> None:
     with contextlib.suppress(Exception):
         _drain_pending_staging(state.pending_staging)
-    while state.pending_unregisters:
-        _unregister_or_retain(state.backend, state.pending_unregisters.popleft())
-    for entry in list(state.in_place_entries.values()):
-        _unregister_or_retain(state.backend, entry)
-    state.in_place_entries.clear()
     with contextlib.suppress(Exception):
         state.file_cache.reader.close()
     for fentry in list(state.file_cache.entries.values()):
@@ -307,15 +295,16 @@ class TransferLease:
 
 
 class PinManager:
-    """Own in-place host registrations, Tier 2a/2b checkpoint arenas, Direct I/O, and sticky bounce ring.
+    """Own Tier 2a/2b checkpoint arenas, Direct I/O, and the sticky bounce ring.
 
-    A finite ``max_pinned_bytes`` bounds pinned pages across in-place
-    registrations and Tier 2a checkpoint slabs; ``None`` removes the ceiling
-    and evicts idle registrations when the CUDA/HIP runtime refuses capacity.
-    An independent ``max_private_bytes`` bounds Tier 2b private pageable overflow
-    slabs (``0`` disables Tier 2b, ``None`` removes its cap). The optional
-    sticky ``PinnedBounceRing`` is accounted separately in ``stats.bounce_bytes``
-    and is closed on ``clear()`` or when ``max_pinned_bytes == 0``.
+    A finite ``max_pinned_bytes`` bounds Tier 2a pinned checkpoint slabs;
+    ``None`` removes the ceiling and evicts idle copies when the CUDA/HIP
+    runtime refuses capacity. An independent ``max_private_bytes`` bounds
+    Tier 2b private pageable overflow slabs (``0`` disables Tier 2b, ``None``
+    removes its cap). Plain CPU ``torch.Tensor`` inputs stay pageable and
+    stream through the optional sticky ``PinnedBounceRing`` (accounted
+    separately in ``stats.bounce_bytes`` and closed on ``clear()`` or when
+    ``max_pinned_bytes == 0``).
 
     Synchronization uses one non-reentrant ``self._lock`` held only for short
     in-memory state updates — never across backend calls, arena allocations,
@@ -349,24 +338,17 @@ class PinManager:
 
         self._lock = threading.Lock()
         self._backend: HostRegistrationBackend = backend if backend is not None else RuntimeHostRegistration()
-        self._in_place = _InPlacePool(self._lock)
         self._file_cache = _FileCache(slab_bytes=slab_bytes, backend=self._backend)
         self._reader = self._file_cache.reader
         self._tier2a = self._file_cache.tier2a
         self._tier2b = self._file_cache.tier2b
-        self._cleanup = _CleanupState(
-            backend=self._backend,
-            in_place_entries=self._in_place.entries,
-            file_cache=self._file_cache,
-        )
+        self._cleanup = _CleanupState(file_cache=self._file_cache)
 
         # Idle LRUs stay strictly idle-only: entries live here iff leases == 0 and not drop_on_idle.
-        self._pinned_lru: OrderedDict[EntryKey, _InPlaceEntry | _FileEntry] = OrderedDict()
+        self._pinned_lru: OrderedDict[FileKey, _FileEntry] = OrderedDict()
         self._private_lru: OrderedDict[FileKey, _FileEntry] = OrderedDict()
-        self._pageable: dict[EntryKey, tuple[int, int]] = {}
-        self._in_flight: dict[EntryKey, threading.Event] = {}
-        self._pending_in_place_bytes = 0
-        self._pending_unregisters = self._cleanup.pending_unregisters
+        self._pageable: dict[FileKey, int] = {}
+        self._in_flight: dict[FileKey, threading.Event] = {}
         self._abandoned_leases: deque[int] = deque()
         self._clear_gen = 0
 
@@ -395,20 +377,18 @@ class PinManager:
         """Set the pin budget, or ``None`` to register up to the runtime's capacity."""
         _validate_int(value, "max_pinned_bytes", allow_none=True)
         reaped_states: list[_LeaseState] = []
-        drop_ip: list[_InPlaceEntry] = []
         drop_2a: list[ArenaAllocation] = []
         drop_2b: list[ArenaAllocation] = []
         ring_to_close: PinnedBounceRing | None = None
         with self._lock:
-            self._take_pending_unregisters_locked(drop_ip)
-            self._reap_abandoned_leases_locked(reaped_states, drop_ip, drop_2a, drop_2b)
+            self._reap_abandoned_leases_locked(reaped_states, drop_2a, drop_2b)
             self._max_pinned_bytes = value
             if value == 0:
                 self._clear_gen += 1
                 ring_to_close, self._cleanup.bounce_ring = self._cleanup.bounce_ring, None
         self._clear_state_tensors(reaped_states)
         try:
-            self._finish_dropped(drop_ip, drop_2a, drop_2b)
+            self._finish_dropped(drop_2a, drop_2b)
             if value is not None:
                 self._enforce_budgets()
         finally:
@@ -425,40 +405,33 @@ class PinManager:
         """Set the Tier 2b private overflow budget, ``0`` to disable, or ``None`` for unbounded."""
         _validate_int(value, "max_private_bytes", allow_none=True)
         reaped_states: list[_LeaseState] = []
-        drop_ip: list[_InPlaceEntry] = []
         drop_2a: list[ArenaAllocation] = []
         drop_2b: list[ArenaAllocation] = []
         with self._lock:
-            self._take_pending_unregisters_locked(drop_ip)
-            self._reap_abandoned_leases_locked(reaped_states, drop_ip, drop_2a, drop_2b)
+            self._reap_abandoned_leases_locked(reaped_states, drop_2a, drop_2b)
             self._max_private_bytes = value
         self._clear_state_tensors(reaped_states)
-        self._finish_dropped(drop_ip, drop_2a, drop_2b)
+        self._finish_dropped(drop_2a, drop_2b)
         if value is not None:
             self._enforce_budgets()
 
     @property
     def stats(self) -> PinStats:
         reaped_states: list[_LeaseState] = []
-        drop_ip: list[_InPlaceEntry] = []
         drop_2a: list[ArenaAllocation] = []
         drop_2b: list[ArenaAllocation] = []
         with self._lock:
-            self._take_pending_unregisters_locked(drop_ip)
-            self._reap_abandoned_leases_locked(reaped_states, drop_ip, drop_2a, drop_2b)
+            self._reap_abandoned_leases_locked(reaped_states, drop_2a, drop_2b)
         self._clear_state_tensors(reaped_states)
-        if drop_ip or drop_2a or drop_2b:
-            self._finish_dropped(drop_ip, drop_2a, drop_2b)
+        if drop_2a or drop_2b:
+            self._finish_dropped(drop_2a, drop_2b)
 
         with self._lock:
             max_pinned = self._max_pinned_bytes
             max_private = self._max_private_bytes
-            in_place = self._in_place.pinned_bytes
-            registrations = len(self._in_place.entries) + self._file_cache.pinned_count
+            registrations = self._file_cache.pinned_count
             idle = len(self._pinned_lru)
             active_leases = len(self._leases)
-            in_place_reg_fails = self._in_place.registration_failures
-            in_place_unreg_fails = self._in_place.unregistration_failures
             ring = self._cleanup.bounce_ring
             retired_bounce_reg = self._retired_bounce_reg_failures
             retired_bounce_unreg = self._retired_bounce_unreg_failures
@@ -471,14 +444,12 @@ class PinManager:
         copy_bytes = tier2a_stats.reserved_bytes
         return PinStats(
             max_pinned_bytes=max_pinned,
-            pinned_bytes=in_place + copy_bytes,
+            pinned_bytes=copy_bytes,
             registrations=registrations,
             idle_registrations=idle,
             active_leases=active_leases,
-            registration_failures=in_place_reg_fails + tier2a_stats.registration_failures + bounce_reg_fails,
-            unregistration_failures=(
-                in_place_unreg_fails + tier2a_stats.unregistration_failures + bounce_unreg_fails
-            ),
+            registration_failures=tier2a_stats.registration_failures + bounce_reg_fails,
+            unregistration_failures=tier2a_stats.unregistration_failures + bounce_unreg_fails,
             copy_bytes=copy_bytes,
             max_private_bytes=max_private,
             private_copy_bytes=tier2b_stats.reserved_bytes,
@@ -490,18 +461,20 @@ class PinManager:
     # ------------------------------------------------------------------
 
     @staticmethod
-    def _requests(tensors: Iterable[HostSource]) -> dict[EntryKey, _Request]:
-        requests: dict[EntryKey, _Request] = {}
+    def _requests(tensors: Iterable[HostSource]) -> _ParsedRequests:
+        file_requests: dict[FileKey, _Request] = {}
+        plain_tensors: list[torch.Tensor] = []
+        plain_storages: dict[int, int] = {}
         seen: set[int] = set()
         for item in tensors:
             if isinstance(item, FileTensor):
                 if id(item) in seen or item.nbytes == 0:
                     continue
                 seen.add(id(item))
-                key: EntryKey = _file_range_key(item)
-                req = requests.get(key)
+                key = _file_range_key(item)
+                req = file_requests.get(key)
                 if req is None:
-                    requests[key] = _Request(item.nbytes, None, item.slice, [item])
+                    file_requests[key] = _Request(item.nbytes, item.slice, [item])
                 else:
                     req.tensors.append(item)
                 continue
@@ -514,43 +487,33 @@ class PinManager:
             seen.add(id(item))
             storage = item.untyped_storage()
             pointer = storage.data_ptr()
-            req = requests.get(pointer)
-            if req is None:
-                requests[pointer] = _Request(storage.nbytes(), storage, None, [item])
-            elif req.size != storage.nbytes():
+            prev_size = plain_storages.get(pointer)
+            if prev_size is None:
+                plain_storages[pointer] = storage.nbytes()
+            elif prev_size != storage.nbytes():
                 raise ValueError("Overlapping host storage ranges must use views of one storage")
-            else:
-                req.tensors.append(item)
-        return requests
+            plain_tensors.append(item)
+        return _ParsedRequests(
+            file_requests=file_requests,
+            plain_tensors=tuple(plain_tensors),
+            plain_pageable_bytes=sum(plain_storages.values()),
+        )
 
-    def _entry_locked(self, key: EntryKey) -> _InPlaceEntry | _FileEntry | None:
-        if isinstance(key, int):
-            return self._in_place.entries.get(key)
+    def _entry_locked(self, key: FileKey) -> _FileEntry | None:
         return self._file_cache.entries.get(key)
 
-    def _pinned_entry_locked(self, key: EntryKey) -> _InPlaceEntry | _FileEntry | None:
-        if isinstance(key, int):
-            return self._in_place.entries.get(key)
+    def _pinned_entry_locked(self, key: FileKey) -> _FileEntry | None:
         cand = self._file_cache.entries.get(key)
         return cand if cand is not None and cand.tier is Tier.PINNED else None
 
-    def _validate_sizes_locked(self, requests: dict[EntryKey, _Request]) -> None:
-        for key, req in requests.items():
-            if not isinstance(key, int):
-                continue
-            self._in_place.validate_size(key, req.size)
-            pageable = self._pageable.get(key)
-            if pageable is not None and pageable[0] != req.size:
-                raise ValueError("Overlapping host storage ranges must use views of one storage")
-
-    def _first_in_flight_locked(self, keys: Iterable[EntryKey]) -> threading.Event | None:
+    def _first_in_flight_locked(self, keys: Iterable[FileKey]) -> threading.Event | None:
         for key in keys:
             ev = self._in_flight.get(key)
             if ev is not None:
                 return ev
         return None
 
-    def _clear_in_flight_locked(self, keys: Iterable[EntryKey]) -> list[threading.Event]:
+    def _clear_in_flight_locked(self, keys: Iterable[FileKey]) -> list[threading.Event]:
         events: list[threading.Event] = []
         for key in keys:
             ev = self._in_flight.pop(key, None)
@@ -574,8 +537,8 @@ class PinManager:
 
     def _hold_pinned_locked(
         self,
-        entry: _InPlaceEntry | _FileEntry,
-        held_pinned: dict[EntryKey, _InPlaceEntry | _FileEntry],
+        entry: _FileEntry,
+        held_pinned: dict[FileKey, _FileEntry],
         *,
         clear_drop_on_idle: bool,
     ) -> None:
@@ -586,29 +549,26 @@ class PinManager:
         self._pinned_lru.pop(entry.key, None)
         held_pinned[entry.key] = entry
 
-    def _hold_pageable_locked(self, key: EntryKey, size: int) -> int:
-        prev = self._pageable.get(key)
-        count = 1 if prev is None else prev[1] + 1
-        self._pageable[key] = (size, count)
+    def _hold_pageable_locked(self, key: FileKey) -> int:
+        count = self._pageable.get(key, 0) + 1
+        self._pageable[key] = count
         return count
 
-    def _release_pageable_locked(self, keys: Iterable[EntryKey]) -> None:
+    def _release_pageable_locked(self, keys: Iterable[FileKey]) -> None:
         for key in keys:
-            size, count = self._pageable[key]
+            count = self._pageable[key]
             if count > 1:
-                self._pageable[key] = (size, count - 1)
+                self._pageable[key] = count - 1
             else:
                 del self._pageable[key]
 
     def _hold_private_if_available_locked(
         self,
-        keys: Sequence[EntryKey],
-        requests: dict[EntryKey, _Request],
+        keys: Sequence[FileKey],
+        requests: dict[FileKey, _Request],
         held_private: dict[FileKey, _FileEntry],
     ) -> None:
         for key in keys:
-            if isinstance(key, int):
-                continue
             entry = self._file_cache.entries.get(key)
             req = requests[key]
             if entry is not None and entry.tier is Tier.PRIVATE and entry.size == req.size:
@@ -616,27 +576,12 @@ class PinManager:
                 self._private_lru.pop(key, None)
                 held_private[key] = entry
 
-    def _mark_unregistering_locked(self, entry: _InPlaceEntry, drop_ip: list[_InPlaceEntry]) -> None:
-        assert entry.pointer not in self._in_flight
-        self._in_flight[entry.pointer] = threading.Event()
-        drop_ip.append(entry)
-
-    def _take_pending_unregisters_locked(self, drop_ip: list[_InPlaceEntry]) -> None:
-        while self._pending_unregisters:
-            self._mark_unregistering_locked(self._pending_unregisters.popleft(), drop_ip)
-
     def _detach_idle_entry_locked(
         self,
-        entry: _InPlaceEntry | _FileEntry,
-        drop_ip: list[_InPlaceEntry],
+        entry: _FileEntry,
         drop_2a: list[ArenaAllocation],
         drop_2b: list[ArenaAllocation],
     ) -> None:
-        if isinstance(entry, _InPlaceEntry):
-            self._pinned_lru.pop(entry.pointer, None)
-            if self._in_place.detach_locked(entry):
-                self._mark_unregistering_locked(entry, drop_ip)
-            return
         self._pinned_lru.pop(entry.key, None)
         self._private_lru.pop(entry.key, None)
         was_pinned = entry.tier is Tier.PINNED
@@ -646,10 +591,9 @@ class PinManager:
 
     def _release_entries_locked(
         self,
-        entries: deque[_InPlaceEntry | _FileEntry] | deque[_FileEntry],
+        entries: deque[_FileEntry],
         *,
         from_pin_lease: bool,
-        drop_ip: list[_InPlaceEntry],
         drop_2a: list[ArenaAllocation],
         drop_2b: list[ArenaAllocation],
     ) -> None:
@@ -662,8 +606,8 @@ class PinManager:
             assert entry.leases >= entry.pin_leases
             if entry.leases == 0:
                 if entry.drop_on_idle:
-                    self._detach_idle_entry_locked(entry, drop_ip, drop_2a, drop_2b)
-                elif isinstance(entry, _FileEntry) and entry.tier is Tier.PRIVATE:
+                    self._detach_idle_entry_locked(entry, drop_2a, drop_2b)
+                elif entry.tier is Tier.PRIVATE:
                     self._private_lru[entry.key] = entry
                     self._private_lru.move_to_end(entry.key)
                 else:
@@ -673,7 +617,6 @@ class PinManager:
     def _detach_lease_locked(
         self,
         key: int,
-        drop_ip: list[_InPlaceEntry],
         drop_2a: list[ArenaAllocation],
         drop_2b: list[ArenaAllocation],
     ) -> _LeaseState | None:
@@ -684,17 +627,16 @@ class PinManager:
         while state.pageable:
             self._release_pageable_locked((state.pageable.popleft(),))
         self._release_entries_locked(
-            state.private, from_pin_lease=False, drop_ip=drop_ip, drop_2a=drop_2a, drop_2b=drop_2b
+            state.private, from_pin_lease=False, drop_2a=drop_2a, drop_2b=drop_2b
         )
         self._release_entries_locked(
-            state.pinned, from_pin_lease=True, drop_ip=drop_ip, drop_2a=drop_2a, drop_2b=drop_2b
+            state.pinned, from_pin_lease=True, drop_2a=drop_2a, drop_2b=drop_2b
         )
         return self._leases.pop(key)
 
     def _reap_abandoned_leases_locked(
         self,
         reaped_states: list[_LeaseState],
-        drop_ip: list[_InPlaceEntry],
         drop_2a: list[ArenaAllocation],
         drop_2b: list[ArenaAllocation],
     ) -> None:
@@ -703,43 +645,12 @@ class PinManager:
                 key = self._abandoned_leases.popleft()
             except IndexError:
                 break
-            released = self._detach_lease_locked(key, drop_ip, drop_2a, drop_2b)
+            released = self._detach_lease_locked(key, drop_2a, drop_2b)
             if released is not None:
                 reaped_states.append(released)
 
-    def _finish_dropped_in_place(self, drop_ip: list[_InPlaceEntry]) -> int:
-        failed = 0
-        unregistered: list[int] = []
-        pending_events: list[threading.Event] = []
-        try:
-            while drop_ip:
-                entry = drop_ip[0]
-                failed += int(not self._in_place.unregister_detached(self._backend, entry))
-                drop_ip.pop(0)
-                unregistered.append(entry.pointer)
-                with self._lock:
-                    pending_events.extend(self._clear_in_flight_locked(unregistered))
-                    unregistered.clear()
-                self._signal_events(pending_events)
-                pending_events.clear()
-        finally:
-            if unregistered or drop_ip or pending_events:
-                with self._lock:
-                    clear_keys = [*unregistered, *(entry.pointer for entry in drop_ip)]
-                    if clear_keys:
-                        pending_events.extend(self._clear_in_flight_locked(clear_keys))
-                    unregistered.clear()
-                    if drop_ip:
-                        self._pending_unregisters.extendleft(reversed(drop_ip))
-                try:
-                    self._signal_events(pending_events)
-                finally:
-                    pending_events.clear()
-        return failed
-
     def _finish_dropped(
         self,
-        drop_ip: list[_InPlaceEntry],
         drop_2a: list[ArenaAllocation],
         drop_2b: list[ArenaAllocation],
     ) -> int:
@@ -747,22 +658,19 @@ class PinManager:
         had_2a = bool(drop_2a)
         had_2b = bool(drop_2b)
         try:
-            failed += self._finish_dropped_in_place(drop_ip)
+            while drop_2a:
+                drop_2a.pop().release()
         finally:
             try:
-                while drop_2a:
-                    drop_2a.pop().release()
+                while drop_2b:
+                    drop_2b.pop().release()
             finally:
                 try:
-                    while drop_2b:
-                        drop_2b.pop().release()
+                    if had_2a:
+                        failed += self._tier2a.trim_empty(0)
                 finally:
-                    try:
-                        if had_2a:
-                            failed += self._tier2a.trim_empty(0)
-                    finally:
-                        if had_2b:
-                            self._tier2b.trim_empty(0)
+                    if had_2b:
+                        self._tier2b.trim_empty(0)
         return failed
 
     # ------------------------------------------------------------------
@@ -774,11 +682,8 @@ class PinManager:
         built: dict[int, torch.Tensor] = {}
         try:
             for key, req in state.requests.items():
-                if isinstance(key, int):
-                    continue
-                pinned = state.held_pinned.get(key)
-                entry = pinned if isinstance(pinned, _FileEntry) else state.held_private.get(key)
-                if not isinstance(entry, _FileEntry):
+                entry = state.held_pinned.get(key) or state.held_private.get(key)
+                if entry is None:
                     continue
                 alloc = entry.alloc
                 for source in req.tensors:
@@ -786,7 +691,6 @@ class PinManager:
                     if tid in built:
                         continue
                     cached_view = state.prebuilt_views.get(tid)
-                    assert isinstance(source, FileTensor)
                     built[tid] = (
                         cached_view if cached_view is not None else _alloc_view_for_source(alloc, source)
                     )
@@ -801,7 +705,9 @@ class PinManager:
         self._next_lease += 1
         pageable_keys = tuple(key for key in state.requests if key not in state.held_pinned)
         registered_bytes = sum(e.size for e in state.held_pinned.values())
-        pageable_bytes = sum(state.requests[key].size for key in pageable_keys)
+        pageable_bytes = state.plain_pageable_bytes + sum(
+            state.requests[key].size for key in pageable_keys
+        )
 
         prepared: list[tuple[int, tuple[torch.Tensor, int, bool]]] = []
         view_ids: deque[int] = deque()
@@ -816,15 +722,12 @@ class PinManager:
                 elif tid in built_views:
                     prepared.append((tid, (built_views[tid], 1, is_pinned)))
                     view_ids.append(tid)
-                elif isinstance(source, torch.Tensor):
-                    prepared.append((tid, (source, 1, is_pinned)))
-                    view_ids.append(tid)
 
         lease_state = _LeaseState(
             pinned=deque(state.held_pinned.values()),
             private=deque(state.held_private.values()),
             pageable=deque(pageable_keys),
-            tensors=tuple(src for req in state.requests.values() for src in req.tensors),
+            tensors=(*state.plain_tensors, *(src for req in state.requests.values() for src in req.tensors)),
             view_ids=view_ids,
         )
         lease = PinLease(self, lease_key, registered_bytes, pageable_bytes)
@@ -856,26 +759,20 @@ class PinManager:
 
     def _close_lease(self, key: int) -> None:
         reaped_states: list[_LeaseState] = []
-        drop_ip: list[_InPlaceEntry] = []
         drop_2a: list[ArenaAllocation] = []
         drop_2b: list[ArenaAllocation] = []
         with self._lock:
-            self._take_pending_unregisters_locked(drop_ip)
-            self._reap_abandoned_leases_locked(reaped_states, drop_ip, drop_2a, drop_2b)
-            released = self._detach_lease_locked(key, drop_ip, drop_2a, drop_2b)
+            self._reap_abandoned_leases_locked(reaped_states, drop_2a, drop_2b)
+            released = self._detach_lease_locked(key, drop_2a, drop_2b)
             if released is not None:
                 reaped_states.append(released)
         self._clear_state_tensors(reaped_states)
-        self._finish_dropped(drop_ip, drop_2a, drop_2b)
+        self._finish_dropped(drop_2a, drop_2b)
         self._enforce_budgets()
 
     # ------------------------------------------------------------------
     # Off-lock eviction and budget enforcement
     # ------------------------------------------------------------------
-
-    def _pinned_bytes_snapshot(self) -> tuple[int | None, int]:
-        with self._lock:
-            return self._max_pinned_bytes, self._in_place.pinned_bytes + self._pending_in_place_bytes
 
     def _evict_one_private(self) -> bool:
         popped: _FileEntry | None = None
@@ -903,20 +800,14 @@ class PinManager:
                 return False
 
     def _pop_one_pinned_idle_locked(
-        self, protected: AbstractSet[EntryKey], priv_budget: int | None
-    ) -> tuple[_InPlaceEntry | None, ArenaAllocation | None, _FileEntry | None]:
+        self, protected: AbstractSet[FileKey], priv_budget: int | None
+    ) -> tuple[ArenaAllocation | None, _FileEntry | None]:
         while self._pinned_lru:
             key = next((k for k in self._pinned_lru if k not in protected and k not in self._in_flight), None)
             if key is None:
-                return None, None, None
+                return None, None
             entry = self._pinned_lru.pop(key)
             assert entry.leases == 0
-            if isinstance(entry, _InPlaceEntry):
-                if self._in_place.detach_locked(entry):
-                    assert entry.pointer not in self._in_flight
-                    self._in_flight[entry.pointer] = threading.Event()
-                    return entry, None, None
-                continue
             should_demote = (
                 not entry.drop_on_idle
                 and priv_budget != 0
@@ -925,11 +816,11 @@ class PinManager:
             if not should_demote:
                 drop_2a = self._file_cache.detach_locked(entry)
                 if drop_2a is not None:
-                    return None, drop_2a, None
+                    return drop_2a, None
                 continue
             entry.leases += 1
-            return None, None, entry
-        return None, None, None
+            return None, entry
+        return None, None
 
     def _finish_demote_locked(
         self, entry: _FileEntry, priv_alloc: ArenaAllocation | None
@@ -987,13 +878,10 @@ class PinManager:
             if release_2a is not None:
                 release_2a.release()
 
-    def _evict_one_pinned_idle(self, *, protected: AbstractSet[EntryKey]) -> bool:
+    def _evict_one_pinned_idle(self, *, protected: AbstractSet[FileKey]) -> bool:
         with self._lock:
             priv_budget = self._max_private_bytes
-            in_place_entry, drop_2a, demote_entry = self._pop_one_pinned_idle_locked(protected, priv_budget)
-        if in_place_entry is not None:
-            self._finish_dropped([in_place_entry], [], [])
-            return True
+            drop_2a, demote_entry = self._pop_one_pinned_idle_locked(protected, priv_budget)
         if drop_2a is not None:
             drop_2a.release()
             return True
@@ -1003,46 +891,36 @@ class PinManager:
         return True
 
     def _evict_pinned_to_fit(
-        self, target_pinned: int | None, *, protected: AbstractSet[EntryKey] = frozenset()
+        self, target_pinned: int, *, protected: AbstractSet[FileKey] = frozenset()
     ) -> bool:
         while True:
-            cur_budget, in_place = self._pinned_bytes_snapshot()
-            effective = cur_budget if target_pinned is None else (
-                target_pinned if cur_budget is None else min(target_pinned, cur_budget)
-            )
-            if effective is None:
-                return True
-            self._tier2a.trim_empty(max(0, effective - in_place))
-            cur_budget, in_place = self._pinned_bytes_snapshot()
-            effective = cur_budget if target_pinned is None else (
-                target_pinned if cur_budget is None else min(target_pinned, cur_budget)
-            )
-            if effective is None:
-                return True
-            if in_place + self._tier2a.reserved_bytes <= effective:
+            with self._lock:
+                cur_budget = self._max_pinned_bytes
+            effective = target_pinned if cur_budget is None else min(target_pinned, cur_budget)
+            self._tier2a.trim_empty(effective)
+            if self._tier2a.reserved_bytes <= effective:
                 return True
             if not self._evict_one_pinned_idle(protected=protected):
-                self._tier2a.trim_empty(max(0, effective - self._pinned_bytes_snapshot()[1]))
-                return self._pinned_bytes_snapshot()[1] + self._tier2a.reserved_bytes <= effective
+                self._tier2a.trim_empty(effective)
+                return self._tier2a.reserved_bytes <= effective
 
-    def _evict_for_runtime_retry(self, target_bytes: int, *, protected: AbstractSet[EntryKey]) -> bool:
-        before = self._pinned_bytes_snapshot()[1] + self._tier2a.reserved_bytes
+    def _evict_for_runtime_retry(self, target_bytes: int, *, protected: AbstractSet[FileKey]) -> bool:
+        before = self._tier2a.reserved_bytes
         while True:
             self._tier2a.trim_empty(0)
-            cur = self._pinned_bytes_snapshot()[1] + self._tier2a.reserved_bytes
+            cur = self._tier2a.reserved_bytes
             if before - cur >= target_bytes:
                 return True
             if not self._evict_one_pinned_idle(protected=protected):
                 self._tier2a.trim_empty(0)
-                return self._pinned_bytes_snapshot()[1] + self._tier2a.reserved_bytes < before
+                return self._tier2a.reserved_bytes < before
 
     def _enforce_budgets(self) -> None:
         while True:
             with self._lock:
                 pin_budget = self._max_pinned_bytes
-                in_place = self._in_place.pinned_bytes + self._pending_in_place_bytes
             pin_ok = True
-            if pin_budget is not None and in_place + self._tier2a.reserved_bytes > pin_budget:
+            if pin_budget is not None and self._tier2a.reserved_bytes > pin_budget:
                 pin_ok = self._evict_pinned_to_fit(pin_budget)
 
             with self._lock:
@@ -1054,13 +932,12 @@ class PinManager:
             with self._lock:
                 pin_b2 = self._max_pinned_bytes
                 priv_b2 = self._max_private_bytes
-                ip2 = self._in_place.pinned_bytes + self._pending_in_place_bytes
                 more_pin = pin_b2 is not None and bool(self._pinned_lru)
                 more_priv = priv_b2 is not None and bool(self._private_lru)
             pin_over = (
                 more_pin
                 and pin_b2 is not None
-                and ip2 + self._tier2a.reserved_bytes > pin_b2
+                and self._tier2a.reserved_bytes > pin_b2
                 and (pin_ok or pin_b2 != pin_budget)
             )
             priv_over = (
@@ -1073,25 +950,30 @@ class PinManager:
                 return
 
     # ------------------------------------------------------------------
-    # Acquisition (single-lock state claims + off-lock registration & Direct I/O)
+    # Acquisition (single-lock state claims + off-lock Direct I/O)
     # ------------------------------------------------------------------
 
     def _try_fast_acquire_locked(
-        self, requests: dict[EntryKey, _Request], *, pin: bool
+        self, parsed: _ParsedRequests, *, pin: bool
     ) -> _AcquireState | None:
-        state = _AcquireState(requests=requests)
+        requests = parsed.file_requests
+        state = _AcquireState(
+            requests=requests,
+            plain_tensors=parsed.plain_tensors,
+            plain_pageable_bytes=parsed.plain_pageable_bytes,
+        )
         if not pin or self._max_pinned_bytes == 0:
-            for key, req in requests.items():
+            for key in requests:
                 pinned = self._pinned_entry_locked(key)
                 if pinned is not None:
                     self._hold_pinned_locked(pinned, state.held_pinned, clear_drop_on_idle=pin)
                 else:
-                    self._hold_pageable_locked(key, req.size)
+                    self._hold_pageable_locked(key)
                     state.pageable_keys.append(key)
             self._hold_private_if_available_locked(state.pageable_keys, requests, state.held_private)
             return state
 
-        matched: list[_InPlaceEntry | _FileEntry] = []
+        matched: list[_FileEntry] = []
         for key, req in requests.items():
             entry = self._pinned_entry_locked(key)
             if entry is None or entry.size != req.size:
@@ -1101,21 +983,24 @@ class PinManager:
             self._hold_pinned_locked(entry, state.held_pinned, clear_drop_on_idle=True)
         return state
 
-    def _claim_slow_acquire_locked(self, requests: dict[EntryKey, _Request]) -> _AcquireState:
-        state = _AcquireState(requests=requests)
+    def _claim_slow_acquire_locked(self, parsed: _ParsedRequests) -> _AcquireState:
+        requests = parsed.file_requests
+        state = _AcquireState(
+            requests=requests,
+            plain_tensors=parsed.plain_tensors,
+            plain_pageable_bytes=parsed.plain_pageable_bytes,
+        )
         for key, req in requests.items():
             entry = self._entry_locked(key)
-            if entry is not None and (isinstance(entry, _InPlaceEntry) or entry.tier is Tier.PINNED):
+            if entry is not None and entry.tier is Tier.PINNED:
                 self._hold_pinned_locked(entry, state.held_pinned, clear_drop_on_idle=True)
                 continue
 
-            pageable_count = self._hold_pageable_locked(key, req.size)
+            pageable_count = self._hold_pageable_locked(key)
             state.pageable_keys.append(key)
             if pageable_count > 1 or self._max_pinned_bytes == 0:
                 continue
-            if isinstance(key, int):
-                state.in_place_misses.append((key, req))
-            elif isinstance(entry, _FileEntry) and entry.tier is Tier.PRIVATE and entry.leases == 0:
+            if entry is not None and entry.tier is Tier.PRIVATE and entry.leases == 0:
                 entry.leases += 1
                 entry.drop_on_idle = False
                 self._private_lru.pop(key, None)
@@ -1132,47 +1017,21 @@ class PinManager:
         state.protected.update(state.in_flight)
         return state
 
-    def _reserve_in_place_budget(self, charged: int, *, protected: AbstractSet[EntryKey]) -> bool:
-        while True:
-            release_on_exit = False
-            with self._lock:
-                budget = self._max_pinned_bytes
-                if budget == 0 or (budget is not None and charged > budget):
-                    return False
-                self._pending_in_place_bytes += charged
-                release_on_exit = True
-            try:
-                cur_2a = self._tier2a.reserved_bytes
-                cur_budget, cur_ip_with_self = self._pinned_bytes_snapshot()
-                if cur_budget == 0 or (cur_budget is not None and charged > cur_budget):
-                    return False
-                if cur_budget is None or cur_ip_with_self + cur_2a <= cur_budget:
-                    release_on_exit = False
-                    return True
-            finally:
-                if release_on_exit:
-                    with self._lock:
-                        self._pending_in_place_bytes -= charged
-
-            if not self._evict_pinned_to_fit(cur_budget - charged, protected=protected):
-                return False
-
     def _confirm_tier2a_allocation(
-        self, alloc: ArenaAllocation, *, protected: AbstractSet[EntryKey]
+        self, alloc: ArenaAllocation, *, protected: AbstractSet[FileKey]
     ) -> bool:
         try:
-            cur_budget, cur_ip = self._pinned_bytes_snapshot()
+            with self._lock:
+                cur_budget = self._max_pinned_bytes
             if cur_budget is not None and (
                 cur_budget == 0
                 or (
-                    cur_ip + self._tier2a.reserved_bytes > cur_budget
+                    self._tier2a.reserved_bytes > cur_budget
                     and not self._evict_pinned_to_fit(cur_budget, protected=protected)
                 )
             ):
                 alloc.release()
-                self._tier2a.trim_empty(
-                    0 if cur_budget == 0 else max(0, cur_budget - cur_ip)
-                )
+                self._tier2a.trim_empty(cur_budget)
                 return False
             return True
         except BaseException:
@@ -1181,20 +1040,16 @@ class PinManager:
             raise
 
     def _alloc_tier2a_span(
-        self, size: int, *, protected: AbstractSet[EntryKey]
+        self, size: int, *, protected: AbstractSet[FileKey]
     ) -> tuple[ArenaAllocation | None, bool]:
         aligned_size = _page_rounded(size)
         while True:
-            budget, in_place = self._pinned_bytes_snapshot()
+            with self._lock:
+                budget = self._max_pinned_bytes
             if budget == 0 or (budget is not None and aligned_size > budget):
                 return None, False
-            avail_2a = None if budget is None else max(0, budget - in_place)
-            if avail_2a is not None and aligned_size > avail_2a:
-                if not self._evict_one_pinned_idle(protected=protected):
-                    return None, False
-                continue
 
-            result = self._tier2a.try_allocate(size, max_bytes=avail_2a)
+            result = self._tier2a.try_allocate(size, max_bytes=budget)
             if result.allocation is not None:
                 confirmed = self._confirm_tier2a_allocation(result.allocation, protected=protected)
                 return (result.allocation if confirmed else None), False
@@ -1204,49 +1059,6 @@ class PinManager:
             if cap_fail and self._evict_for_runtime_retry(aligned_size, protected=protected):
                 continue
             return None, cap_fail
-
-    def _acquire_in_place_misses(self, state: _AcquireState) -> bool:
-        for idx, (pointer, req) in enumerate(state.in_place_misses):
-            charged = _page_rounded(req.size)
-            if not self._reserve_in_place_budget(charged, protected=state.protected):
-                with self._lock:
-                    events = self._clear_in_flight_locked((pointer,))
-                state.in_flight.pop(pointer, None)
-                self._signal_events(events)
-                continue
-
-            status: str | None = None
-            try:
-                status = self._in_place.register_with_retry(
-                    self._backend,
-                    pointer,
-                    req.size,
-                    on_capacity_retry=lambda target: self._evict_for_runtime_retry(
-                        target, protected=state.protected
-                    ),
-                )
-            finally:
-                events: list[threading.Event] = []
-                clear_keys: list[EntryKey] = []
-                with self._lock:
-                    self._pending_in_place_bytes -= charged
-                    if status is not None:
-                        tail_keys = [p for p, _ in state.in_place_misses[idx + 1 :]] if status == "capacity" else []
-                        clear_keys = [pointer, *tail_keys]
-                        events = self._clear_in_flight_locked(clear_keys)
-                        if status == "ok":
-                            assert req.storage is not None
-                            entry = self._in_place.commit_entry_locked(pointer, req.size, req.storage)
-                            self._hold_pinned_locked(entry, state.held_pinned, clear_drop_on_idle=True)
-                            state.created.append(entry)
-                            state.protected.add(pointer)
-                            self._release_pageable_locked((pointer,))
-                for key in clear_keys:
-                    state.in_flight.pop(key, None)
-                self._signal_events(events)
-            if status == "capacity":
-                return True
-        return False
 
     def _promote_one_private(self, state: _AcquireState, new_2a: ArenaAllocation) -> None:
         priv, req = state.promote_items[0]
@@ -1258,7 +1070,6 @@ class PinManager:
             for source in req.tensors:
                 tid = id(source)
                 if tid not in built_for_item:
-                    assert isinstance(source, FileTensor)
                     built_for_item[tid] = _alloc_view_for_source(new_2a, source)
             with self._lock:
                 events = self._clear_in_flight_locked((priv.key,))
@@ -1287,7 +1098,8 @@ class PinManager:
                     (self._tier2b if was_2b else self._tier2a).trim_empty(0)
             self._signal_events(events)
 
-    def _promote_private_misses(self, state: _AcquireState, *, exhausted: bool) -> bool:
+    def _promote_private_misses(self, state: _AcquireState) -> bool:
+        exhausted = False
         while state.promote_items:
             priv, _ = state.promote_items[0]
             if exhausted:
@@ -1316,7 +1128,6 @@ class PinManager:
         for idx, (key, req) in enumerate(state.cold_misses):
             alloc_2a, cap_out = self._alloc_tier2a_span(req.size, protected=state.protected)
             if alloc_2a is not None:
-                assert req.source_slice is not None
                 state.prepared_cold.append(
                     _PreparedFileCopy(key, req.size, req.source_slice, alloc_2a, req.tensors)
                 )
@@ -1339,7 +1150,6 @@ class PinManager:
             for source in item.tensors:
                 tid = id(source)
                 if tid not in built:
-                    assert isinstance(source, FileTensor)
                     built[tid] = _alloc_view_for_source(item.alloc, source)
         return built
 
@@ -1389,7 +1199,6 @@ class PinManager:
     def _finalize_private_holds_locked(
         self,
         state: _AcquireState,
-        drop_ip: list[_InPlaceEntry],
         drop_2a: list[ArenaAllocation],
         drop_2b: list[ArenaAllocation],
     ) -> None:
@@ -1407,7 +1216,7 @@ class PinManager:
                 unused.append(priv)
         if unused:
             self._release_entries_locked(
-                unused, from_pin_lease=False, drop_ip=drop_ip, drop_2a=drop_2a, drop_2b=drop_2b
+                unused, from_pin_lease=False, drop_2a=drop_2a, drop_2b=drop_2b
             )
 
         remaining_pageable = [
@@ -1416,7 +1225,6 @@ class PinManager:
         self._hold_private_if_available_locked(remaining_pageable, state.requests, state.held_private)
 
     def _rollback_slow_acquire(self, state: _AcquireState) -> None:
-        drop_ip: list[_InPlaceEntry] = []
         state.prebuilt_views.clear()
         drop_2a: list[ArenaAllocation] = [item.alloc for item in state.prepared_cold]
         state.prepared_cold.clear()
@@ -1432,39 +1240,35 @@ class PinManager:
                     state.promote_items.clear()
                     state.unpromoted_holds.clear()
                     self._release_entries_locked(
-                        temp_privs, from_pin_lease=False, drop_ip=drop_ip, drop_2a=drop_2a, drop_2b=drop_2b
+                        temp_privs, from_pin_lease=False, drop_2a=drop_2a, drop_2b=drop_2b
                     )
                 self._release_pageable_locked(k for k in state.pageable_keys if k not in state.held_pinned)
                 self._release_entries_locked(
                     deque(state.held_private.values()),
                     from_pin_lease=False,
-                    drop_ip=drop_ip,
                     drop_2a=drop_2a,
                     drop_2b=drop_2b,
                 )
                 self._release_entries_locked(
                     deque(state.held_pinned.values()),
                     from_pin_lease=True,
-                    drop_ip=drop_ip,
                     drop_2a=drop_2a,
                     drop_2b=drop_2b,
                 )
                 for entry in state.created:
                     if entry.leases == 0:
-                        self._detach_idle_entry_locked(entry, drop_ip, drop_2a, drop_2b)
+                        self._detach_idle_entry_locked(entry, drop_2a, drop_2b)
         finally:
             try:
                 self._signal_events(events)
             finally:
-                self._finish_dropped(drop_ip, drop_2a, drop_2b)
+                self._finish_dropped(drop_2a, drop_2b)
 
     def _run_slow_acquire(self, state: _AcquireState) -> PinLease:
-        drop_ip: list[_InPlaceEntry] = []
         drop_2a: list[ArenaAllocation] = []
         drop_2b: list[ArenaAllocation] = []
         try:
-            exhausted = self._acquire_in_place_misses(state)
-            exhausted = self._promote_private_misses(state, exhausted=exhausted)
+            exhausted = self._promote_private_misses(state)
             if not exhausted and state.cold_misses:
                 self._acquire_and_fill_cold_files(state)
             elif state.cold_misses:
@@ -1475,12 +1279,12 @@ class PinManager:
                 self._signal_events(events)
 
             with self._lock:
-                self._finalize_private_holds_locked(state, drop_ip, drop_2a, drop_2b)
+                self._finalize_private_holds_locked(state, drop_2a, drop_2b)
 
-            self._finish_dropped(drop_ip, drop_2a, drop_2b)
+            self._finish_dropped(drop_2a, drop_2b)
             lease = self._finish_lease_off_lock(state)
         except BaseException:
-            self._finish_dropped(drop_ip, drop_2a, drop_2b)
+            self._finish_dropped(drop_2a, drop_2b)
             self._rollback_slow_acquire(state)
             raise
 
@@ -1491,29 +1295,26 @@ class PinManager:
             raise
         return lease
 
-    def _rollback_fast_acquire(self, state: _AcquireState, requests: dict[EntryKey, _Request]) -> None:
-        drop_ip: list[_InPlaceEntry] = []
+    def _rollback_fast_acquire(self, state: _AcquireState, requests: dict[FileKey, _Request]) -> None:
         drop_2a: list[ArenaAllocation] = []
         drop_2b: list[ArenaAllocation] = []
         with self._lock:
             self._release_entries_locked(
                 deque(state.held_private.values()),
                 from_pin_lease=False,
-                drop_ip=drop_ip,
                 drop_2a=drop_2a,
                 drop_2b=drop_2b,
             )
             self._release_entries_locked(
                 deque(state.held_pinned.values()),
                 from_pin_lease=True,
-                drop_ip=drop_ip,
                 drop_2a=drop_2a,
                 drop_2b=drop_2b,
             )
             self._release_pageable_locked(k for k in requests if k not in state.held_pinned)
-        self._finish_dropped(drop_ip, drop_2a, drop_2b)
+        self._finish_dropped(drop_2a, drop_2b)
 
-    def _finish_fast_acquire(self, state: _AcquireState, requests: dict[EntryKey, _Request]) -> PinLease:
+    def _finish_fast_acquire(self, state: _AcquireState, requests: dict[FileKey, _Request]) -> PinLease:
         lease: PinLease | None = None
         try:
             lease = self._finish_lease_off_lock(state)
@@ -1527,34 +1328,55 @@ class PinManager:
                 self._enforce_budgets()
             raise
 
-    def acquire(self, tensors: Iterable[HostSource], *, pin: bool = True) -> PinLease:
-        """Lease whole storages or file slices for a transfer, registering them only if ``pin``."""
-        requests = self._requests(tensors)
-        if not requests:
-            return self._finish_lease_off_lock(_AcquireState(requests=requests))
+    def _acquire_plain_only(self, parsed: _ParsedRequests) -> PinLease:
+        state = _AcquireState(
+            requests={},
+            plain_tensors=parsed.plain_tensors,
+            plain_pageable_bytes=parsed.plain_pageable_bytes,
+        )
+        reaped_states: list[_LeaseState] = []
+        drop_2a: list[ArenaAllocation] = []
+        drop_2b: list[ArenaAllocation] = []
+        with self._lock:
+            self._reap_abandoned_leases_locked(reaped_states, drop_2a, drop_2b)
+            lease = self._commit_lease_locked(state, {})
+        try:
+            self._clear_state_tensors(reaped_states)
+            if drop_2a or drop_2b:
+                self._finish_dropped(drop_2a, drop_2b)
+            if reaped_states:
+                self._enforce_budgets()
+        except BaseException:
+            lease.close()
+            raise
+        return lease
 
+    def acquire(self, tensors: Iterable[HostSource], *, pin: bool = True) -> PinLease:
+        """Lease file slices or CPU storages for a transfer, pinning ``FileTensor`` spans only if ``pin``."""
+        parsed = self._requests(tensors)
+        if not parsed.file_requests:
+            return self._acquire_plain_only(parsed)
+
+        requests = parsed.file_requests
         while True:
-            reaped_states: list[_LeaseState] = []
-            drop_ip: list[_InPlaceEntry] = []
-            drop_2a: list[ArenaAllocation] = []
-            drop_2b: list[ArenaAllocation] = []
+            reaped_states = []
+            drop_2a = []
+            drop_2b = []
             wait_ev: threading.Event | None = None
             fast_state: _AcquireState | None = None
             slow_state: _AcquireState | None = None
             try:
                 with self._lock:
-                    self._take_pending_unregisters_locked(drop_ip)
-                    self._reap_abandoned_leases_locked(reaped_states, drop_ip, drop_2a, drop_2b)
-                    self._validate_sizes_locked(requests)
+                    self._reap_abandoned_leases_locked(reaped_states, drop_2a, drop_2b)
                     wait_ev = self._first_in_flight_locked(requests)
                     if wait_ev is None:
-                        fast_state = self._try_fast_acquire_locked(requests, pin=pin)
+                        fast_state = self._try_fast_acquire_locked(parsed, pin=pin)
                         if fast_state is None:
-                            slow_state = self._claim_slow_acquire_locked(requests)
+                            slow_state = self._claim_slow_acquire_locked(parsed)
             finally:
                 try:
                     self._clear_state_tensors(reaped_states)
-                    self._finish_dropped(drop_ip, drop_2a, drop_2b)
+                    self._finish_dropped(drop_2a, drop_2b)
                 except BaseException:
                     if slow_state is not None:
                         self._rollback_slow_acquire(slow_state)
@@ -1570,19 +1392,18 @@ class PinManager:
             return self._run_slow_acquire(slow_state)
 
     def forget(self, tensors: Iterable[HostSource]) -> None:
-        """Release cached registrations or copies for ``tensors`` once active leases close."""
-        requests = self._requests(tensors)
+        """Release cached Tier 2a/2b copies for ``tensors`` once active leases close."""
+        parsed = self._requests(tensors)
+        requests = parsed.file_requests
         if not requests:
             return
         while True:
             reaped_states: list[_LeaseState] = []
-            drop_ip: list[_InPlaceEntry] = []
             drop_2a: list[ArenaAllocation] = []
             drop_2b: list[ArenaAllocation] = []
             wait_ev: threading.Event | None = None
             with self._lock:
-                self._take_pending_unregisters_locked(drop_ip)
-                self._reap_abandoned_leases_locked(reaped_states, drop_ip, drop_2a, drop_2b)
+                self._reap_abandoned_leases_locked(reaped_states, drop_2a, drop_2b)
                 wait_ev = self._first_in_flight_locked(requests)
                 if wait_ev is None:
                     for key in requests:
@@ -1592,9 +1413,9 @@ class PinManager:
                         if entry.leases > 0:
                             entry.drop_on_idle = True
                         else:
-                            self._detach_idle_entry_locked(entry, drop_ip, drop_2a, drop_2b)
+                            self._detach_idle_entry_locked(entry, drop_2a, drop_2b)
             self._clear_state_tensors(reaped_states)
-            self._finish_dropped(drop_ip, drop_2a, drop_2b)
+            self._finish_dropped(drop_2a, drop_2b)
             if wait_ev is not None:
                 wait_ev.wait()
                 continue
@@ -1604,16 +1425,30 @@ class PinManager:
     # Transfer and sticky bounce staging
     # ------------------------------------------------------------------
 
-    def transfer(self, destination: torch.Tensor, source: HostSource, *, non_blocking: bool) -> None:
-        """Copy ``source`` into ``destination``, routing Tier 2a, Tier 2b, or direct FileSlice cleanly."""
-        if isinstance(source, FileTensor):
-            if source.nbytes == 0:
-                with torch.inference_mode(False):
-                    empty = torch.empty(source.shape, dtype=source.dtype, device="cpu")
-                destination.copy_(empty, non_blocking=non_blocking)
-                return
-        elif source.device.type != "cpu" or source.numel() == 0:
+    def _transfer_plain_tensor(
+        self, destination: torch.Tensor, source: torch.Tensor, *, non_blocking: bool
+    ) -> None:
+        if source.device.type != "cpu" or source.numel() == 0:
             destination.copy_(source, non_blocking=non_blocking)
+            return
+        to_cuda = destination.device.type == "cuda"
+        if to_cuda and self._transfer_unpinned_cuda(destination, source, non_blocking=non_blocking):
+            return
+        if non_blocking and to_cuda:
+            transfer_priority.copy_host_to_device(destination, source)
+            return
+        destination.copy_(source, non_blocking=non_blocking)
+
+    def transfer(self, destination: torch.Tensor, source: HostSource, *, non_blocking: bool) -> None:
+        """Copy ``source`` into ``destination``, routing Tier 2a, Tier 2b, or bounce/direct staging cleanly."""
+        if not isinstance(source, FileTensor):
+            self._transfer_plain_tensor(destination, source, non_blocking=non_blocking)
+            return
+
+        if source.nbytes == 0:
+            with torch.inference_mode(False):
+                empty = torch.empty(source.shape, dtype=source.dtype, device="cpu")
+            destination.copy_(empty, non_blocking=non_blocking)
             return
 
         to_cuda = destination.device.type == "cuda"
@@ -1631,25 +1466,22 @@ class PinManager:
 
         self._transfer_locked_fallback(destination, source, to_cuda=to_cuda, non_blocking=non_blocking)
 
-    def _acquire_leased_hold_locked(
-        self, key: EntryKey, *, is_pinned: bool, from_private: bool
-    ) -> _InPlaceEntry | _FileEntry | None:
+    def _acquire_leased_hold_locked(self, key: FileKey, *, is_pinned: bool) -> _FileEntry | None:
         if is_pinned:
             cand = self._pinned_entry_locked(key)
             if cand is not None:
                 cand.leases += 1
                 self._pinned_lru.pop(key, None)
             return cand
-        if from_private and not isinstance(key, int):
-            priv = self._file_cache.entries.get(key)
-            if priv is not None and priv.tier is Tier.PRIVATE:
-                priv.leases += 1
-                self._private_lru.pop(key, None)
-                return priv
+        priv = self._file_cache.entries.get(key)
+        if priv is not None and priv.tier is Tier.PRIVATE:
+            priv.leases += 1
+            self._private_lru.pop(key, None)
+            return priv
         return None
 
     @staticmethod
-    def _require_pin_lease_for_async(entry: _InPlaceEntry | _FileEntry, *, asynchronous: bool) -> None:
+    def _require_pin_lease_for_async(entry: _FileEntry, *, asynchronous: bool) -> None:
         if asynchronous and entry.pin_leases == 0:
             raise RuntimeError(
                 "Asynchronous transfer of pinned host storage outside a lease; acquire one "
@@ -1658,44 +1490,34 @@ class PinManager:
             )
 
     def _acquire_transfer_hold_locked(
-        self, source: HostSource, *, asynchronous: bool
-    ) -> tuple[torch.Tensor | None, ArenaAllocation | None, bool, _InPlaceEntry | _FileEntry | None]:
-        is_file = isinstance(source, FileTensor)
-        key: EntryKey = _file_range_key(source) if is_file else source.untyped_storage().data_ptr()
-        source_size = source.nbytes if is_file else source.untyped_storage().nbytes()
+        self, source: FileTensor, *, asynchronous: bool
+    ) -> tuple[torch.Tensor | None, ArenaAllocation | None, bool, _FileEntry | None]:
+        key = _file_range_key(source)
 
         leased = self._leased_views.get(id(source))
         if leased is not None:
             view, _count, is_pinned = leased
-            from_private = not is_pinned and view is not source
-            held = self._acquire_leased_hold_locked(key, is_pinned=is_pinned, from_private=from_private)
+            held = self._acquire_leased_hold_locked(key, is_pinned=is_pinned)
             return view, None, is_pinned, held
 
         entry = self._entry_locked(key)
-        if isinstance(entry, _InPlaceEntry):
-            self._require_pin_lease_for_async(entry, asynchronous=asynchronous)
-            entry.leases += 1
-            self._pinned_lru.pop(key, None)
-            assert isinstance(source, torch.Tensor)
-            return source, None, True, entry
-
         if entry is not None:
             if entry.tier is Tier.PINNED:
                 self._require_pin_lease_for_async(entry, asynchronous=asynchronous)
                 entry.leases += 1
                 self._pinned_lru.pop(key, None)
                 return None, entry.alloc, True, entry
-            if entry.size == source_size and (not entry.drop_on_idle or entry.leases > 0):
+            if entry.size == source.nbytes and (not entry.drop_on_idle or entry.leases > 0):
                 entry.leases += 1
                 self._private_lru.pop(entry.key, None)
                 return None, entry.alloc, False, entry
 
-        return (None if is_file else source), None, False, None
+        return None, None, False, None
 
     def _transfer_locked_fallback(
         self,
         destination: torch.Tensor,
-        source: HostSource,
+        source: FileTensor,
         *,
         to_cuda: bool,
         non_blocking: bool,
@@ -1703,17 +1525,15 @@ class PinManager:
         asynchronous = non_blocking and to_cuda
         view: torch.Tensor | None = None
         source_alloc: ArenaAllocation | None = None
-        held_entry: _InPlaceEntry | _FileEntry | None = None
+        held_entry: _FileEntry | None = None
         try:
             with self._lock:
                 view, source_alloc, is_pinned, held_entry = self._acquire_transfer_hold_locked(
                     source, asynchronous=asynchronous
                 )
             if view is None and source_alloc is not None:
-                assert isinstance(source, FileTensor)
                 view = _alloc_view_for_source(source_alloc, source)
             if view is None:
-                assert isinstance(source, FileTensor)
                 self._transfer_uncached_file_tensor(
                     destination, source, to_cuda=to_cuda, non_blocking=non_blocking
                 )
@@ -1736,18 +1556,16 @@ class PinManager:
             view = None
             source_alloc = None
             if held_entry is not None:
-                drop_ip: list[_InPlaceEntry] = []
                 drop_2a: list[ArenaAllocation] = []
                 drop_2b: list[ArenaAllocation] = []
                 with self._lock:
                     self._release_entries_locked(
                         deque([held_entry]),
                         from_pin_lease=False,
-                        drop_ip=drop_ip,
                         drop_2a=drop_2a,
                         drop_2b=drop_2b,
                     )
-                self._finish_dropped(drop_ip, drop_2a, drop_2b)
+                self._finish_dropped(drop_2a, drop_2b)
                 self._enforce_budgets()
 
     def _create_bounce_ring_off_lock(self, clear_gen: int) -> PinnedBounceRing | None:
@@ -1952,33 +1770,31 @@ class PinManager:
     # ------------------------------------------------------------------
 
     def clear(self) -> None:
-        """Release all idle registrations, Tier 2a/2b slabs, and the sticky bounce ring.
+        """Release all idle Tier 2a/2b slabs and the sticky bounce ring.
 
         Active leases stay valid. The sticky bounce ring is detached under lock
         and drained off-lock so concurrent acquisitions never block on
         in-flight ring users. Failed unregistrations detach and retain their
-        storage or backing mapping safely without retry loops.
+        slabs safely without retry loops.
         """
         failed = 0
         reaped_states: list[_LeaseState] = []
-        drop_ip: list[_InPlaceEntry] = []
         drop_2a: list[ArenaAllocation] = []
         drop_2b: list[ArenaAllocation] = []
         to_drain: deque[tuple[torch.cuda.Event, torch.Tensor]] = deque()
         with self._lock:
             self._clear_gen += 1
-            self._take_pending_unregisters_locked(drop_ip)
-            self._reap_abandoned_leases_locked(reaped_states, drop_ip, drop_2a, drop_2b)
+            self._reap_abandoned_leases_locked(reaped_states, drop_2a, drop_2b)
             to_drain.extend(self._cleanup.pending_staging)
             self._cleanup.pending_staging.clear()
             while self._pinned_lru:
                 _, entry = self._pinned_lru.popitem(last=False)
                 assert entry.leases == 0
-                self._detach_idle_entry_locked(entry, drop_ip, drop_2a, drop_2b)
+                self._detach_idle_entry_locked(entry, drop_2a, drop_2b)
             while self._private_lru:
                 _, priv = self._private_lru.popitem(last=False)
                 assert priv.leases == 0
-                self._detach_idle_entry_locked(priv, drop_ip, drop_2a, drop_2b)
+                self._detach_idle_entry_locked(priv, drop_2a, drop_2b)
             ring_to_close, self._cleanup.bounce_ring = self._cleanup.bounce_ring, None
 
         self._clear_state_tensors(reaped_states)
@@ -1989,7 +1805,7 @@ class PinManager:
                 with self._lock:
                     self._cleanup.pending_staging.extendleft(reversed(to_drain))
             try:
-                failed += self._finish_dropped(drop_ip, drop_2a, drop_2b)
+                failed += self._finish_dropped(drop_2a, drop_2b)
             finally:
                 try:
                     failed += self._tier2a.trim_empty(0)
@@ -2011,13 +1827,13 @@ def transfer_(destination: torch.Tensor, source: HostSource, *, non_blocking: bo
     """Copy ``source`` into ``destination`` through the process-wide manager.
 
     Every host-to-device copy of a physical tensor or :class:`FileTensor` goes
-    through here, so a checkpoint storage or file range pinned through a Tier 2a
-    slab is read from that copy, Tier 2b / uncached checkpoint sources stream
-    through the sticky ``PinnedBounceRing`` when eligible, and uncached
-    ``FileTensor`` sources fall back to bounded positional buffered reads when
-    bounce streaming is ineligible or unavailable. An asynchronous copy of
-    pinned storage must run under a lease kept until completion, and raises
-    otherwise; a synchronous copy needs none.
+    through here, so a checkpoint file range pinned in a Tier 2a slab is read
+    from that copy, Tier 2b, uncached checkpoint, and eligible pageable CPU
+    ``torch.Tensor`` sources stream through the sticky ``PinnedBounceRing``,
+    and uncached ``FileTensor`` sources fall back to bounded positional
+    buffered reads when bounce streaming is ineligible or unavailable. An
+    asynchronous copy of pinned Tier 2a storage must run under a lease kept
+    until completion, and raises otherwise; a synchronous copy needs none.
     """
     host_pin_manager.transfer(destination, source, non_blocking=non_blocking)
 

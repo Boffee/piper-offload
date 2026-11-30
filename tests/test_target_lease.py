@@ -1,22 +1,34 @@
 """CUDA target lease ordering and stream lifetime."""
 
 import contextlib
+from pathlib import Path
 from typing import cast
 
 import pytest
 import torch
 from torch import nn
 
-from piper_offload import PinManager
+from piper_offload import CheckpointManifest, host_pin_manager
 from piper_offload.host_module import (
     HostModuleLoadPlan,
     HostModuleStore,
     HostModuleTarget,
 )
+from piper_offload.host_param import HostParam
 from piper_offload.target_lease import CudaTargetLease
 from tests.conftest import Interrupt
+from tests.test_checkpoint import _write as _write_safetensors
 
 CUDA = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+
+
+def _file_linear_plan(tmp_path: Path, name: str, weight: torch.Tensor) -> HostModuleLoadPlan:
+    path = tmp_path / f"{name}.safetensors"
+    _write_safetensors(path, {"weight": weight})
+    manifest = CheckpointManifest.open(path)
+    meta_module = nn.Linear(weight.shape[1], weight.shape[0], bias=False, device="meta").requires_grad_(False)
+    store = HostModuleStore(params={"weight": HostParam.from_entry(manifest["weight"])}, buffers={})
+    return store.bind(meta_module).resolve_load_plan()
 
 
 def _set_acquired(lease: CudaTargetLease, value: bool) -> None:
@@ -31,17 +43,14 @@ def _set_acquired(lease: CudaTargetLease, value: bool) -> None:
 
 
 @CUDA
-def test_first_pinned_upload_waits_for_prior_work_on_reused_allocation() -> None:
-    module = nn.Linear(64, 64, bias=False).requires_grad_(False)
-    module.weight.fill_(7)
-    plan = HostModuleStore.from_module(module).bind(module).resolve_load_plan()
-    manager = PinManager(1024**2)
+def test_first_pinned_upload_waits_for_prior_work_on_reused_allocation(tmp_path: Path) -> None:
+    plan = _file_linear_plan(tmp_path, "first", torch.full((64, 64), 7.0))
     device = torch.device("cuda")
     copy_stream = torch.cuda.Stream(device=device)
     allocation_stream = torch.cuda.current_stream(device)
     lease = None
     try:
-        with manager.acquire(plan.sources["weight"].storage_tensors()) as pins:
+        with host_pin_manager.acquire(plan.sources["weight"].storage_tensors()) as pins:
             assert pins.registered_bytes > 0
             # Warm allocation and fill/copy kernels before enqueueing delayed
             # work, so lazy CUDA module loading cannot serialize the probe.
@@ -66,7 +75,7 @@ def test_first_pinned_upload_waits_for_prior_work_on_reused_allocation() -> None
     finally:
         if lease is not None:
             lease.close()
-        manager.clear()
+        host_pin_manager.clear()
 
 
 @CUDA
@@ -291,12 +300,11 @@ def test_close_synchronizes_release_events_and_retries_on_failure() -> None:
 
 
 @CUDA
-def test_restage_after_release_overlaps_later_compute() -> None:
-    first = nn.Linear(64, 64, bias=False).requires_grad_(False)
-    second = nn.Linear(64, 64, bias=False).requires_grad_(False)
-    first_plan = HostModuleStore.from_module(first).bind(first).resolve_load_plan()
-    second_plan = HostModuleStore.from_module(second).bind(second).resolve_load_plan()
-    manager = PinManager(1024**2)
+def test_restage_after_release_overlaps_later_compute(tmp_path: Path) -> None:
+    first_w = torch.randn(64, 64)
+    second_w = torch.randn(64, 64)
+    first_plan = _file_linear_plan(tmp_path, "first_overlap", first_w)
+    second_plan = _file_linear_plan(tmp_path, "second_overlap", second_w)
     device = torch.device("cuda")
     copy_stream = torch.cuda.Stream(device=device)
     compute_stream = torch.cuda.Stream(device=device)
@@ -306,7 +314,7 @@ def test_restage_after_release_overlaps_later_compute() -> None:
             *first_plan.sources["weight"].storage_tensors(),
             *second_plan.sources["weight"].storage_tensors(),
         ]
-        with manager.acquire(sources) as pins:
+        with host_pin_manager.acquire(sources) as pins:
             assert pins.registered_bytes > 0
             warm = CudaTargetLease.allocate(
                 first_plan, device, allocation_stream=compute_stream
@@ -334,24 +342,21 @@ def test_restage_after_release_overlaps_later_compute() -> None:
             assert not compute_stream.query()
             torch.testing.assert_close(
                 lease.target.param_targets["weight"].param.cpu(),
-                second.weight,
+                second_w,
             )
     finally:
         compute_stream.synchronize()
         if lease is not None:
             lease.close()
-        manager.clear()
+        host_pin_manager.clear()
 
 
 @CUDA
-def test_restage_after_release_still_waits_for_prior_compute() -> None:
-    first = nn.Linear(64, 64, bias=False).requires_grad_(False)
-    second = nn.Linear(64, 64, bias=False).requires_grad_(False)
-    first.weight.fill_(3)
-    second.weight.fill_(9)
-    first_plan = HostModuleStore.from_module(first).bind(first).resolve_load_plan()
-    second_plan = HostModuleStore.from_module(second).bind(second).resolve_load_plan()
-    manager = PinManager(1024**2)
+def test_restage_after_release_still_waits_for_prior_compute(tmp_path: Path) -> None:
+    first_w = torch.full((64, 64), 3.0)
+    second_w = torch.full((64, 64), 9.0)
+    first_plan = _file_linear_plan(tmp_path, "first_wait", first_w)
+    second_plan = _file_linear_plan(tmp_path, "second_wait", second_w)
     device = torch.device("cuda")
     copy_stream = torch.cuda.Stream(device=device)
     compute_stream = torch.cuda.Stream(device=device)
@@ -361,7 +366,7 @@ def test_restage_after_release_still_waits_for_prior_compute() -> None:
             *first_plan.sources["weight"].storage_tensors(),
             *second_plan.sources["weight"].storage_tensors(),
         ]
-        with manager.acquire(sources) as pins:
+        with host_pin_manager.acquire(sources) as pins:
             assert pins.registered_bytes > 0
             warm = CudaTargetLease.allocate(
                 first_plan, device, allocation_stream=compute_stream
@@ -388,16 +393,16 @@ def test_restage_after_release_still_waits_for_prior_compute() -> None:
             assert not copy_stream.query()
             compute_stream.synchronize()
             copy_stream.synchronize()
-            torch.testing.assert_close(observed.cpu(), first.weight)
+            torch.testing.assert_close(observed.cpu(), first_w)
             torch.testing.assert_close(
                 lease.target.param_targets["weight"].param.cpu(),
-                second.weight,
+                second_w,
             )
     finally:
         compute_stream.synchronize()
         if lease is not None:
             lease.close()
-        manager.clear()
+        host_pin_manager.clear()
 
 
 def test_stage_failure_preserves_dependencies_and_staged_state(
