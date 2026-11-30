@@ -16,7 +16,6 @@ host and device without format-specific transport glue.
 
 from __future__ import annotations
 
-import math
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any, Literal, cast
@@ -31,7 +30,7 @@ from piper_kernels.weights.sharding import shard_quantized_weight, trellis_row_s
 from torch import nn
 
 from ._nvfp4_projection import _narrow_axes, project_nvfp4_storage
-from .entries import QuantizedEntry, weight_capabilities
+from .entries import QuantizedEntry, apply_row_slice_plan, weight_capabilities
 from .file_tensor import FileTensor, narrow_file_tensor_contiguous
 from .pin_manager import HostSource
 from .structured_adapter import (
@@ -39,8 +38,8 @@ from .structured_adapter import (
     StructuredHost,
     StructuredSlot,
     StructuredSnapshot,
+    StructuredTensorAdapter,
     _is_canonical_slot,
-    _KernelMergeStructuredAdapter,
     _resolve_target_shapes,
     _slot_numel,
 )
@@ -306,7 +305,7 @@ def _project_nvfp4(
     )
 
 
-def _project_trellis_variable_row(
+def _project_trellis_variable_row_col(
     state: StructuredHost[_PiperQuantizedMeta],
     storage_map: Mapping[str, StructuredSlot | None],
     meta_map: dict[str, Any],
@@ -324,7 +323,6 @@ def _project_trellis_variable_row(
     row_offset, col_offset = offsets[0], offsets[1]
     local_rows, local_cols = local_shape[0], local_shape[1]
     blocks_per_row = global_cols // block_size
-    col_sharded = col_offset != 0 or local_cols != global_cols
 
     if bitstreams.ndim != 1 or tuple(row_widths.shape) != (global_rows,):
         raise ValueError(
@@ -332,63 +330,32 @@ def _project_trellis_variable_row(
             f"row_widths ({global_rows},), got bitstreams={tuple(bitstreams.shape)}, "
             f"row_widths={tuple(row_widths.shape)}."
         )
-    has_file_slot = any(
+    if any(
         isinstance(slot, FileTensor)
         for slot in (bitstreams, block_scales, scale, row_widths, act_scale)
-    )
-    if col_sharded and has_file_slot:
+    ):
         raise NotImplementedError(
             "Variable-row ConvRotTrellisTensor Shard(1) on FileTensor entries is not yet supported."
         )
-    row_widths_cpu = row_widths if isinstance(row_widths, torch.Tensor) else row_widths.read_cpu()
-    bitstreams_numel = _slot_numel(bitstreams)
+    assert isinstance(bitstreams, torch.Tensor)
+    assert isinstance(block_scales, torch.Tensor)
+    assert isinstance(scale, torch.Tensor)
+    assert isinstance(row_widths, torch.Tensor)
+    assert act_scale is None or isinstance(act_scale, torch.Tensor)
+
     byte_range = trellis_row_shard_byte_range(
-        row_widths_cpu,
+        row_widths,
         blocks_per_row=blocks_per_row,
         start=row_offset,
         length=local_rows,
         block_size=block_size,
     )
-    total_bytes = int(row_widths_cpu.sum(dtype=torch.int64).item()) * blocks_per_row
-    if total_bytes > bitstreams_numel:
+    total_bytes = int(row_widths.sum(dtype=torch.int64).item()) * blocks_per_row
+    if total_bytes > _slot_numel(bitstreams):
         raise ValueError(
             "ConvRot Trellis variable-row bitstreams is shorter than row_widths requires: "
-            f"need {total_bytes} bytes, got {bitstreams_numel}."
+            f"need {total_bytes} bytes, got {_slot_numel(bitstreams)}."
         )
-    if not col_sharded:
-        projected: dict[str, StructuredSlot | None] = {
-            "bitstreams": _slice_slot(
-                bitstreams,
-                offsets=(byte_range.offset,),
-                local_shape=(byte_range.length,),
-            ),
-            "block_scales": _slice_slot(
-                block_scales,
-                offsets=(row_offset, 0),
-                local_shape=(local_rows, blocks_per_row),
-            ),
-            "scale": _slice_slot(
-                scale,
-                offsets=(row_offset, 0),
-                local_shape=(local_rows, 1),
-            ),
-            "row_widths": _slice_slot(
-                row_widths,
-                offsets=(row_offset,),
-                local_shape=(local_rows,),
-            ),
-            "act_per_tensor_scale": act_scale,
-        }
-        return _pack_projected_slots(state, projected)
-
-    if not (
-        isinstance(bitstreams, torch.Tensor)
-        and isinstance(block_scales, torch.Tensor)
-        and isinstance(scale, torch.Tensor)
-        and isinstance(row_widths, torch.Tensor)
-        and (act_scale is None or isinstance(act_scale, torch.Tensor))
-    ):
-        raise TypeError("Expected CPU torch.Tensor slots for variable-row Shard(1) projection.")
     row_tensors: dict[str, torch.Tensor] = {
         "bitstreams": bitstreams.narrow(0, byte_range.offset, byte_range.length),
         "block_scales": block_scales.narrow(0, row_offset, local_rows),
@@ -443,24 +410,21 @@ def _project_convrot_trellis(
             f"block_scales={tuple(block_scales.shape)}, scale={tuple(scale.shape)}."
         )
 
-    col_sharded = col_offset != 0 or local_cols != global_cols
-    row_sharded = row_offset != 0 or local_rows != global_rows
-    if col_sharded:
-        if col_offset % group_size != 0 or local_cols % group_size != 0:
-            raise ValueError(
-                "ConvRot Trellis Shard(1) projection along columns "
-                f"(offset={col_offset}, size={local_cols}) must align to "
-                f"rotation group_size {group_size}."
-            )
-        if col_offset % block_size != 0 or local_cols % block_size != 0:
-            raise ValueError(
-                "ConvRot Trellis Shard(1) projection along columns "
-                f"(offset={col_offset}, size={local_cols}) must align to "
-                f"block_size {block_size}."
-            )
+    if col_offset % group_size != 0 or local_cols % group_size != 0:
+        raise ValueError(
+            "ConvRot Trellis Shard(1) projection along columns "
+            f"(offset={col_offset}, size={local_cols}) must align to "
+            f"rotation group_size {group_size}."
+        )
+    if col_offset % block_size != 0 or local_cols % block_size != 0:
+        raise ValueError(
+            "ConvRot Trellis Shard(1) projection along columns "
+            f"(offset={col_offset}, size={local_cols}) must align to "
+            f"block_size {block_size}."
+        )
 
     if row_widths is not None:
-        return _project_trellis_variable_row(
+        return _project_trellis_variable_row_col(
             state,
             storage_map,
             meta_map,
@@ -469,6 +433,7 @@ def _project_convrot_trellis(
             block_size=block_size,
         )
 
+    row_sharded = row_offset != 0 or local_rows != global_rows
     b_start = col_offset // block_size
     b_len = local_cols // block_size
     if bitstreams.ndim != 3 or tuple(bitstreams.shape[:2]) != (global_rows, blocks_per_row):
@@ -523,57 +488,29 @@ def _project_via_row_slice_plan(
         raise NotImplementedError(
             f"{label} DTensor column (Shard(1)) shard projection is not supported."
         )
-    cpu_slots: dict[str, torch.Tensor] = {}
-    for slot_name in state.meta.wrapper_type.cpu_validated_slots:
-        slot = storage_map.get(slot_name)
-        if slot is None:
-            continue
-        cpu_slots[slot_name] = (
-            slot if isinstance(slot, torch.Tensor) else slot.read_cpu(max_bytes=slot.nbytes)
-        )
-    plan = source_meta.row_slice_plan(
+    present_storage: dict[str, FileTensor | torch.Tensor] = {
+        name: slot for name, slot in storage_map.items() if slot is not None
+    }
+    sliced_storage, new_meta_dict = apply_row_slice_plan(
+        source_meta,
+        present_storage,
         row_offset,
         row_offset + local_rows,
-        cpu_slots=cpu_slots if cpu_slots else None,
     )
-    projected: dict[str, StructuredSlot | None] = {}
-    for name in state.meta.storage_names:
-        orig = storage_map.get(name)
-        if orig is None:
-            projected[name] = None
-            continue
-        if name not in plan.slots:
-            raise ValueError(
-                f"{label}.row_slice_plan() is missing slot {name!r}."
-            )
-        span = plan.slots[name]
-        if span is None:
-            projected[name] = orig
-            continue
-        span_numel = math.prod(span.shape)
-        if isinstance(orig, FileTensor):
-            projected[name] = FileTensor(
-                file=orig.file,
-                offset=orig.offset + span.offset * orig.dtype.itemsize,
-                dtype=orig.dtype,
-                shape=span.shape,
-            )
-        else:
-            with torch.inference_mode(False):
-                projected[name] = (
-                    orig.reshape(-1).narrow(0, span.offset, span_numel).view(span.shape)
-                )
+    projected: dict[str, StructuredSlot | None] = {
+        name: sliced_storage.get(name) for name in state.meta.storage_names
+    }
     new_meta = _PiperQuantizedMeta(
         wrapper_type=state.meta.wrapper_type,
         storage_names=state.meta.storage_names,
-        metadata=tuple(sorted(plan.metadata.items())),
+        metadata=tuple(sorted(new_meta_dict.items())),
         active_type=state.meta.active_type,
     )
     storage, target_shapes = _pack_projected_slots(state, projected)
     return storage, target_shapes, new_meta
 
 
-class PiperQuantizedAdapter(_KernelMergeStructuredAdapter[_PiperQuantizedMeta]):
+class PiperQuantizedAdapter(StructuredTensorAdapter[_PiperQuantizedMeta]):
     """Generic structured adapter for all ``piper_kernels.weights.QuantizedWeight`` formats."""
 
     _TAG = "piper-kernels-quantized"
@@ -596,46 +533,42 @@ class PiperQuantizedAdapter(_KernelMergeStructuredAdapter[_PiperQuantizedMeta]):
         with torch.inference_mode(False):
             return source_meta.empty_active(state.meta.active_type, device="meta")
 
+    @staticmethod
+    def _active_probe_for_tensor(t: torch.Tensor) -> torch.Tensor:
+        if isinstance(t, QuantizedWeight):
+            default_active = t.default_active_type
+            if default_active is not None and default_active is not type(t):
+                with torch.inference_mode(False):
+                    return t.empty_active(default_active, device="meta")
+        return t
+
     @classmethod
     def _direct_layout_signature(cls, t: torch.Tensor) -> tuple[object, ...]:
         return super().layout_signature(t)
 
     @classmethod
-    def layout_signature(cls, t: torch.Tensor) -> tuple[object, ...]:
-        """Hashable layout metadata of the active GPU representation for ``t``."""
-        if isinstance(t, QuantizedWeight):
-            default_active = t.default_active_type
-            if default_active is not None and default_active is not type(t):
-                with torch.inference_mode(False):
-                    active_probe = t.empty_active(default_active, device="meta")
-                if isinstance(active_probe, QuantizedWeight):
-                    return cls._direct_layout_signature(active_probe)
-                return RegularAdapter.layout_signature(active_probe)
-        return cls._direct_layout_signature(t)
+    def _pool_key_for_active(cls, active_probe: torch.Tensor) -> tuple[object, tuple[object, ...]]:
+        if type(active_probe) is torch.Tensor:
+            return (RegularAdapter, RegularAdapter.layout_signature(active_probe))
+        return (cls, cls._direct_layout_signature(active_probe))
 
     @classmethod
-    def target_layout_for_tensor(cls, t: torch.Tensor) -> tuple[object, object]:
+    def target_layout_for_tensor(cls, t: torch.Tensor) -> tuple[object, tuple[object, ...]]:
         """Return the ``(adapter_type, signature)`` pool key for an in-memory weight ``t``."""
-        if isinstance(t, QuantizedWeight):
-            default_active = t.default_active_type
-            if default_active is not None and default_active is not type(t):
-                with torch.inference_mode(False):
-                    active_probe = t.empty_active(default_active, device="meta")
-                if type(active_probe) is torch.Tensor:
-                    return (RegularAdapter, RegularAdapter.layout_signature(active_probe))
-                return (cls, cls._direct_layout_signature(active_probe))
-        return (cls, cls._direct_layout_signature(t))
+        return cls._pool_key_for_active(cls._active_probe_for_tensor(t))
+
+    @classmethod
+    def layout_signature(cls, t: torch.Tensor) -> tuple[object, ...]:
+        """Hashable layout metadata of the active GPU representation for ``t``."""
+        return cls.target_layout_for_tensor(t)[1]
 
     @classmethod
     def target_layout_from_host(
         cls,
         state: StructuredHost[_PiperQuantizedMeta],
-    ) -> tuple[object, object]:
+    ) -> tuple[object, tuple[object, ...]]:
         """Return the active GPU pool key ``(adapter_type, signature)`` for ``state``."""
-        active_probe = cls._active_meta_representation(state)
-        if type(active_probe) is torch.Tensor:
-            return (RegularAdapter, RegularAdapter.layout_signature(active_probe))
-        return (cls, cls._direct_layout_signature(active_probe))
+        return cls._pool_key_for_active(cls._active_meta_representation(state))
 
     @classmethod
     def capture_entry(
@@ -726,12 +659,7 @@ class PiperQuantizedAdapter(_KernelMergeStructuredAdapter[_PiperQuantizedMeta]):
 
     @staticmethod
     def _compute_dtype(t: Any) -> torch.dtype:  # noqa: ANN401
-        weight = cast(QuantizedWeight, t)
-        default_active = weight.default_active_type
-        if default_active is not None and default_active is not type(weight):
-            with torch.inference_mode(False):
-                return weight.empty_active(default_active, device="meta").dtype
-        return weight.dtype
+        return PiperQuantizedAdapter._active_probe_for_tensor(cast(QuantizedWeight, t)).dtype
 
     @classmethod
     def validation_representation(
@@ -900,9 +828,24 @@ class PiperQuantizedAdapter(_KernelMergeStructuredAdapter[_PiperQuantizedMeta]):
             )
         return weight
 
-    @staticmethod
-    def _require_matrix(t: torch.Tensor) -> QuantizedWeight:
-        return PiperQuantizedAdapter._validate_update_capability(t, kind="addmm")
+    @classmethod
+    def merge_lora_(
+        cls,
+        target: torch.Tensor,
+        b: torch.Tensor,
+        a: torch.Tensor,
+        alpha: float,
+        *,
+        beta: float = 1.0,
+        rounding_seed: int | None = None,
+    ) -> None:
+        cast(Any, cls._validate_update_capability(target, kind="addmm")).addmm_(
+            b,
+            a,
+            beta=beta,
+            alpha=alpha,
+            rounding_seed=rounding_seed,
+        )
 
     @classmethod
     def validate_lora_merge(
@@ -955,13 +898,25 @@ class PiperQuantizedAdapter(_KernelMergeStructuredAdapter[_PiperQuantizedMeta]):
         weight_type = state.meta.wrapper_type
 
         proj_meta = state.meta
-        if weight_type is ConvRotInt8Tensor:
-            proj_storage, target_shapes = _project_convrot_int8(
-                state, storage_map, meta_map, offsets, local_shape
-            )
-        elif weight_type in (PiperNVFP4Tensor, ConvRotNVFP4Tensor):
+        is_2d_row_only = (
+            len(state.logical_shape) == 2
+            and len(offsets) == 2
+            and len(local_shape) == 2
+            and offsets[1] == 0
+            and local_shape[1] == state.logical_shape[1]
+        )
+        if weight_type in (PiperNVFP4Tensor, ConvRotNVFP4Tensor):
             proj_storage, target_shapes = _project_nvfp4(
                 cls.__name__, state, storage_map, meta_map, offsets, local_shape
+            )
+        elif is_2d_row_only:
+            source_meta = cls._source_meta_representation(state)
+            proj_storage, target_shapes, proj_meta = _project_via_row_slice_plan(
+                source_meta, state, storage_map, offsets, local_shape
+            )
+        elif weight_type is ConvRotInt8Tensor:
+            proj_storage, target_shapes = _project_convrot_int8(
+                state, storage_map, meta_map, offsets, local_shape
             )
         elif weight_type is ConvRotTrellisTensor:
             proj_storage, target_shapes = _project_convrot_trellis(
@@ -998,9 +953,4 @@ class PiperQuantizedAdapter(_KernelMergeStructuredAdapter[_PiperQuantizedMeta]):
                 f"{cls.__name__} projected logical shape {tuple(source_probe.shape)} "
                 f"does not match target shard shape {local_shape}."
             )
-        active_probe = cls._active_meta_representation(projected_host)
-        if type(active_probe) is torch.Tensor:
-            sig: tuple[object, ...] = RegularAdapter.layout_signature(active_probe)
-        else:
-            sig = cls._direct_layout_signature(active_probe)
-        return projected_host, sig
+        return projected_host, cls.target_layout_from_host(projected_host)[1]

@@ -23,6 +23,65 @@ def weight_capabilities(weight: QuantizedWeight) -> WeightCapabilities:
         return WeightCapabilities(direct_execution=True)
 
 
+def apply_row_slice_plan(
+    probe: QuantizedWeight,
+    storage: Mapping[str, FileTensor | torch.Tensor],
+    start: int,
+    end: int,
+) -> tuple[dict[str, FileTensor | torch.Tensor], dict[str, Any]]:
+    """Slice contiguous logical rows ``[start, end)`` via ``probe.row_slice_plan()``.
+
+    Reads only ``cpu_validated_slots`` (such as variable-row ``row_widths``) when
+    file-backed, validates returned spans against slot bounds, and returns
+    ``(sliced_storage, plan.metadata)``.
+    """
+    wrapper_type = type(probe)
+    cpu_slots: dict[str, torch.Tensor] = {}
+    for slot_name in wrapper_type.cpu_validated_slots:
+        if slot_name not in storage:
+            continue
+        slot = storage[slot_name]
+        cpu_slots[slot_name] = (
+            slot if isinstance(slot, torch.Tensor) else slot.read_cpu(max_bytes=slot.nbytes)
+        )
+    plan = probe.row_slice_plan(start, end, cpu_slots=cpu_slots if cpu_slots else None)
+    if set(plan.slots.keys()) != set(storage.keys()):
+        raise ValueError(
+            f"{wrapper_type.__name__}.row_slice_plan() keys {sorted(plan.slots.keys())} "
+            f"do not match storage keys {sorted(storage.keys())}."
+        )
+    new_storage: dict[str, FileTensor | torch.Tensor] = {}
+    for name, span in plan.slots.items():
+        orig = storage[name]
+        if span is None:
+            new_storage[name] = orig
+            continue
+        orig_numel = orig.numel if isinstance(orig, FileTensor) else orig.numel()
+        span_numel = math.prod(span.shape)
+        if span.offset < 0 or span.offset + span_numel > orig_numel:
+            raise ValueError(
+                f"{wrapper_type.__name__}.row_slice_plan() span for {name!r} "
+                f"[{span.offset}, {span.offset + span_numel}) exceeds slot length {orig_numel}."
+            )
+        if isinstance(orig, FileTensor):
+            new_storage[name] = FileTensor(
+                file=orig.file,
+                offset=orig.offset + span.offset * orig.dtype.itemsize,
+                dtype=orig.dtype,
+                shape=span.shape,
+            )
+        else:
+            if not orig.is_contiguous():
+                raise ValueError(
+                    f"{wrapper_type.__name__} row slice requires contiguous {name!r} storage."
+                )
+            with torch.inference_mode(False):
+                new_storage[name] = (
+                    orig.reshape(-1).narrow(0, span.offset, span_numel).view(span.shape)
+                )
+    return new_storage, dict(plan.metadata)
+
+
 def _validate_entry_tensor_field(
     value: object,
     name: str,
@@ -202,10 +261,6 @@ class QuantizedEntry:
     _compute_dtype: torch.dtype = field(init=False, repr=False)
     _storage_names: tuple[str, ...] = field(init=False, repr=False)
     _canonical_metadata: tuple[tuple[str, Any], ...] = field(init=False, repr=False)
-    _probe_stride: tuple[int, ...] = field(init=False, repr=False)
-    _slot_layouts: tuple[tuple[str, tuple[tuple[int, ...], torch.dtype, tuple[int, ...]]], ...] = (
-        field(init=False, repr=False)
-    )
 
     def __post_init__(self) -> None:
         wt = self.wrapper_type
@@ -268,17 +323,6 @@ class QuantizedEntry:
 
         storage_names = tuple(canonical_tensors.keys())
         canonical_meta_tuple = tuple(sorted(canonical_meta.items()))
-        slot_layouts = tuple(
-            (
-                name,
-                (
-                    tuple(canonical_tensors[name].shape),
-                    canonical_tensors[name].dtype,
-                    tuple(canonical_tensors[name].stride()),
-                ),
-            )
-            for name in storage_names
-        )
 
         object.__setattr__(self, "storage", MappingProxyType(validated_storage))
         object.__setattr__(self, "metadata", MappingProxyType(validated_meta))
@@ -287,8 +331,6 @@ class QuantizedEntry:
         object.__setattr__(self, "_compute_dtype", active_probe.dtype)
         object.__setattr__(self, "_storage_names", storage_names)
         object.__setattr__(self, "_canonical_metadata", canonical_meta_tuple)
-        object.__setattr__(self, "_probe_stride", tuple(probe.stride()))
-        object.__setattr__(self, "_slot_layouts", slot_layouts)
 
     def _meta_probe(self) -> QuantizedWeight:
         with torch.inference_mode(False):
@@ -334,50 +376,11 @@ class QuantizedEntry:
         """
         _validate_exact_int(start, "start")
         _validate_exact_int(end, "end")
-        probe = self._meta_probe()
-        cpu_slots: dict[str, torch.Tensor] = {}
-        for slot_name in self.wrapper_type.cpu_validated_slots:
-            if slot_name not in self.storage:
-                continue
-            slot = self.storage[slot_name]
-            cpu_slots[slot_name] = (
-                slot if isinstance(slot, torch.Tensor) else slot.read_cpu(max_bytes=slot.nbytes)
-            )
-        plan = probe.row_slice_plan(start, end, cpu_slots=cpu_slots if cpu_slots else None)
-        if set(plan.slots.keys()) != set(self.storage.keys()):
-            raise ValueError(
-                f"{self.wrapper_type.__name__}.row_slice_plan() keys {sorted(plan.slots.keys())} "
-                f"do not match storage keys {sorted(self.storage.keys())}."
-            )
-        new_storage: dict[str, FileTensor | torch.Tensor] = {}
-        for name, span in plan.slots.items():
-            orig = self.storage[name]
-            if span is None:
-                new_storage[name] = orig
-                continue
-            orig_numel = orig.numel if isinstance(orig, FileTensor) else orig.numel()
-            span_numel = math.prod(span.shape)
-            if span.offset < 0 or span.offset + span_numel > orig_numel:
-                raise ValueError(
-                    f"{self.wrapper_type.__name__}.row_slice_plan() span for {name!r} "
-                    f"[{span.offset}, {span.offset + span_numel}) exceeds slot length {orig_numel}."
-                )
-            if isinstance(orig, FileTensor):
-                new_storage[name] = FileTensor(
-                    file=orig.file,
-                    offset=orig.offset + span.offset * orig.dtype.itemsize,
-                    dtype=orig.dtype,
-                    shape=span.shape,
-                )
-            else:
-                with torch.inference_mode(False):
-                    new_storage[name] = (
-                        orig.reshape(-1).narrow(0, span.offset, span_numel).view(span.shape)
-                    )
+        new_storage, new_meta = apply_row_slice_plan(self._meta_probe(), self.storage, start, end)
         return QuantizedEntry(
             self.wrapper_type,
             new_storage,
-            dict(plan.metadata),
+            new_meta,
             active_type=self.active_type,
         )
 

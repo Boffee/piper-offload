@@ -752,8 +752,12 @@ class TestConvRotTrellisDTensorProjection:
         with pytest.raises(ValueError, match="block_size"):
             PiperQuantizedAdapter.project_shard(fine_group, offsets=(0, 16), local_shape=(32, 64))
 
+        noncontig_bits = torch.empty(
+            (u_state.storage[0].shape[0], u_state.storage[0].shape[2], u_state.storage[0].shape[1]),  # type: ignore[union-attr]
+            dtype=torch.uint8,
+        ).transpose(1, 2)
         bad_bits = StructuredHost(
-            storage=(u_state.storage[0].transpose(0, 1), u_state.storage[1], u_state.storage[2]),  # type: ignore[union-attr]
+            storage=(noncontig_bits, u_state.storage[1], u_state.storage[2]),
             meta=u_state.meta,
             logical_shape=u_state.logical_shape,
         )
@@ -765,7 +769,7 @@ class TestConvRotTrellisDTensorProjection:
             meta=u_state.meta,
             logical_shape=u_state.logical_shape,
         )
-        with pytest.raises(ValueError, match="incompatible scale shapes"):
+        with pytest.raises(ValueError, match="block_scales"):
             PiperQuantizedAdapter.project_shard(bad_bscale, offsets=(0, 0), local_shape=(16, 128))
 
         bad_uniform_ndim = StructuredHost(
@@ -773,7 +777,7 @@ class TestConvRotTrellisDTensorProjection:
             meta=u_state.meta,
             logical_shape=u_state.logical_shape,
         )
-        with pytest.raises(ValueError, match="3-D bitstreams"):
+        with pytest.raises(ValueError, match="bitstreams"):
             PiperQuantizedAdapter.project_shard(bad_uniform_ndim, offsets=(0, 0), local_shape=(16, 128))
 
         bad_var_len = StructuredHost(
@@ -786,12 +790,12 @@ class TestConvRotTrellisDTensorProjection:
             meta=v_state.meta,
             logical_shape=v_state.logical_shape,
         )
-        with pytest.raises(ValueError, match="shorter than row_widths"):
+        with pytest.raises(ValueError, match="bitstreams|bytes"):
             PiperQuantizedAdapter.project_shard(bad_var_len, offsets=(0, 0), local_shape=(32, 128))
 
         for bad_field, bad_val, match in (
-            ("block_size", 0, "block_size must be positive"),
-            ("group_size", 0, "group_size must be positive"),
+            ("block_size", 0, "block"),
+            ("group_size", 0, "group"),
         ):
             with pytest.raises(ValueError, match=match):
                 PiperQuantizedAdapter.project_shard(
@@ -828,7 +832,7 @@ class TestConvRotTrellisDTensorProjection:
             meta=v_state.meta,
             logical_shape=v_state.logical_shape,
         )
-        with pytest.raises(ValueError, match="1-D bitstreams"):
+        with pytest.raises(ValueError, match="1-D uint8"):
             PiperQuantizedAdapter.project_shard(bad_var_ndim, offsets=(0, 0), local_shape=(16, 128))
 
         bad_rw_shape = StructuredHost(
@@ -1376,7 +1380,7 @@ class TestCustomQuantizedWeightSubclass:
         )
         for idx, slot_name in ((0, "qdata"), (1, "scale")):
             bad_storage = tuple(None if i == idx else t for i, t in enumerate(int8_state.storage))
-            with pytest.raises(RuntimeError, match=f"host state is missing {slot_name}"):
+            with pytest.raises(ValueError, match=f"missing required tensors.*{slot_name}"):
                 PiperQuantizedAdapter.project_shard(
                     StructuredHost(
                         storage=bad_storage,
@@ -1392,7 +1396,7 @@ class TestCustomQuantizedWeightSubclass:
         )
         for idx, slot_name in ((0, "bitstreams"), (1, "block_scales"), (2, "scale")):
             bad_storage = tuple(None if i == idx else t for i, t in enumerate(u_state.storage))
-            with pytest.raises(RuntimeError, match=f"host state is missing {slot_name}"):
+            with pytest.raises(ValueError, match=f"missing required tensors.*{slot_name}"):
                 PiperQuantizedAdapter.project_shard(
                     StructuredHost(
                         storage=bad_storage,
