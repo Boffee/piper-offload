@@ -12,9 +12,10 @@ from typing import cast
 import torch
 from torch import nn
 
-from .adapter import Adapter, AdapterEntry
+from .adapter import Adapter
+from .host_param import StateDictValue
 from .model_offloader import ModelOffloader
-from .model_store import ModelEntry, ModelStore
+from .model_store import ModelStore
 from .offload_config import OffloadConfig, validate_offload_config
 from .protocols import ResourceStore
 
@@ -30,19 +31,18 @@ class ModelSpec[M: nn.Module]:
     transfers compatible pageable CPU storage to the cached runtime,
     preserving checkpoint-backed mappings.
 
-    With ``entries``, the runtime's weights come from handle-free entries
-    instead: ``entries`` returns the flat parameter/buffer mapping (for
-    example, from a :class:`~piper_offload.CheckpointManifest`) and
-    ``factory`` returns a frozen shell, typically on ``meta``, whose names
-    match it. The spec builds
-    ``ModelStore.from_entries(entries()).bind(factory(), config)`` without
+    When supplied, ``state_dict_factory`` returns the runtime's flat mapping of
+    parameter and buffer names to tensors, such as a :class:`~piper_offload.LazyStateDict`.
+    The model ``factory`` then returns a frozen shell with matching names,
+    typically on ``meta``. The spec builds
+    ``ModelStore.from_state_dict(state_dict_factory()).bind(factory(), config)`` without
     reading weight payloads. File-backed weights rest on ``meta`` until
     activation.
     """
 
     key: str
     factory: Callable[[], M]
-    entries: Callable[[], Mapping[str, ModelEntry]] | None = None
+    state_dict_factory: Callable[[], Mapping[str, StateDictValue]] | None = None
     estimated_cache_bytes: int = 0
     config: OffloadConfig = field(default_factory=OffloadConfig)
 
@@ -51,9 +51,9 @@ class ModelSpec[M: nn.Module]:
 
     def build_store(self) -> ModelOffloader:
         """Build, capture, and bind the cached model runtime."""
-        if self.entries is None:
+        if self.state_dict_factory is None:
             return ModelOffloader.from_module(self.factory(), self.config)
-        store = ModelStore.from_entries(self.entries())
+        store = ModelStore.from_state_dict(self.state_dict_factory())
         return store.bind(self.factory(), self.config)
 
     def value(self, store: ResourceStore) -> ModelOffloader:
@@ -63,17 +63,17 @@ class ModelSpec[M: nn.Module]:
 
 @dataclass(frozen=True, kw_only=True, slots=True)
 class ModelStoreSpec:
-    """Reusable host-backing store resource built from a model or entry factory.
+    """Reusable host-backing store resource built from a frozen module or a state dict.
 
     ``factory`` runs once and returns either a frozen model, captured with
-    :meth:`ModelStore.from_module`, or a flat parameter/buffer entry mapping,
-    captured handle-free with :meth:`ModelStore.from_entries`. The resulting
+    :meth:`ModelStore.from_module`, or a flat state dict,
+    captured handle-free with :meth:`ModelStore.from_state_dict`. The resulting
     :class:`ModelStore` can be bound across multiple target models or offload
     configurations via :meth:`ModelStore.bind`.
     """
 
     key: str
-    factory: Callable[[], nn.Module | Mapping[str, ModelEntry]]
+    factory: Callable[[], nn.Module | Mapping[str, StateDictValue]]
     estimated_cache_bytes: int = 0
 
     def build_store(self) -> ModelStore:
@@ -81,7 +81,7 @@ class ModelStoreSpec:
         source = self.factory()
         if isinstance(source, nn.Module):
             return ModelStore.from_module(source)
-        return ModelStore.from_entries(source)
+        return ModelStore.from_state_dict(source)
 
     def value(self, store: ResourceStore) -> ModelStore:
         """Return the leased model store."""
@@ -90,10 +90,10 @@ class ModelStoreSpec:
 
 @dataclass(frozen=True, kw_only=True, slots=True)
 class AdapterSpec:
-    """Adapter resource built from a state-dict or entry factory.
+    """Adapter resource built from a state dict.
 
-    The factory returns tensors and/or handle-free entries forwarded to
-    :meth:`Adapter.from_entries`, together with ``dtype``; matching the
+    The factory returns a mapping of PyTorch tensors or checkpoint descriptors
+    for :meth:`Adapter.from_state_dict`. Matching ``dtype`` to the
     model's compute dtype avoids conversion work during merge staging.
     Compatible complete pageable CPU allocations and non-empty views into
     non-resizable storage transfer to the resource, so the caller must not
@@ -109,7 +109,7 @@ class AdapterSpec:
     """
 
     key: str
-    factory: Callable[[], Mapping[str, AdapterEntry]]
+    factory: Callable[[], Mapping[str, StateDictValue]]
     estimated_cache_bytes: int = 0
     dtype: torch.dtype | None = None
     allow_partial_targets: bool = False
@@ -117,7 +117,7 @@ class AdapterSpec:
 
     def build_store(self) -> Adapter:
         """Build and capture this reusable adapter resource."""
-        return Adapter.from_entries(
+        return Adapter.from_state_dict(
             self.factory(),
             dtype=self.dtype,
             allow_partial_targets=self.allow_partial_targets,

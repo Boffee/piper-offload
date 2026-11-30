@@ -15,7 +15,7 @@ from piper_offload import (
     ModelOffloader,
     ModelStore,
     OffloadConfig,
-    QuantizedEntry,
+    QuantizedCheckpointTensor,
     merge_adapter,
     requires_activation,
 )
@@ -164,7 +164,7 @@ class TestGGUFSource:
     def test_cpu_activation_rejected_before_shell_mutation(self) -> None:
         weight, _packed, _qt = _quantized_weight(17)
         model = nn.Linear(64, 64, bias=False, device="meta").requires_grad_(False)
-        store = ModelStore.from_entries({"weight": weight})
+        store = ModelStore.from_state_dict({"weight": weight})
         offloader = store.bind(model)
 
         with pytest.raises(ValueError, match="requires CUDA activation"):
@@ -436,7 +436,7 @@ class TestDirectConversion:
     def test_quantized_entry_rejects_unsupported_active_type_upfront(self) -> None:
         packed = packed_q4_0(64, 64, generator=torch.Generator().manual_seed(30))
         with pytest.raises(NotImplementedError, match="does not support transcoding to Tensor"):
-            QuantizedEntry(
+            QuantizedCheckpointTensor(
                 GgufTensor,
                 storage={"packed": packed},
                 metadata={"quant_type": GGUFQuantizationType.Q4_0, "dtype": torch.bfloat16},
@@ -451,7 +451,7 @@ class TestDirectConversion:
             act_per_tensor_scale=torch.tensor(0.25, dtype=torch.float32),
         )
         tensors, meta = w.as_storage()
-        entry = QuantizedEntry(ConvRotInt8Tensor, tensors, dict(meta))
+        entry = QuantizedCheckpointTensor(ConvRotInt8Tensor, tensors, dict(meta))
         sliced = entry.slice_rows(8, 24)
         assert sliced.shape == (16, 64)
         loaded = sliced.read_cpu()
@@ -539,11 +539,11 @@ class TestDirectConversion:
         register_view_ops(_DenseTranscodeWeight)
         packed = torch.randint(-64, 64, (16, 32), dtype=torch.int8)
         scale = torch.rand((16, 1), dtype=torch.float32) * 0.05 + 0.01
-        entry = QuantizedEntry(_DenseTranscodeWeight, {"packed": packed, "scale": scale}, {})
+        entry = QuantizedCheckpointTensor(_DenseTranscodeWeight, {"packed": packed, "scale": scale}, {})
         assert entry.resolved_active_type is torch.Tensor
 
         model = nn.Linear(32, 16, bias=False, device="meta").requires_grad_(False)
-        offloader = ModelStore.from_entries({"weight": entry}).bind(model)
+        offloader = ModelStore.from_state_dict({"weight": entry}).bind(model)
         x = torch.randn(4, 32, device="cuda", dtype=torch.bfloat16)
         expected_w = (packed.cuda().float() * scale.cuda()).to(torch.bfloat16)
 

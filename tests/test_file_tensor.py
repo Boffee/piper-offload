@@ -1,4 +1,4 @@
-"""Unit tests for handle-free FileRef, FileTensor, and buffered slice reads."""
+"""Unit tests for handle-free FileRef, FileBackedTensor, and buffered slice reads."""
 
 from __future__ import annotations
 
@@ -18,7 +18,7 @@ import torch
 import piper_offload.checkpoint as checkpoint_mod
 import piper_offload.file_tensor as file_tensor_mod
 from piper_offload._direct_io import read_file_slice_buffered
-from piper_offload.file_tensor import FileRef, FileTensor, _FileSlice
+from piper_offload.file_tensor import FileRef, FileBackedTensor, _FileSlice
 
 CUDA = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 
@@ -190,7 +190,7 @@ class TestFileRef:
             os.close(w_fd)
 
 
-class TestFileTensorRange:
+class TestFileBackedTensorRange:
     def test_file_slice_is_internal(self) -> None:
         import piper_offload
 
@@ -203,35 +203,35 @@ class TestFileTensorRange:
         path.write_bytes(b"0123456789")
         ref = _capture_ref(path)
 
-        whole = FileTensor(ref, 0, torch.uint8, (10,))
+        whole = FileBackedTensor(ref, 0, torch.uint8, (10,))
         assert whole.file is ref and whole.file_ref is ref
         assert (whole.offset, whole.nbytes) == (0, 10)
-        assert FileTensor(ref, 10, torch.uint8, (0,)) == FileTensor(
+        assert FileBackedTensor(ref, 10, torch.uint8, (0,)) == FileBackedTensor(
             file=ref, offset=10, dtype=torch.uint8, shape=(0,)
         )
-        assert hash(FileTensor(ref, 2, torch.int16, (4,))) == hash(FileTensor(ref, 2, torch.int16, (4,)))
-        assert FileTensor(ref, 2, torch.int16, (4,)) != FileTensor(ref, 2, torch.uint8, (8,))
+        assert hash(FileBackedTensor(ref, 2, torch.int16, (4,))) == hash(FileBackedTensor(ref, 2, torch.int16, (4,)))
+        assert FileBackedTensor(ref, 2, torch.int16, (4,)) != FileBackedTensor(ref, 2, torch.uint8, (8,))
 
         with pytest.raises(ValueError, match="exceeds FileRef size"):
-            FileTensor(ref, 5, torch.uint8, (6,))
+            FileBackedTensor(ref, 5, torch.uint8, (6,))
         with pytest.raises(ValueError, match="exceeds FileRef size"):
-            FileTensor(ref, 11, torch.uint8, (0,))
+            FileBackedTensor(ref, 11, torch.uint8, (0,))
         with pytest.raises(ValueError, match="exceeds FileRef size"):
-            FileTensor(ref, 4, torch.float32, (2,))
-        with pytest.raises(ValueError, match="FileTensor.offset"):
-            FileTensor(ref, -1, torch.uint8, (1,))
-        with pytest.raises((TypeError, ValueError), match="FileTensor.offset"):
-            FileTensor(ref, True, torch.uint8, (1,))  # type: ignore[arg-type]
+            FileBackedTensor(ref, 4, torch.float32, (2,))
+        with pytest.raises(ValueError, match="FileBackedTensor.offset"):
+            FileBackedTensor(ref, -1, torch.uint8, (1,))
+        with pytest.raises((TypeError, ValueError), match="FileBackedTensor.offset"):
+            FileBackedTensor(ref, True, torch.uint8, (1,))  # type: ignore[arg-type]
 
         with path.open("rb") as f, pytest.raises(TypeError, match="FileRef"):
-            FileTensor(f, 2, torch.uint8, (4,))  # type: ignore[arg-type]
+            FileBackedTensor(f, 2, torch.uint8, (4,))  # type: ignore[arg-type]
 
     def test_internal_span_bounds_validation(self, tmp_path: Path) -> None:
         path = tmp_path / "span.bin"
         path.write_bytes(b"0123456789")
         ref = _capture_ref(path)
 
-        assert FileTensor(ref, 2, torch.int16, (4,))._span() == _FileSlice(ref, 2, 8)
+        assert FileBackedTensor(ref, 2, torch.int16, (4,))._span() == _FileSlice(ref, 2, 8)
         assert _FileSlice(ref, 10, 0) == _FileSlice(file=ref, offset=10, length=0)
         with pytest.raises(ValueError, match="exceeds FileRef size"):
             _FileSlice(ref, 5, 6)
@@ -241,14 +241,14 @@ class TestFileTensorRange:
             _FileSlice(ref, 0, -1)
 
 
-class TestFileTensor:
+class TestFileBackedTensor:
     def test_validation_properties_scalar_and_empty(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         path = tmp_path / "tensors.bin"
         scalar_val = torch.tensor(3.25, dtype=torch.float32)
         ref, offset, length = _write_tensor_bytes(path, scalar_val, prefix=b"HDR!")
 
         # Scalar () has 1 element and 4 bytes.
-        ft_scalar = FileTensor(ref, offset, torch.float32, ())
+        ft_scalar = FileBackedTensor(ref, offset, torch.float32, ())
         assert ft_scalar.file_ref == ref
         assert ft_scalar.ndim == 0
         assert ft_scalar.numel == 1
@@ -266,13 +266,13 @@ class TestFileTensor:
             ft_scalar.slice_dim0(0, 1)
 
         # Empty (0, 5) at EOF does zero I/O even if os.open is rigged to fail.
-        ft_empty = FileTensor(ref, ref.size, torch.bfloat16, (0, 5))
+        ft_empty = FileBackedTensor(ref, ref.size, torch.bfloat16, (0, 5))
         assert ft_empty.ndim == 2
         assert ft_empty.numel == 0
         assert ft_empty.nbytes == 0
 
         def _forbid_io(*_args, **_kwargs):
-            raise AssertionError("Empty FileTensor must perform zero I/O")
+            raise AssertionError("Empty FileBackedTensor must perform zero I/O")
 
         monkeypatch.setattr(os, "open", _forbid_io)
         assert ft_empty.read_bytes(max_bytes=0) == b""
@@ -283,13 +283,20 @@ class TestFileTensor:
 
         # Validation failures.
         with path.open("rb") as f, pytest.raises(TypeError, match="FileRef"):
-            FileTensor(f, offset, torch.float32, ())
+            FileBackedTensor(f, offset, torch.float32, ())
         with pytest.raises(ValueError, match="exceeds FileRef size"):
-            FileTensor(ref, offset, torch.float32, (2,))
+            FileBackedTensor(ref, offset, torch.float32, (2,))
         with pytest.raises(ValueError, match="shape dimension"):
-            FileTensor(ref, offset, torch.float32, (-1,))
+            FileBackedTensor(ref, offset, torch.float32, (-1,))
         with pytest.raises(TypeError, match="tuple"):
-            FileTensor(ref, offset, torch.float32, [1])  # type: ignore[arg-type]
+            FileBackedTensor(ref, offset, torch.float32, [1])  # type: ignore[arg-type]
+
+    def test_logical_split(self, tmp_path: Path) -> None:
+        ref, offset, _ = _write_tensor_bytes(tmp_path / "rows", torch.empty(6))
+        ft = FileBackedTensor(ref, offset, torch.float32, (6,))
+        assert ft.split((2, 0, 4)) == (ft.slice_dim0(0, 2), ft.slice_dim0(2, 2), ft.slice_dim0(2, 6))
+        with pytest.raises(ValueError, match="partition"):
+            ft.split((2, 5))
 
     def test_reshape_and_slice_dim0_metadata_only_and_exact_reads(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -297,7 +304,7 @@ class TestFileTensor:
         path = tmp_path / "matrix.bin"
         src = torch.arange(6 * 4 * 3, dtype=torch.float32).reshape(6, 4, 3)
         ref, offset, length = _write_tensor_bytes(path, src, prefix=b"\x00" * 13)
-        ft = FileTensor(ref, offset, torch.float32, (6, 4, 3))
+        ft = FileBackedTensor(ref, offset, torch.float32, (6, 4, 3))
 
         # Metadata-only transforms must never touch the filesystem.
         with monkeypatch.context() as ctx:
@@ -325,7 +332,7 @@ class TestFileTensor:
             assert end_empty.reshape((-1, 6)).shape == (0, 6)
             assert end_empty.reshape((-1,)).shape == (0,)
             assert end_empty.slice_dim0(0, 0).shape == (0, 4, 3)
-            ft_zero_inner = FileTensor(ref, offset, torch.float32, (5, 0))
+            ft_zero_inner = FileBackedTensor(ref, offset, torch.float32, (5, 0))
             assert ft_zero_inner.slice_dim0(1, 4).shape == (3, 0)
 
             with pytest.raises(ValueError, match="Only one inferred"):
@@ -375,7 +382,7 @@ class TestFileTensor:
         expected = torch.frombuffer(bytearray(raw), dtype=dtype).reshape(shape).clone()
         path.write_bytes(b"PAD" + raw + b"TAIL")
         ref = _capture_ref(path)
-        ft = FileTensor(ref, 3, dtype, shape)
+        ft = FileBackedTensor(ref, 3, dtype, shape)
 
         with torch.inference_mode():
             out = ft.read_cpu()
@@ -395,7 +402,7 @@ class TestFileTensor:
     ) -> None:
         # Huge synthetic FileRef (1 TiB) proves max_bytes rejects before any allocation or open.
         fake_ref = FileRef(path=tmp_path / "does_not_exist.bin", dev=1, ino=42, size=1 << 40, mtime_ns=1)
-        huge_ft = FileTensor(fake_ref, 0, torch.uint8, (1 << 40,))
+        huge_ft = FileBackedTensor(fake_ref, 0, torch.uint8, (1 << 40,))
 
         with monkeypatch.context() as ctx:
             ctx.setattr(os, "open", lambda *_, **__: (_ for _ in ()).throw(AssertionError("should not open")))
@@ -420,7 +427,7 @@ class TestFileTensor:
             mtime_ns=st.st_mtime_ns,
             ctime_ns=None if sys.platform == "win32" else st.st_ctime_ns,
         )
-        mismatched_ft = FileTensor(mismatched_ref, 0, torch.uint8, (1 << 40,))
+        mismatched_ft = FileBackedTensor(mismatched_ref, 0, torch.uint8, (1 << 40,))
         with pytest.raises(OSError, match="size 4 !="):
             mismatched_ft.read_bytes(max_bytes=1 << 40)
         with pytest.raises(OSError, match="size 4 !="):
@@ -439,7 +446,7 @@ class TestFileTensor:
                 mtime_ns=fifo_st.st_mtime_ns,
                 ctime_ns=fifo_st.st_ctime_ns,
             )
-            fifo_ft = FileTensor(fifo_ref, 0, torch.uint8, (16,))
+            fifo_ft = FileBackedTensor(fifo_ref, 0, torch.uint8, (16,))
             with pytest.raises(OSError, match="not a regular file"):
                 fifo_ft.read_bytes(max_bytes=16)
 
@@ -449,7 +456,7 @@ class TestFileTensor:
         path = tmp_path / "inspect.bin"
         t = torch.arange(16, dtype=torch.float32)
         ref, offset, length = _write_tensor_bytes(path, t)
-        ft = FileTensor(ref, offset, torch.float32, (16,))
+        ft = FileBackedTensor(ref, offset, torch.float32, (16,))
 
         opened_fds: list[int] = []
         closed_fds: list[int] = []
@@ -496,7 +503,7 @@ class TestFileTensor:
         data = b"S" * 128
         path.write_bytes(data)
         ref = _capture_ref(path)
-        ft = FileTensor(ref, 0, torch.uint8, (128,))
+        ft = FileBackedTensor(ref, 0, torch.uint8, (128,))
 
         # 1. Premature EOF via preadv (POSIX) with fd cleanup verification.
         if hasattr(os, "preadv"):
@@ -557,9 +564,9 @@ class TestFileTensor:
         src = torch.arange(24, dtype=torch.float32).reshape(6, 4)
         ref, offset, length = _write_tensor_bytes(path, src)
 
-        ft: FileTensor | None = FileTensor(ref, offset, torch.float32, (6, 4))
-        reshaped: FileTensor | None = ft.reshape((2, 12))
-        sliced: FileTensor | None = ft.slice_dim0(1, 4)
+        ft: FileBackedTensor | None = FileBackedTensor(ref, offset, torch.float32, (6, 4))
+        reshaped: FileBackedTensor | None = ft.reshape((2, 12))
+        sliced: FileBackedTensor | None = ft.slice_dim0(1, 4)
 
         w_ft = weakref.ref(ft)
         w_reshaped = weakref.ref(reshaped)

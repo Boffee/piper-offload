@@ -5,7 +5,7 @@ from typing import Self
 
 import torch
 
-from .file_tensor import FileTensor
+from .file_tensor import FileBackedTensor
 from .pin_manager import HostSource
 from .tensor_adapters import capture_host_tensor, contiguous_strides
 
@@ -30,11 +30,11 @@ class HostBuffer:
         )
 
     @classmethod
-    def from_file_tensor(cls, source: FileTensor) -> Self:
-        """Wrap a contiguous :class:`FileTensor` without reading disk."""
-        if not isinstance(source, FileTensor):
+    def from_file_tensor(cls, source: FileBackedTensor) -> Self:
+        """Wrap a contiguous :class:`FileBackedTensor` without reading disk."""
+        if not isinstance(source, FileBackedTensor):
             raise TypeError(
-                f"HostBuffer.from_file_tensor requires FileTensor, got {type(source).__name__}."
+                f"HostBuffer.from_file_tensor requires FileBackedTensor, got {type(source).__name__}."
             )
         return cls(
             tensor=source,
@@ -43,8 +43,8 @@ class HostBuffer:
 
     @classmethod
     def from_source(cls, source: HostSource) -> Self:
-        """Build a :class:`HostBuffer` from a CPU tensor or :class:`FileTensor`."""
-        if isinstance(source, FileTensor):
+        """Build a :class:`HostBuffer` from a CPU tensor or :class:`FileBackedTensor`."""
+        if isinstance(source, FileBackedTensor):
             return cls.from_file_tensor(source)
         return cls.capture(source)
 
@@ -83,8 +83,8 @@ class HostBuffer:
 
     @property
     def is_file_backed(self) -> bool:
-        """Whether this buffer reads its bytes from a :class:`FileTensor`."""
-        return isinstance(self.tensor, FileTensor)
+        """Whether this buffer reads its bytes from a :class:`FileBackedTensor`."""
+        return isinstance(self.tensor, FileBackedTensor)
 
     @property
     def shape(self) -> tuple[int, ...]:
@@ -118,7 +118,7 @@ class HostBuffer:
         return torch.empty(self.tensor.shape, dtype=self.tensor.dtype, device=device)
 
     def storage_tensors(self) -> tuple[HostSource, ...]:
-        """Return the existing backing tensor or :class:`FileTensor`, preserving aliases."""
+        """Return the existing backing tensor or :class:`FileBackedTensor`, preserving aliases."""
         return (self.tensor,)
 
 

@@ -12,7 +12,7 @@ from typing import Any, Self
 import torch
 from torch import nn
 
-from .file_tensor import FileTensor, narrow_file_tensor_contiguous
+from .file_tensor import FileBackedTensor, narrow_file_tensor_contiguous
 from .host_param import HostParam
 from .pin_manager import HostSource
 from .seeding import derive_seed
@@ -24,7 +24,7 @@ from .tensor_adapters import (
     transfer_,
 )
 
-type _FactorSource = torch.Tensor | FileTensor
+type _FactorSource = torch.Tensor | FileBackedTensor
 
 __all__ = [
     "LoRAFactor",
@@ -32,21 +32,21 @@ __all__ = [
 ]
 
 
-def _validate_factor_entry(
+def _validate_factor_source(
     name: str,
     source: object,
     *,
     dtype: torch.dtype | None,
 ) -> _FactorSource:
-    """Validate one LoRA A/B entry (plain tensor or :class:`FileTensor`) without disk I/O."""
-    if isinstance(source, FileTensor):
+    """Validate one LoRA A/B entry (plain tensor or :class:`FileBackedTensor`) without disk I/O."""
+    if isinstance(source, FileBackedTensor):
         if not source.dtype.is_floating_point:
             raise ValueError(
                 f"LoRA factors must be floating-point; got {name}.dtype={source.dtype}."
             )
         if dtype is not None and source.dtype is not dtype:
             raise ValueError(
-                f"Cannot cast FileTensor {name} from {source.dtype} to {dtype} "
+                f"Cannot cast FileBackedTensor {name} from {source.dtype} to {dtype} "
                 "without reading file data."
             )
         return source
@@ -67,7 +67,7 @@ def _validate_factor_entry(
             )
         return source
     raise TypeError(
-        f"{name} must be a plain torch.Tensor or FileTensor; got {type(source).__name__}."
+        f"{name} must be a plain torch.Tensor or FileBackedTensor; got {type(source).__name__}."
     )
 
 
@@ -78,8 +78,8 @@ def _validate_factor_pair(
     dtype: torch.dtype | None,
 ) -> tuple[_FactorSource, _FactorSource]:
     """Validate one A/B entry pair and its shared rank without disk I/O."""
-    a_source = _validate_factor_entry("LoRA A", a, dtype=dtype)
-    b_source = _validate_factor_entry("LoRA B", b, dtype=dtype)
+    a_source = _validate_factor_source("LoRA A", a, dtype=dtype)
+    b_source = _validate_factor_source("LoRA B", b, dtype=dtype)
     shape_a = tuple(a_source.shape)
     shape_b = tuple(b_source.shape)
     if len(shape_a) != 2 or len(shape_b) != 2 or shape_a[0] != shape_b[1]:
@@ -101,7 +101,7 @@ def _validate_factor_hosts(a: HostParam, b: HostParam) -> None:
         if host.is_file_backed:
             if not isinstance(host.adapter, RegularAdapter):
                 raise ValueError(
-                    f"{name} must be a plain torch.Tensor or RegularAdapter FileTensor; "
+                    f"{name} must be a plain torch.Tensor or RegularAdapter FileBackedTensor; "
                     f"got {adapter_name(host.adapter)}."
                 )
         elif not isinstance(host.adapter, RegularAdapter):
@@ -127,7 +127,7 @@ def _validate_factor_hosts(a: HostParam, b: HostParam) -> None:
 
 
 def _plain_host_source(host: HostParam) -> _FactorSource:
-    """Return the underlying plain CPU tensor or :class:`FileTensor`."""
+    """Return the underlying plain CPU tensor or :class:`FileBackedTensor`."""
     if isinstance(host.adapter, RegularAdapter):
         return RegularAdapter.host_data(host.host_state)
     if host.is_file_backed:
@@ -148,18 +148,18 @@ def _validate_factor_scaling(scaling: float) -> None:
         raise ValueError(f"LoRA scaling must be finite; got {scaling}.")
 
 
-def _capture_plain_entry(
+def _capture_plain_source(
     source: _FactorSource,
     *,
     dtype: torch.dtype | None,
 ) -> HostParam:
-    """Capture a validated plain tensor or :class:`FileTensor` additive-update entry.
+    """Capture a validated plain tensor or :class:`FileBackedTensor` additive-update entry.
 
-    ``dtype`` casts an in-memory tensor; a ``FileTensor`` is captured
+    ``dtype`` casts an in-memory tensor; a ``FileBackedTensor`` is captured
     handle-free and must already match it.
     """
-    if isinstance(source, FileTensor):
-        return HostParam.from_entry(source)
+    if isinstance(source, FileBackedTensor):
+        return HostParam.capture(source)
     tensor = source if dtype is None or source.dtype is dtype else source.to(dtype=dtype)
     return HostParam(nn.Parameter(tensor, requires_grad=False))
 
@@ -170,10 +170,9 @@ class LoRAFactor:
 
     ``a`` is the ``(rank, in_dim)`` down-projection and ``b`` the
     ``(out_dim, rank)`` up-projection, each held as a :class:`HostParam`.
-    :meth:`from_tensors` and :meth:`from_entries` validate the stored pair
-    before capture; direct construction enforces the same invariant. The match
-    against a concrete target shape is checked separately, where the target is
-    known.
+    :meth:`from_tensors` validates the pair before capture. Direct construction
+    enforces the same invariant. Matching against a concrete target shape
+    happens when the target is known.
 
     Merge targets accept a product that broadcasts to their logical shape
     when their tensor adapter supports it.
@@ -182,7 +181,7 @@ class LoRAFactor:
     *intrinsic*: the checkpoint's own ``alpha / rank`` magnitude, a property of
     these tensors. Strength is *extrinsic*, supplied when the adapter is bound
     to a target. Carrying ``scale`` here rather than folding it into the
-    tensors keeps a disk-backed :class:`~piper_offload.FileTensor` factor
+    tensors keeps a disk-backed :class:`~piper_offload.FileBackedTensor` factor
     handle-free and streamable through :class:`PinManager`; folding is host
     arithmetic that would eagerly materialize the weights into RAM.
 
@@ -200,15 +199,18 @@ class LoRAFactor:
         _validate_factor_hosts(self.a, self.b)
 
     @classmethod
-    def from_entries(
+    def from_tensors(
         cls,
-        a: torch.Tensor | FileTensor,
-        b: torch.Tensor | FileTensor,
+        a: torch.Tensor | FileBackedTensor,
+        b: torch.Tensor | FileBackedTensor,
         *,
         dtype: torch.dtype | None = None,
         alpha: float | None = None,
     ) -> Self:
-        """Validate and capture one factor pair from tensors or :class:`FileTensor`s."""
+        """Capture dense RAM or file-backed factors with intrinsic scaling of ``alpha / rank`` when supplied."""
+        for name, source in (("LoRA A", a), ("LoRA B", b)):
+            if not isinstance(source, (torch.Tensor, FileBackedTensor)):
+                raise ValueError(f"{name} must be a torch.Tensor or FileBackedTensor; got {type(source).__name__}.")
         if dtype is not None and not dtype.is_floating_point:
             raise ValueError(f"LoRA dtype must be floating-point; got {dtype}.")
         if alpha is not None:
@@ -218,25 +220,10 @@ class LoRAFactor:
         if alpha is not None and rank == 0:
             raise ValueError("A rank-0 LoRA factor has no rank for its alpha to scale.")
         return cls(
-            _capture_plain_entry(a, dtype=dtype),
-            _capture_plain_entry(b, dtype=dtype),
+            _capture_plain_source(a, dtype=dtype),
+            _capture_plain_source(b, dtype=dtype),
             1.0 if alpha is None else alpha / rank,
         )
-
-    @classmethod
-    def from_tensors(
-        cls,
-        a: torch.Tensor,
-        b: torch.Tensor,
-        *,
-        dtype: torch.dtype | None = None,
-        alpha: float | None = None,
-    ) -> Self:
-        """Validate and capture one factor pair, dividing ``alpha`` by the rank it just validated."""
-        for name, tensor in (("LoRA A", a), ("LoRA B", b)):
-            if not isinstance(tensor, torch.Tensor):
-                raise ValueError(f"{name} must be a torch.Tensor; got {type(tensor).__name__}.")
-        return cls.from_entries(a, b, dtype=dtype, alpha=alpha)
 
     @property
     def cache_bytes(self) -> int:
@@ -276,8 +263,8 @@ class ScaledLoRAFactor:
     @classmethod
     def from_tensors(
         cls,
-        a: torch.Tensor,
-        b: torch.Tensor,
+        a: torch.Tensor | FileBackedTensor,
+        b: torch.Tensor | FileBackedTensor,
         strength: float,
     ) -> Self:
         """Capture unbound adapter tensors and bind them to ``strength``.
@@ -315,7 +302,7 @@ class ScaledLoRAFactor:
 
 @dataclass(slots=True, frozen=True)
 class _MaterializedWeightFactor:
-    """One scaled weight factor exposed as plain host or contiguous :class:`FileTensor` sources."""
+    """One scaled weight factor exposed as plain host or contiguous :class:`FileBackedTensor` sources."""
 
     coefficient: float
     a: _FactorSource
@@ -349,7 +336,7 @@ def _stage(
 def _materialize_weight_factors(
     factors: Sequence[ScaledLoRAFactor],
 ) -> list[_MaterializedWeightFactor]:
-    """Expose scaled factors as plain host tensors or :class:`FileTensor`s."""
+    """Expose scaled factors as plain host tensors or :class:`FileBackedTensor`s."""
     materialized: list[_MaterializedWeightFactor] = []
     for factor in factors:
         a = _plain_host_source(factor.a)
@@ -376,14 +363,14 @@ def _localize_factor_a(
         local = src.expand(-1, in_size) if src.shape[1] == 1 else src.narrow(1, in_offset, in_size)
         return local, (rank, in_size)
     if rank == 0:
-        return FileTensor(src.file, src.offset, src.dtype, (0, in_size)), (0, in_size)
+        return FileBackedTensor(src.file, src.offset, src.dtype, (0, in_size)), (0, in_size)
     if src.shape[1] == 1:
         if in_size == 0:
-            return FileTensor(src.file, src.offset, src.dtype, (rank, 0)), (rank, 0)
+            return FileBackedTensor(src.file, src.offset, src.dtype, (rank, 0)), (rank, 0)
         return src, (rank, in_size)
     if rank > 1 and (in_offset != 0 or in_size != src.shape[1]):
         raise NotImplementedError(
-            "Non-contiguous FileTensor LoRA factor localization (Shard(1) with rank > 1) is not yet supported."
+            "Non-contiguous FileBackedTensor LoRA factor localization (Shard(1) with rank > 1) is not yet supported."
         )
     localized = narrow_file_tensor_contiguous(
         src,
@@ -392,7 +379,7 @@ def _localize_factor_a(
     )
     if localized is None:
         raise NotImplementedError(
-            "Non-contiguous FileTensor LoRA factor localization (Shard(1) with rank > 1) is not yet supported."
+            "Non-contiguous FileBackedTensor LoRA factor localization (Shard(1) with rank > 1) is not yet supported."
         )
     return localized, (rank, in_size)
 
@@ -407,10 +394,10 @@ def _localize_factor_b(
         local = src.expand(out_size, -1) if src.shape[0] == 1 else src.narrow(0, out_offset, out_size)
         return local, (out_size, rank)
     if rank == 0:
-        return FileTensor(src.file, src.offset, src.dtype, (out_size, 0)), (out_size, 0)
+        return FileBackedTensor(src.file, src.offset, src.dtype, (out_size, 0)), (out_size, 0)
     if src.shape[0] == 1:
         if out_size == 0:
-            return FileTensor(src.file, src.offset, src.dtype, (0, rank)), (0, rank)
+            return FileBackedTensor(src.file, src.offset, src.dtype, (0, rank)), (0, rank)
         return src, (out_size, rank)
     localized = narrow_file_tensor_contiguous(
         src,
@@ -419,7 +406,7 @@ def _localize_factor_b(
     )
     if localized is None:
         raise NotImplementedError(
-            "Non-contiguous FileTensor LoRA factor localization is not yet supported."
+            "Non-contiguous FileBackedTensor LoRA factor localization is not yet supported."
         )
     return localized, (out_size, rank)
 

@@ -31,7 +31,7 @@ from torch.distributed.tensor.parallel import ColwiseParallel, RowwiseParallel, 
 from piper_offload import (
     Adapter,
     BlockCompileConfig,
-    CheckpointManifest,
+    LazyStateDict,
     ModelCache,
     ModelOffloader,
     ModelStore,
@@ -2297,7 +2297,7 @@ def _write_tp_safetensors(path: Path, tensors: dict[str, torch.Tensor]) -> None:
 def _build_cached_tp_store(tmp_path: Path, ref: _TwoGpuTPModel) -> tuple[ModelCache, ModelStoreSpec]:
     ckpt_path = tmp_path / "tp_two_gpu.safetensors"
     _write_tp_safetensors(ckpt_path, {k: v.clone() for k, v in ref.state_dict().items()})
-    manifest = CheckpointManifest.open(ckpt_path)
+    state_dict = LazyStateDict.open(ckpt_path)
 
     def load_proto() -> nn.Module:
         with torch.device("meta"):
@@ -2306,9 +2306,9 @@ def _build_cached_tp_store(tmp_path: Path, ref: _TwoGpuTPModel) -> tuple[ModelCa
             parent = proto.get_submodule(name.rpartition(".")[0]) if "." in name else proto
             parent.register_parameter(
                 name.rpartition(".")[2],
-                nn.Parameter(manifest[name].read_cpu(), requires_grad=False),
+                nn.Parameter(state_dict[name].read_cpu(), requires_grad=False),
             )
-        proto.register_buffer("scale", manifest["scale"].read_cpu().clone())
+        proto.register_buffer("scale", state_dict["scale"].read_cpu().clone())
         return proto
 
     cache = ModelCache()

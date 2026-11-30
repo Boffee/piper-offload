@@ -15,8 +15,8 @@ from piper_offload import (
     Adapter,
     AdapterSpec,
     BlockCompileConfig,
-    CheckpointManifest,
-    FileTensor,
+    LazyStateDict,
+    FileBackedTensor,
     ModelCache,
     ModelOffloader,
     ModelSpec,
@@ -627,13 +627,13 @@ def test_permanent_composition_preserves_file_value_and_delta(tmp_path):
     dense = torch.full((2, 3), 0.25)
     _write_safetensors(Path(path), {"value": source, "delta": dense})
     before = path.read_bytes()
-    manifest = CheckpointManifest.open(path)
-    file_value = manifest["value"]
-    file_delta = manifest["delta"]
-    assert isinstance(file_value, FileTensor)
-    assert isinstance(file_delta, FileTensor)
-    value = Adapter.from_entries({"weight": file_value}, scale_parameter_values=True)
-    update = ParameterDelta.from_entries(dense=file_delta)
+    state_dict = LazyStateDict.open(path)
+    file_value = state_dict["value"]
+    file_delta = state_dict["delta"]
+    assert isinstance(file_value, FileBackedTensor)
+    assert isinstance(file_delta, FileBackedTensor)
+    value = Adapter.from_state_dict({"weight": file_value}, scale_parameter_values=True)
+    update = ParameterDelta.from_tensors(dense=file_delta)
     delta = Adapter({"weight": update, "optional": update}, allow_partial_targets=True)
     for strength in (0.5, -1.0):
         model = nn.Linear(3, 2, bias=False, device="meta").requires_grad_(False)

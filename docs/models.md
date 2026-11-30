@@ -164,10 +164,11 @@ preserve tied aliases, and leaves the model on MPS when deactivated. See its
 
 ## Share backing across models
 
-Capture flat host backing once with `ModelStore.from_module(model)` or assemble a
-handle-free entry store from `CheckpointManifest`, `FileTensor`,
-`QuantizedEntry`, and plain CPU tensors with
-`ModelStore.from_entries(entries)` without eagerly reading weights from disk.
+Capture a frozen module with `ModelStore.from_module(model)`. If you already
+have a state dict, pass it directly to `ModelStore.from_state_dict(state_dict)`.
+A `LazyStateDict` keeps the weights on disk. A converted mapping can use
+`Mapping[str, StateDictValue]` to mix frozen PyTorch tensors, `FileBackedTensor`,
+and `QuantizedCheckpointTensor`. Import `StateDictValue` from `piper_offload`.
 Inspect `store.entry_names` or `store.schema()` (mapping each entry key to an
 `EntrySchema(shape, dtype, cache_bytes, representation)`) to build compatible
 `meta` shells; entry-built stores classify parameters vs. buffers against the
@@ -207,24 +208,23 @@ finally:
 Use `ModelStoreSpec` when caching one reusable `ModelStore` under a `ModelCache`
 or `ResourceCache` byte budget. Its factory returns either a frozen module
 (captured with `ModelStore.from_module()`) or a flat entry mapping (captured
-with `ModelStore.from_entries()`). Because an escaped `ModelOffloader` binding keeps
+with `ModelStore.from_state_dict()`). Because an escaped `ModelOffloader` binding keeps
 host backing alive even if the store is later evicted, keep `with cache.lease(spec)
 as store:` open around the bound shells' use and cleanup when enforcing a cache
 budget.
 
 To cache one checkpoint-backed runtime without a separate store, give
-`ModelSpec` an `entries` factory. Its `factory` then returns the frozen shell,
-and the first use binds `ModelStore.from_entries(entries())` onto it under
+`ModelSpec` a `state_dict_factory`. Its `factory` then returns the frozen shell,
+and the first use binds `ModelStore.from_state_dict(state_dict_factory())` onto it under
 `config` without reading weight payloads:
 
 ```python
-from piper_offload import CheckpointManifest, ModelCache, ModelSpec
+from piper_offload import LazyStateDict, ModelCache, ModelSpec
 
-manifest = CheckpointManifest.open("model.safetensors")
 spec = ModelSpec(
     key="checkpoint-model",
     factory=lambda: build_model_on_meta().eval().requires_grad_(False),
-    entries=lambda: {name: manifest[name] for name in manifest},
+    state_dict_factory=lambda: LazyStateDict.open("model.safetensors"),
 )
 with ModelCache().use(spec, device="cuda") as model:
     ...
@@ -235,7 +235,7 @@ shells produced by `torch.distributed.tensor.parallel.parallelize_module` under
 `ParallelExecutor`, `SequentialExecutor`, or multi-process collectives.
 `store.bind(shell, config=...)` projects zero-copy rank-local `DTensor` views
 over the single shared host backing (all-`Replicate` and contiguous `Shard(0)`
-for `FileTensor` and `QuantizedEntry` sources, and full `Replicate` /
+for `FileBackedTensor` and `QuantizedCheckpointTensor` sources, and full `Replicate` /
 `Shard(dim)` including variable-row `ConvRotTrellisTensor` `Shard(1)` for RAM
 sources) and reports per-rank local shard bytes on
 `ModelOffloader.cache_bytes`. See

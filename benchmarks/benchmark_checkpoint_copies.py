@@ -29,7 +29,7 @@ from pathlib import Path
 import _process_memory as process_memory
 import torch
 
-from piper_offload import CheckpointManifest, FileTensor, GgufEntry, PinManager
+from piper_offload import FileBackedTensor, GgufEntry, LazyStateDict, PinManager
 from piper_offload._direct_io import DirectReadRequest
 from piper_offload._host_registration import RuntimeHostRegistration
 
@@ -38,12 +38,12 @@ CHUNK = 64 * 2**20
 EXCLUDED_PREFIXES = ("token_refiner.", "condition_proj.", "context_embedder.")
 
 
-def _chunks(tensors: list[FileTensor]) -> Iterator[FileTensor]:
+def _chunks(tensors: list[FileBackedTensor]) -> Iterator[FileBackedTensor]:
     for tensor in tensors:
         nbytes = tensor.nbytes
         for start in range(0, nbytes, CHUNK):
             length = min(CHUNK, nbytes - start)
-            yield FileTensor(tensor.file, tensor.offset + start, torch.uint8, (length,))
+            yield FileBackedTensor(tensor.file, tensor.offset + start, torch.uint8, (length,))
 
 
 class _Timed(RuntimeHostRegistration):
@@ -127,16 +127,16 @@ class _Phases:
         )
 
 
-def _expected_chunk_edges(chunks: list[FileTensor]) -> list[tuple[int, int] | None]:
+def _expected_chunk_edges(chunks: list[FileBackedTensor]) -> list[tuple[int, int] | None]:
     """Read the first and last byte of each chunk once before dropping page cache."""
     edges: list[tuple[int, int] | None] = []
     for chunk in chunks:
         if not chunk.nbytes:
             edges.append(None)
             continue
-        first_byte = int(FileTensor(chunk.file, chunk.offset, torch.uint8, (1,)).read_cpu()[0].item())
+        first_byte = int(FileBackedTensor(chunk.file, chunk.offset, torch.uint8, (1,)).read_cpu()[0].item())
         last_byte = int(
-            FileTensor(chunk.file, chunk.offset + chunk.nbytes - 1, torch.uint8, (1,)).read_cpu()[0].item()
+            FileBackedTensor(chunk.file, chunk.offset + chunk.nbytes - 1, torch.uint8, (1,)).read_cpu()[0].item()
         )
         edges.append((first_byte, last_byte))
     return edges
@@ -144,7 +144,7 @@ def _expected_chunk_edges(chunks: list[FileTensor]) -> list[tuple[int, int] | No
 
 def _transfer_all(
     manager: PinManager,
-    chunks: list[FileTensor],
+    chunks: list[FileBackedTensor],
     expected_edges: list[tuple[int, int] | None],
     device: torch.device,
 ) -> bool:
@@ -163,7 +163,7 @@ def _transfer_all(
 def _private_overflow_phases(
     manager: PinManager,
     phases: _Phases,
-    chunks: list[FileTensor],
+    chunks: list[FileBackedTensor],
     private_bytes: int,
 ) -> None:
     """Demote Tier 2a copies into Tier 2b on pin pressure and promote them back in RAM."""
@@ -187,12 +187,12 @@ def _private_overflow_phases(
 
 
 def _run(path: Path, device: torch.device, private_gib: float) -> dict[str, object]:
-    manifest = CheckpointManifest.open(path)
-    tensors: list[FileTensor] = []
-    for name in manifest:
+    state_dict = LazyStateDict.open(path)
+    tensors: list[FileBackedTensor] = []
+    for name in state_dict:
         if name.startswith(EXCLUDED_PREFIXES):
             continue
-        entry = manifest[name]
+        entry = state_dict[name]
         tensors.append(entry.data if isinstance(entry, GgufEntry) else entry)
     chunks = list(_chunks(tensors))
     expected_edges = _expected_chunk_edges(chunks)

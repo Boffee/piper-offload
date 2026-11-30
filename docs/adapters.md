@@ -1,12 +1,13 @@
 # Applying adapters
 
 An `Adapter` is reusable host state containing LoRA factors, full-rank additive
-deltas, complete parameter values, or a combination. Construct one in memory with
-`Adapter.from_state_dict()`, or pass handle-free `FileTensor` and structured
-entries (`QuantizedEntry` or frozen PyTorch tensors, plain or structured,
-normalized to CPU) to `Adapter.from_entries()`
-without reading weight payloads from disk. Apply it for one model use through
-`ModelCache`, or permanently with `merge_adapter()`.
+deltas, complete parameter values, or a combination. `Adapter.from_state_dict()`
+accepts the same `Mapping[str, StateDictValue]` as `ModelStore.from_state_dict()`.
+LoRA factors and dense deltas accept frozen plain PyTorch tensors or
+`FileBackedTensor` descriptors. Replacement values also accept supported
+structured tensors and `QuantizedCheckpointTensor` descriptors. Apply an
+adapter for one model use through `ModelCache`, or permanently with
+`merge_adapter()`.
 
 This guide covers targeting and application. See [models](models.md) for cache
 lifetime, [formats](formats.md) for quantized capabilities, and the
@@ -84,7 +85,7 @@ metadata before constructing the adapter.
 For one target, the additive update is
 `strength * (scaling * B @ A + dense)`, using whichever terms are present.
 `scaling` is `alpha / rank` when supplied, otherwise `1`. Dense deltas have no
-intrinsic scale. Keeping alpha separate also preserves handle-free `FileTensor`
+intrinsic scale. Keeping alpha separate also preserves handle-free `FileBackedTensor`
 and non-resizable factor storage that eager host-side arithmetic would replace.
 
 Within one adapter, a complete value must be the only input for its target.
@@ -115,17 +116,16 @@ For activation-scoped adapters and permanent `merge_adapter()`, use one target n
 tied parameter across all active adapters. The update reaches every alias;
 targeting multiple names for that shared parameter raises.
 
-Outside the cache, construct adapters with `Adapter.from_entries()`;
-`Adapter.from_state_dict()` is the same constructor for in-memory state dicts,
-and `AdapterSpec` factories may return either. Validation of pairings, shapes,
-and `.alpha` bounds happens upfront; construction reads only small `.alpha`
-scalars up to 16 bytes and keeps factors, deltas, and values disk-backed.
-`dtype=` casts in-memory tensors but requires an exact match on `FileTensor`
+An `AdapterSpec` factory returns the same mapping that `Adapter.from_state_dict()`
+accepts. Construction validates pairings, shapes, and `.alpha` bounds up front.
+It reads only small `.alpha` scalars up to 16 bytes and keeps file-backed factors,
+deltas, and values on disk.
+`dtype=` casts in-memory tensors but requires an exact match on `FileBackedTensor`
 inputs and structured values rather than reading or decoding to cast. For
 parameter names that themselves end in reserved suffixes, construct
 `Adapter(targets=...)` with explicit `ParameterDelta` or `ParameterValue`
-objects (`LoRAFactor.from_entries()`, `ParameterDelta.from_entries()`,
-`ParameterValue.from_entry()`). Their contracts live in
+objects (`LoRAFactor.from_tensors()`, `ParameterDelta.from_tensors()`,
+`ParameterValue.from_tensor()`). Their contracts live in
 [adapter.py](../src/piper_offload/adapter.py),
 [parameter_delta.py](../src/piper_offload/parameter_delta.py), and
 [parameter_value.py](../src/piper_offload/parameter_value.py).
@@ -160,7 +160,7 @@ update copy for every target head.
 
 Complete parameter values require **exact full-shape matching**. Built-in
 quantized and DTensor merge paths currently require exact full-shape updates,
-and `FileTensor` factors or dense deltas support `Replicate()`, contiguous
+and `FileBackedTensor` factors or dense deltas support `Replicate()`, contiguous
 `Shard(0)` (plus rank-1 `Shard(1)` `lora_A` and single-row `(1, cols)`
 `Shard(1)` dense deltas) DTensors while non-contiguous sharded `DTensor`
 localization (such as `Shard(1)` with rank > 1 or multi-row dense deltas)
@@ -263,7 +263,7 @@ deltas require dense merge support. Scaling and additive contributions combine
 before one terminal encoding. Arithmetic follows the representation's compute
 dtype and backend accumulation; see [accumulation and rounding](#accumulation-and-rounding).
 
-`dtype=` casts in-memory dense adapter inputs; `FileTensor` inputs and
+`dtype=` casts in-memory dense adapter inputs; `FileBackedTensor` inputs and
 prequantized values must already have that compute dtype because capture does
 not read file payloads or re-encode quantized storage. Requantize them before
 capture if a different compute dtype is needed.

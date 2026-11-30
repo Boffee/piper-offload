@@ -6,9 +6,9 @@ from typing import Self
 
 import torch
 
-from .file_tensor import FileTensor
+from .file_tensor import FileBackedTensor
 from .host_param import HostParam
-from .lora import LoRAFactor, _capture_plain_entry
+from .lora import LoRAFactor, _capture_plain_source
 from .tensor_adapter_registry import param_representation
 from .tensor_adapters import RegularAdapter, adapter_name
 
@@ -33,14 +33,14 @@ def _validate_dense_tensor(source: torch.Tensor) -> None:
         raise ValueError(f"Dense parameter deltas must be floating-point; got {source.dtype}.")
 
 
-def _validate_dense_entry(source: object, *, dtype: torch.dtype | None) -> torch.Tensor | FileTensor:
-    """Validate one dense delta entry (plain tensor or :class:`FileTensor`) without disk I/O."""
-    if isinstance(source, FileTensor):
+def _validate_dense_source(source: object, *, dtype: torch.dtype | None) -> torch.Tensor | FileBackedTensor:
+    """Validate one dense delta entry (plain tensor or :class:`FileBackedTensor`) without disk I/O."""
+    if isinstance(source, FileBackedTensor):
         if not source.dtype.is_floating_point:
             raise ValueError(f"Dense parameter deltas must be floating-point; got {source.dtype}.")
         if dtype is not None and source.dtype is not dtype:
             raise ValueError(
-                f"Cannot cast FileTensor dense delta from {source.dtype} to {dtype} "
+                f"Cannot cast FileBackedTensor dense delta from {source.dtype} to {dtype} "
                 "without reading file data."
             )
         return source
@@ -48,7 +48,7 @@ def _validate_dense_entry(source: object, *, dtype: torch.dtype | None) -> torch
         _validate_dense_tensor(source)
         return source
     raise TypeError(
-        "Dense parameter deltas must be plain torch.Tensor or FileTensor; "
+        "Dense parameter deltas must be plain torch.Tensor or FileBackedTensor; "
         f"got {type(source).__name__}."
     )
 
@@ -88,7 +88,7 @@ class ParameterDelta:
             if self.dense.is_file_backed:
                 if not isinstance(self.dense.adapter, RegularAdapter):
                     raise ValueError(
-                        "Dense parameter deltas must be plain torch.Tensor or RegularAdapter FileTensor values; "
+                        "Dense parameter deltas must be plain torch.Tensor or RegularAdapter FileBackedTensor values; "
                         f"got {adapter_name(self.dense.adapter)}."
                     )
             elif not isinstance(self.dense.adapter, RegularAdapter):
@@ -104,19 +104,19 @@ class ParameterDelta:
                 )
 
     @classmethod
-    def from_entries(
+    def from_tensors(
         cls,
         *,
-        a: torch.Tensor | FileTensor | None = None,
-        b: torch.Tensor | FileTensor | None = None,
-        dense: torch.Tensor | FileTensor | None = None,
+        a: torch.Tensor | FileBackedTensor | None = None,
+        b: torch.Tensor | FileBackedTensor | None = None,
+        dense: torch.Tensor | FileBackedTensor | None = None,
         dtype: torch.dtype | None = None,
         lora_alpha: float | None = None,
     ) -> Self:
         """Validate and capture an optional LoRA pair and/or dense delta without disk I/O.
 
         ``lora_alpha`` belongs to the factors alone; a delta with no factors has
-        no use for it. ``dtype`` casts in-memory tensors, while ``FileTensor``
+        no use for it. ``dtype`` casts in-memory tensors, while ``FileBackedTensor``
         inputs must already match ``dtype`` because casting cannot happen
         without reading file payloads.
         """
@@ -125,52 +125,24 @@ class ParameterDelta:
         if dtype is not None and not dtype.is_floating_point:
             raise ValueError(f"Parameter delta dtype must be floating-point; got {dtype}.")
         if dense is not None:
-            dense = _validate_dense_entry(dense, dtype=dtype)
+            if not isinstance(dense, (torch.Tensor, FileBackedTensor)):
+                raise ValueError(
+                    "Dense parameter deltas must be plain torch.Tensor or FileBackedTensor; "
+                    f"got {type(dense).__name__}."
+                )
+            dense = _validate_dense_source(dense, dtype=dtype)
         lora = (
             None
             if a is None or b is None
-            else LoRAFactor.from_entries(
+            else LoRAFactor.from_tensors(
                 a,
                 b,
                 dtype=dtype,
                 alpha=lora_alpha,
             )
         )
-        dense_backing = None if dense is None else _capture_plain_entry(dense, dtype=dtype)
+        dense_backing = None if dense is None else _capture_plain_source(dense, dtype=dtype)
         return cls(lora=lora, dense=dense_backing)
-
-    @classmethod
-    def from_tensors(
-        cls,
-        *,
-        a: torch.Tensor | None = None,
-        b: torch.Tensor | None = None,
-        dense: torch.Tensor | None = None,
-        dtype: torch.dtype | None = None,
-        lora_alpha: float | None = None,
-    ) -> Self:
-        """Validate and capture an optional LoRA pair, its ``alpha``, and a dense contribution.
-
-        ``lora_alpha`` belongs to the factors alone; a delta with no factors has
-        no use for it.
-        """
-        if (a is None) != (b is None):
-            raise ValueError("ParameterDelta requires both LoRA A and LoRA B when either factor is provided.")
-        if a is not None and not isinstance(a, torch.Tensor):
-            raise ValueError(f"LoRA A must be a torch.Tensor; got {type(a).__name__}.")
-        if b is not None and not isinstance(b, torch.Tensor):
-            raise ValueError(f"LoRA B must be a torch.Tensor; got {type(b).__name__}.")
-        if dense is not None and not isinstance(dense, torch.Tensor):
-            raise ValueError(
-                f"Dense parameter deltas must be plain torch.Tensor values; got {type(dense).__name__}."
-            )
-        return cls.from_entries(
-            a=a,
-            b=b,
-            dense=dense,
-            dtype=dtype,
-            lora_alpha=lora_alpha,
-        )
 
     @property
     def cache_bytes(self) -> int:

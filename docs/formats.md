@@ -9,7 +9,7 @@ and the [README](../README.md) for the starting point.
 ## Choose a supported representation
 
 The table lists the extras required to execute each representation. Reading a
-GGUF checkpoint with `CheckpointManifest` requires only the base install.
+GGUF checkpoint with `LazyStateDict` requires only the base install.
 `piper-kernels>=0.9.0rc2,<0.10` is a core dependency, so all
 `piper_kernels.weights.QuantizedWeight` weight classes (`PiperNVFP4Tensor`,
 `ConvRotInt8Tensor`, `ConvRotNVFP4Tensor`, `ConvRotTrellisTensor`, and future
@@ -95,51 +95,60 @@ handles every `piper_kernels.weights.QuantizedWeight` subclass uniformly via the
   matrices—both uniform `[out, blocks, bytes_per_block]` and variable-row
   1-D `bitstreams` with `row_widths` and optional `act_per_tensor_scale`—directly
   across CPU and GPU for inference, or transcodes on GPU activation to
-  `ConvRotInt8Tensor` when wrapped in `QuantizedEntry(..., active_type=ConvRotInt8Tensor)`.
+  `ConvRotInt8Tensor` when wrapped in `QuantizedCheckpointTensor(..., active_type=ConvRotInt8Tensor)`.
 - **Packed GGUF (`GgufTensor`).** Keeps packed GGUF bytes on host or disk and
   transcodes on GPU activation to `ConvRotInt8Tensor` via `QuantizedWeight`'s
   `default_active_type` / `empty_active()` / `transcode_into()` contract.
 - **Custom `QuantizedWeight` subclasses.** Any subclass implementing
   `as_storage()` / `from_storage()` and `QuantizedWeight` capabilities,
   device/copy, or transcode ops automatically offloads (and transcodes on GPU
-  activation when `default_active_type` or `QuantizedEntry.active_type` differs
+  activation when `default_active_type` or `QuantizedCheckpointTensor.active_type` differs
   from the storage class) without registering a separate offload adapter.
-- **Handle-free structured entries ([entries.py](../src/piper_offload/entries.py)).**
-  `QuantizedEntry(wrapper_type, storage, metadata, logical_shape=None, *, active_type=None)`
-  passes `FileTensor` or RAM storage slots into `ModelStore.from_entries()` and
-  `Adapter.from_entries()` without reading or reconstructing quantized tensors
-  until activation or explicit CPU extraction. `QuantizedEntry.slice_rows(start, end)`
+- **Quantized checkpoint tensors ([quantized_checkpoint_tensor.py](../src/piper_offload/quantized_checkpoint_tensor.py)).**
+  `QuantizedCheckpointTensor(wrapper_type, storage, metadata, logical_shape=None, *, active_type=None)`
+  passes `FileBackedTensor` or RAM storage slots into `ModelStore.from_state_dict()` and
+  `Adapter.from_state_dict()` without reading or reconstructing quantized tensors
+  until activation or explicit CPU extraction. `QuantizedCheckpointTensor.slice_rows(start, end)`
   slices contiguous rows in metadata via `QuantizedWeight.row_slice_plan()`, and
   any `cpu_validated_slots` (such as variable-row trellis `row_widths`) are
   validated before GPU transcoding or CPU extraction.
 
+Use the `CheckpointTensor` protocol in converters that need a weight's logical
+`shape`, `dtype`, and `split(sizes, dim=0)`. For example,
+`q, k, v = weight.split((q_rows, k_rows, v_rows), dim=0)` works with a dense
+PyTorch tensor or either checkpoint descriptor. The sizes must cover all rows.
+For packed weights, the format's row layout determines which boundaries are
+valid. Swizzled NVFP4, for example, requires 128-row alignment at interior cuts.
+A split preserves the packed representation and may read small layout fields
+such as Trellis row widths.
+
 ## Load a GGUF checkpoint
 
-`CheckpointManifest.open()` reads little-endian GGUF versions 2 and 3 without
+`LazyStateDict.open()` reads little-endian GGUF versions 2 and 3 without
 creating memory mappings or retaining open file descriptors. Iterate or call
-`keys()` to list names, including entries whose encoding Offload cannot load.
-Request only the names your model needs: accessing an unsupported entry raises
-`CheckpointError`. GGUF `metadata()` returns `None`.
+`keys()` to list every name. Looking up an unsupported encoding or a valid packed
+layout with the wrong rank or zero columns raises `CheckpointError`. Other
+weights in the file remain accessible. GGUF `metadata()` returns `None`.
 
 To inspect a supported weight without loading its bytes into RAM:
 
 ```python
-from piper_offload import CheckpointManifest
+from piper_offload import LazyStateDict
 
-manifest = CheckpointManifest.open("model.gguf")
-weight = manifest["weight"]
+state_dict = LazyStateDict.open("model.gguf")
+weight = state_dict["weight"]
 print(weight.shape, weight.nbytes)
 ```
 
-For a quantized entry, `manifest[name]` returns a `QuantizedEntry` backed by
+For a quantized weight, `state_dict[name]` returns a `QuantizedCheckpointTensor` backed by
 `piper_kernels.weights.gguf.GgufTensor` whose `shape` (`logical_shape`)
 describes the logical weight, `nbytes` measures its packed checkpoint storage,
-and `storage["packed"]` is the handle-free `FileTensor` of packed bytes.
-Plain F32, F16, and BF16 entries return `FileTensor` descriptors. Pass entries
-directly to `ModelStore.from_entries()` to keep weights handle-free and lazy
-on disk, or call `entry.read_cpu()` / `manifest.read_tensor(name, max_bytes=...)`
+and `storage["packed"]` is the handle-free `FileBackedTensor` of packed bytes.
+Plain F32, F16, and BF16 entries return `FileBackedTensor` descriptors. Pass entries
+directly to `ModelStore.from_state_dict()` to keep weights handle-free and lazy
+on disk, or call `weight.read_cpu()` / `state_dict.read_tensor(name, max_bytes=...)`
 when you need an explicit CPU `GgufTensor` or tensor. Encoded rows must remain
-intact when splitting or regrouping weights; `QuantizedEntry.slice_rows(start, end)`
+intact when splitting or regrouping weights; `QuantizedCheckpointTensor.slice_rows(start, end)`
 slices contiguous rows in metadata without reading disk. See [memory](memory.md)
 for handle-free checkpoint loading and transfer controls.
 
@@ -165,8 +174,8 @@ execution depending on whether weights stay packed on GPU or decode into
 `ConvRotInt8Tensor` for LoRA / dense activation merges:
 
 - **Direct `ConvRotTrellisTensor` weights (default).** Assign
-  `ConvRotTrellisTensor` parameters directly or wrap their `FileTensor` slots in
-  `QuantizedEntry(ConvRotTrellisTensor, storage, metadata)` (uniform 2–6 bpw or
+  `ConvRotTrellisTensor` parameters directly or wrap their `FileBackedTensor` slots in
+  `QuantizedCheckpointTensor(ConvRotTrellisTensor, storage, metadata)` (uniform 2–6 bpw or
   variable-row `row_widths`, with optional FP32 scalar `act_per_tensor_scale`).
   `PiperQuantizedAdapter` keeps host and device storage packed, supports CPU and
   CUDA execution without activation-time decoding (running via Piper Kernels'
@@ -174,8 +183,8 @@ execution depending on whether weights stay packed on GPU or decode into
   otherwise), and supports 2-D DTensor `Shard(0)` / `Shard(1)` projection.
 - **Transcoded `ConvRotTrellisTensor` → `ConvRotInt8Tensor` weights.** Pass
   `active_type=ConvRotInt8Tensor` to
-  `QuantizedEntry(ConvRotTrellisTensor, storage, metadata, active_type=ConvRotInt8Tensor)`
-  when loading through `ModelStore.from_entries()` or `Adapter.from_entries()`.
+  `QuantizedCheckpointTensor(ConvRotTrellisTensor, storage, metadata, active_type=ConvRotInt8Tensor)`
+  when loading through `ModelStore.from_state_dict()` or `Adapter.from_state_dict()`.
   Each CUDA refill validates `row_widths` (when present), stages the packed
   tensors into transient stream-ordered scratch, and transcodes via Triton into
   a reusable `ConvRotInt8Tensor` target (preserving `act_per_tensor_scale` and
@@ -219,13 +228,13 @@ bitstreams and per-rank re-packed via `shard_quantized_weight` on variable-row
 and arbitrary custom `QuantizedWeight` subclasses), empty,
 misaligned, or transposed quantized shards, and `DTensor`-incompatible tensor
 subclasses are rejected cleanly with `layout mismatch` during bind preflight.
-For handle-free `FileTensor` and `QuantizedEntry` sources, DTensor projection
+For handle-free `FileBackedTensor` and `QuantizedCheckpointTensor` sources, DTensor projection
 supports all-`Replicate` and contiguous `Shard(0)` placements (including
 `GgufTensor` via `row_slice_plan()`, direct and transcoded variable-row
 `ConvRotTrellisTensor` `Shard(0)` by reading only the small `row_widths` vector
 at bind, plus contiguous `Shard(0)` dense deltas / LoRA `B` and rank-1 `Shard(1)`
-LoRA `A` `FileTensor` localization), keeping file-backed resting shell
-parameters on `meta`; non-contiguous `FileTensor` `Shard(dim > 0)` placements
+LoRA `A` `FileBackedTensor` localization), keeping file-backed resting shell
+parameters on `meta`; non-contiguous `FileBackedTensor` `Shard(dim > 0)` placements
 and `GgufTensor` `Shard(1)` projections are rejected cleanly with
 `layout mismatch` during bind preflight without reading weight payloads. For RAM-backed non-canonical projected
 quantized shards (such as `Shard(1)` or non-contiguous swizzled 512-byte

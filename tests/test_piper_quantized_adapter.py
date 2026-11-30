@@ -22,15 +22,15 @@ from tests.test_checkpoint import _write as _write_safetensors
 
 from piper_offload import (
     Adapter,
-    CheckpointManifest,
-    FileTensor,
+    LazyStateDict,
+    FileBackedTensor,
     ModelCache,
     ModelOffloader,
     ModelSpec,
     ModelStore,
     OffloadConfig,
     ParameterDelta,
-    QuantizedEntry,
+    QuantizedCheckpointTensor,
     host_pin_manager,
     merge_adapter,
     requires_activation,
@@ -939,15 +939,15 @@ class TestConvRotTrellisDTensorProjection:
         )
         original_file = ckpt_path.read_bytes()
         host_pin_manager.clear()
-        manifest = CheckpointManifest.open(ckpt_path)
+        state_dict = LazyStateDict.open(ckpt_path)
         try:
-            q_entry = QuantizedEntry(
+            q_entry = QuantizedCheckpointTensor(
                 ConvRotTrellisTensor,
                 storage={
-                    "bitstreams": manifest["bitstreams"],
-                    "block_scales": manifest["block_scales"],
-                    "scale": manifest["scale"],
-                    "row_widths": manifest["row_widths"],
+                    "bitstreams": state_dict["bitstreams"],
+                    "block_scales": state_dict["block_scales"],
+                    "scale": state_dict["scale"],
+                    "row_widths": state_dict["row_widths"],
                 },
                 metadata={
                     "block_size": v_w.block_size,
@@ -955,9 +955,9 @@ class TestConvRotTrellisDTensorProjection:
                     "dtype": v_w.dtype,
                 },
             )
-            host_state, _sig, _dtype = PiperQuantizedAdapter.capture_entry(q_entry)
+            host_state, _sig, _dtype = PiperQuantizedAdapter.capture_checkpoint_tensor(q_entry)
             host_bits = host_state.storage[0]
-            assert isinstance(host_bits, FileTensor)
+            assert isinstance(host_bits, FileBackedTensor)
 
             s0, _ = PiperQuantizedAdapter.project_shard(
                 host_state, offsets=(8, 0), local_shape=(12, 128)
@@ -966,7 +966,7 @@ class TestConvRotTrellisDTensorProjection:
             expected_range = trellis_row_shard_byte_range(
                 rw, blocks_per_row=128 // 16, start=8, length=12, block_size=16
             )
-            assert isinstance(s0_bits, FileTensor)
+            assert isinstance(s0_bits, FileBackedTensor)
             assert s0_bits.file_ref == host_bits.file_ref
             assert s0_bits.offset == host_bits.offset + expected_range.offset
             assert s0_bits.nbytes == expected_range.length
@@ -990,13 +990,13 @@ class TestConvRotTrellisDTensorProjection:
                 )
 
             ram_w = ConvRotTrellisTensor.from_quantized(
-                manifest["bitstreams"].read_cpu(),
-                manifest["block_scales"].read_cpu(),
-                manifest["scale"].read_cpu(),
+                state_dict["bitstreams"].read_cpu(),
+                state_dict["block_scales"].read_cpu(),
+                state_dict["scale"].read_cpu(),
                 block_size=v_w.block_size,
                 group_size=v_w.group_size,
                 logical_dtype=v_w.dtype,
-                row_widths=manifest["row_widths"].read_cpu(),
+                row_widths=state_dict["row_widths"].read_cpu(),
             )
             s1, _ = PiperQuantizedAdapter.project_shard(
                 PiperQuantizedAdapter.capture_host(ram_w), offsets=(0, 64), local_shape=(32, 64)

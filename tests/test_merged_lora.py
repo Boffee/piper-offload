@@ -23,8 +23,8 @@ import piper_offload.lora as lora_impl
 from piper_offload import (
     BlockCompileConfig,
     Adapter,
-    CheckpointManifest,
-    FileTensor,
+    LazyStateDict,
+    FileBackedTensor,
     AdapterTarget,
     LoRAFactor,
     ModelCache,
@@ -319,7 +319,7 @@ class TestLoRAConstruction:
         }
         sd["target.lora_A.weight"] = object()  # type: ignore[assignment]
 
-        with pytest.raises(TypeError, match="LoRA A must be a plain torch.Tensor or FileTensor"):
+        with pytest.raises(TypeError, match="LoRA A must be a plain torch.Tensor or FileBackedTensor"):
             Adapter.from_state_dict(sd)
 
     def test_rejects_empty_factor_target_name(self) -> None:
@@ -3480,24 +3480,24 @@ class TestIntrinsicLoRAScale:
             },
             metadata={"alpha": "8"},
         )
-        manifest = CheckpointManifest.open(path)
-        entries: dict[str, FileTensor | torch.Tensor] = {
-            key: manifest[key] for key in manifest
+        state_dict = LazyStateDict.open(path)
+        entries: dict[str, FileBackedTensor | torch.Tensor] = {
+            key: state_dict[key] for key in state_dict
         }
-        assert all(isinstance(v, FileTensor) for v in entries.values())
+        assert all(isinstance(v, FileBackedTensor) for v in entries.values())
 
         # A checkpoint-wide alpha reaches here as a per-factor entry, the way
-        # the caller already canonicalizes factor names. The FileTensor entries
+        # the caller already canonicalizes factor names. The FileBackedTensor entries
         # are never read eagerly, keeping them handle-free and file-backed.
-        entries["target.alpha"] = torch.tensor(float((manifest.metadata() or {})["alpha"]))
-        adapter = Adapter.from_entries(entries=entries)
+        entries["target.alpha"] = torch.tensor(float((state_dict.metadata() or {})["alpha"]))
+        adapter = Adapter.from_state_dict(state_dict=entries)
         factor = _require_factor(adapter.targets["target.weight"])
         assert factor.scaling == pytest.approx(2.0)
         (a_ft,) = factor.a.storage_tensors()
         (b_ft,) = factor.b.storage_tensors()
-        assert isinstance(a_ft, FileTensor)
-        assert isinstance(b_ft, FileTensor)
-        assert a_ft == manifest["target.lora_A.weight"]
-        assert b_ft == manifest["target.lora_B.weight"]
+        assert isinstance(a_ft, FileBackedTensor)
+        assert isinstance(b_ft, FileBackedTensor)
+        assert a_ft == state_dict["target.lora_A.weight"]
+        assert b_ft == state_dict["target.lora_B.weight"]
         torch.testing.assert_close(a_ft.read_cpu(), raw_a, atol=0, rtol=0)
         torch.testing.assert_close(b_ft.read_cpu(), raw_b, atol=0, rtol=0)

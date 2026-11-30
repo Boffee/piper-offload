@@ -15,8 +15,8 @@
 - :class:`ResourceCache` and :class:`ObjectSpec` support other cached resources.
 - :class:`Adapter` holds reusable model updates; :func:`merge_adapter` applies
   them permanently.
-- :class:`CheckpointManifest`, :class:`FileRef`, :class:`FileTensor`,
-  :class:`QuantizedEntry`, and :data:`host_pin_manager` provide handle-free
+- :class:`LazyStateDict`, :class:`FileRef`, :class:`FileBackedTensor`,
+  :class:`QuantizedCheckpointTensor`, and :data:`host_pin_manager` provide handle-free
   checkpoint backing and host transfer controls.
 - :class:`MpsWeights` materializes frozen CPU models on Apple MPS.
 
@@ -29,21 +29,22 @@ maps implementation ownership and extension points.
 """
 
 from ._host_registration import HostRegistrationError
-from .adapter import Adapter, AdapterEntry, AdapterTarget
+from .adapter import Adapter, AdapterTarget
 from .block_compile import BlockCompileConfig
 from .checkpoint import (
     CheckpointError,
-    CheckpointManifest,
+    LazyStateDict,
 )
+from .checkpoint_tensor import CheckpointTensor
 from .device_transfer import DeviceTransferContext
 from .dual_arena import (
     ArenaCapacityError,
     SlotSchema,
     Uint8DualArena,
 )
-from .entries import QuantizedEntry
 from .expert_slab_pool import ExpertPoolStats, ExpertSlabPool, ExpertWave
-from .file_tensor import FileRef, FileTensor
+from .file_tensor import FileBackedTensor, FileRef
+from .host_param import StateDictValue
 from .kv_chunk_pool import KvBatch, KvChunkPool, KvPoolStats
 from .lora import LoRAFactor, ScaledLoRAFactor
 from .merge import merge_adapter
@@ -63,6 +64,7 @@ from .protocols import (
     ResourceSpec,
     ResourceStore,
 )
+from .quantized_checkpoint_tensor import QuantizedCheckpointTensor
 from .resource_cache import (
     CacheError,
     DuplicateResourceKeyError,
@@ -90,14 +92,13 @@ from .vram_budget import (
 
 __all__ = [
     "Adapter",
-    "AdapterEntry",
     "AdapterSpec",
     "AdapterTarget",
     "ArenaCapacityError",
     "BlockCompileConfig",
     "CacheError",
     "CheckpointError",
-    "CheckpointManifest",
+    "CheckpointTensor",
     "DeviceTransferContext",
     "DuplicateResourceKeyError",
     "EntrySchema",
@@ -108,13 +109,14 @@ __all__ = [
     "ExpertPoolStats",
     "ExpertSlabPool",
     "ExpertWave",
+    "FileBackedTensor",
     "FileRef",
-    "FileTensor",
     "HostRegistrationError",
     "KvBatch",
     "KvChunkPool",
     "KvPoolStats",
     "LRUEvictionPolicy",
+    "LazyStateDict",
     "LoRAFactor",
     "ModelCache",
     "ModelOffloader",
@@ -131,7 +133,7 @@ __all__ = [
     "PinLease",
     "PinManager",
     "PinStats",
-    "QuantizedEntry",
+    "QuantizedCheckpointTensor",
     "ResourceBinding",
     "ResourceCache",
     "ResourceCachedError",
@@ -145,6 +147,7 @@ __all__ = [
     "ScaledParameterDelta",
     "ScaledParameterValue",
     "SlotSchema",
+    "StateDictValue",
     "Uint8DualArena",
     "VramBudget",
     "VramBudgetExhaustedError",

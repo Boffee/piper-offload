@@ -25,7 +25,7 @@ import piper_offload._host_region as host_region_mod
 import piper_offload._host_registration as registration_module
 import piper_offload.file_tensor as file_tensor_module
 import piper_offload.pin_manager as pin_module
-from piper_offload import CheckpointManifest, PinManager, host_pin_manager
+from piper_offload import LazyStateDict, PinManager, host_pin_manager
 from piper_offload._bounce_ring import _RingState
 from piper_offload._direct_io import DEFAULT_COALESCE_THRESHOLD, DirectFileReader
 from piper_offload._host_memory_windows import VirtualRegion
@@ -35,7 +35,7 @@ from piper_offload._host_registration import (
     RuntimeHostRegistration,
 )
 from piper_offload._pin_stores import HostSource, Tier, _file_range_key
-from piper_offload.file_tensor import FileRef, FileTensor
+from piper_offload.file_tensor import FileRef, FileBackedTensor
 from piper_offload.host_arena import ArenaAllocation, HostSlabArena, PinnedBounceRing
 from piper_offload.pin_manager import PinLease, TransferLease
 
@@ -49,20 +49,20 @@ def _tensors(*ranges: tuple[int, int]) -> list[torch.Tensor]:
     return [torch.frombuffer(buffer, dtype=torch.uint8, offset=start, count=length) for start, length in ranges]
 
 
-def _checkpoint(tmp_path: Path, nbytes: int, name: str = "model") -> FileTensor:
-    """A handle-free ``FileTensor`` over a safetensors checkpoint whose bytes follow a checkable pattern."""
+def _checkpoint(tmp_path: Path, nbytes: int, name: str = "model") -> FileBackedTensor:
+    """A handle-free ``FileBackedTensor`` over a safetensors checkpoint whose bytes follow a checkable pattern."""
     path = tmp_path / f"{name}.safetensors"
     header = b'{"w": {"dtype": "U8", "shape": [%d], "data_offsets": [0, %d]}}' % (nbytes, nbytes)
     header += b" " * (-(8 + len(header)) % 8)
     payload = (bytes(range(256)) * (nbytes // 256 + 1))[:nbytes]
     path.write_bytes(len(header).to_bytes(8, "little") + header + payload)
-    entry = CheckpointManifest.open(path)["w"]
-    assert isinstance(entry, FileTensor)
+    entry = LazyStateDict.open(path)["w"]
+    assert isinstance(entry, FileBackedTensor)
     return entry
 
 
 def _src_cpu(source: HostSource) -> torch.Tensor:
-    return source.read_cpu() if isinstance(source, FileTensor) else source
+    return source.read_cpu() if isinstance(source, FileBackedTensor) else source
 
 
 def _transferred(manager: PinManager, tensor: HostSource) -> torch.Tensor:
@@ -312,7 +312,7 @@ def test_aliases_share_whole_allocation_and_reference_counts(
 ) -> None:
     manager = PinManager(4 * PAGE, max_private_bytes=8 * PAGE, slab_bytes=2 * PAGE, backend=backend)
     tensor = _checkpoint(tmp_path, 2 * PAGE)
-    view = FileTensor(tensor.file, tensor.offset, torch.int16, (tensor.nbytes // 2,))
+    view = FileBackedTensor(tensor.file, tensor.offset, torch.int16, (tensor.nbytes // 2,))
     first = manager.acquire([tensor, view, tensor])
     second = manager.acquire([view])
     assert len(backend.register_calls) == 1
@@ -466,7 +466,7 @@ def test_pageable_storage_waits_for_all_active_leases_before_registration(
 ) -> None:
     manager = PinManager(0, max_private_bytes=0, slab_bytes=PAGE, backend=backend)
     tensor = _checkpoint(tmp_path, PAGE, "wait_pageable")
-    alias = FileTensor(tensor.file, tensor.offset, torch.int16, (tensor.nbytes // 2,))
+    alias = FileBackedTensor(tensor.file, tensor.offset, torch.int16, (tensor.nbytes // 2,))
     first = manager.acquire([tensor])
     manager.max_pinned_bytes = PAGE
     second = manager.acquire([alias])
@@ -560,7 +560,7 @@ def test_forget_ignores_uncached_plain_tensors(backend: FakeBackend, tmp_path: P
 def test_forget_waits_for_active_alias_lease(backend: FakeBackend, tmp_path: Path) -> None:
     manager = PinManager(4 * PAGE, max_private_bytes=0, slab_bytes=PAGE, backend=backend)
     tensor = _checkpoint(tmp_path, PAGE, "forget_alias")
-    alias = FileTensor(tensor.file, tensor.offset, torch.int16, (tensor.nbytes // 2,))
+    alias = FileBackedTensor(tensor.file, tensor.offset, torch.int16, (tensor.nbytes // 2,))
     with manager.acquire([tensor]):
         pass
     lease = manager.acquire([alias])
@@ -1025,7 +1025,7 @@ def test_checkpoint_storage_pins_through_an_owned_copy(backend: FakeBackend, tmp
             bytes_[300] = (expected_full[300].item() + 1) % 256
             expected_i16 = torch.frombuffer(bytearray(bytes_), dtype=torch.uint8).view(torch.int16)
         assert _transferred(manager, tensor)[300] != expected_full[300]
-        as_i16 = FileTensor(tensor.file, tensor.offset, torch.int16, (tensor.nbytes // 2,))
+        as_i16 = FileBackedTensor(tensor.file, tensor.offset, torch.int16, (tensor.nbytes // 2,))
         torch.testing.assert_close(_transferred(manager, as_i16), expected_i16)
         torch.testing.assert_close(_transferred(manager, anonymous), anonymous)
     manager.clear()
@@ -1649,7 +1649,7 @@ def test_tier2b_forget_and_lease_retention(backend: FakeBackend, tmp_path) -> No
     assert manager.stats.private_copy_bytes == 2 * PAGE
 
     # Held pageable lease protects Tier 2b copy until lease closes even after forget([first]).
-    alias = FileTensor(first.file, first.offset, torch.int16, (first.nbytes // 2,))
+    alias = FileBackedTensor(first.file, first.offset, torch.int16, (first.nbytes // 2,))
     lease = manager.acquire([alias], pin=False)
     manager.forget([first])
     assert manager.stats.private_copy_bytes == 2 * PAGE
@@ -1767,7 +1767,7 @@ def test_direct_disk_to_bounce_ring_to_cuda_uses_zero_tier2_ram(backend: FakeBac
         assert manager.stats.private_copy_bytes == 0
         assert manager.stats.bounce_bytes > 0
 
-        # Synchronous unleased FileTensor transfer also works and synchronizes before return.
+        # Synchronous unleased FileBackedTensor transfer also works and synchronizes before return.
         sub = ckpt.slice_dim0(8192, 8192 + 300 * 1024)
         sub_dst = torch.empty(sub.shape, dtype=sub.dtype, device="cuda")
         manager.transfer(sub_dst, sub, non_blocking=False)
@@ -2036,7 +2036,7 @@ def test_interrupted_lease_close_retry_preserves_accounting(
     a = _checkpoint(tmp_path, PAGE, "int_close_a")
     b = _checkpoint(tmp_path, PAGE, "int_close_b")
     c = _checkpoint(tmp_path, PAGE, "int_close_c")
-    a_view = FileTensor(a.file, a.offset, torch.uint8, (PAGE,))
+    a_view = FileBackedTensor(a.file, a.offset, torch.uint8, (PAGE,))
     local_manager = PinManager(2 * PAGE, max_private_bytes=0, slab_bytes=PAGE, backend=backend)
     init_lease = local_manager.acquire([a])
     init_lease.close()
@@ -2084,7 +2084,7 @@ def test_leased_async_transfer_reuses_preresolved_view_without_manager_lock(
 ) -> None:
     ckpt = _checkpoint(tmp_path, 2 * PAGE, "preresolved")
     expected_ckpt = ckpt.read_cpu()
-    as_i16 = FileTensor(ckpt.file, ckpt.offset, torch.int16, (ckpt.nbytes // 2,))
+    as_i16 = FileBackedTensor(ckpt.file, ckpt.offset, torch.int16, (ckpt.nbytes // 2,))
     manager = PinManager(4 * PAGE, backend=backend)
     view_calls = 0
     original_view = ArenaAllocation.tensor_view
@@ -2136,7 +2136,7 @@ def test_leased_async_transfer_reuses_preresolved_view_without_manager_lock(
             assert view_calls == 1
             assert torch.equal(cpu_dst, expected_ckpt)
 
-            # Another typed FileTensor over the same range falls back cleanly under the lock.
+            # Another typed FileBackedTensor over the same range falls back cleanly under the lock.
             manager.transfer(fake_cuda_dst, as_i16, non_blocking=True)  # type: ignore[arg-type]
             assert view_calls == 2
             assert transferred[-1][0] == reg_ptr
@@ -2400,7 +2400,7 @@ def test_exhausted_capacity_releases_unvisited_private_source_leases(
 ) -> None:
     first = _checkpoint(tmp_path, 2 * PAGE, "first")
     second = _checkpoint(tmp_path, 2 * PAGE, "second")
-    third: FileTensor | None = _checkpoint(tmp_path, 2 * PAGE, "third")
+    third: FileBackedTensor | None = _checkpoint(tmp_path, 2 * PAGE, "third")
     manager = PinManager(2 * PAGE, max_private_bytes=8 * PAGE, slab_bytes=2 * PAGE, backend=backend)
     for item in (first, second, third):
         assert item is not None
@@ -3227,15 +3227,15 @@ def _make_file_tensor(
     *,
     offset_pad: int = 0,
     tail_pad: int = 0,
-) -> tuple[FileTensor, Path]:
-    """Write ``expected`` into a raw binary file and return a contiguous :class:`FileTensor`."""
+) -> tuple[FileBackedTensor, Path]:
+    """Write ``expected`` into a raw binary file and return a contiguous :class:`FileBackedTensor`."""
     contig = expected.detach().cpu().contiguous()
     raw = ctypes.string_at(contig.data_ptr(), contig.nbytes) if contig.nbytes > 0 else b""
     path = tmp_path / f"{name}.bin"
     path.write_bytes(b"\xaa" * offset_pad + raw + b"\xbb" * tail_pad)
     with path.open("rb") as f:
         ref = FileRef.from_fd(path, f.fileno())
-    ft = FileTensor(
+    ft = FileBackedTensor(
         file=ref,
         offset=offset_pad,
         dtype=contig.dtype,
@@ -3244,7 +3244,7 @@ def _make_file_tensor(
     return ft, path
 
 
-def _file_tensor_transfer_cpu(manager: PinManager, ft: FileTensor) -> torch.Tensor:
+def _file_tensor_transfer_cpu(manager: PinManager, ft: FileBackedTensor) -> torch.Tensor:
     dst = torch.empty(ft.shape, dtype=ft.dtype, device="cpu")
     manager.transfer(dst, ft, non_blocking=False)
     return dst
@@ -3346,14 +3346,14 @@ def test_file_tensor_shared_range_typed_views_and_forget(
 ) -> None:
     expected_f32 = torch.arange(2 * PAGE // 4, dtype=torch.float32).reshape(8, -1)
     ft_f32, _ = _make_file_tensor(tmp_path, expected_f32, "shared_range", offset_pad=32)
-    ft_u8: FileTensor | None = FileTensor(ft_f32.file, ft_f32.offset, torch.uint8, (ft_f32.nbytes,))
-    ft_reshaped: FileTensor | None = ft_f32.reshape((-1,))
+    ft_u8: FileBackedTensor | None = FileBackedTensor(ft_f32.file, ft_f32.offset, torch.uint8, (ft_f32.nbytes,))
+    ft_reshaped: FileBackedTensor | None = ft_f32.reshape((-1,))
     expected_u8 = expected_f32.view(torch.uint8).reshape(-1)
     file_key = (ft_f32.file_ref, ft_f32.offset, ft_f32.nbytes)
 
     manager = PinManager(4 * PAGE, max_private_bytes=4 * PAGE, slab_bytes=2 * PAGE, backend=backend)
     try:
-        # Multiple FileTensors over one (FileRef, offset, length) share one Tier 2a entry and deliver typed views.
+        # Multiple FileBackedTensors over one (FileRef, offset, length) share one Tier 2a entry and deliver typed views.
         with manager.acquire([ft_f32, ft_u8]) as lease:
             assert (lease.registered_bytes, lease.pageable_bytes) == (ft_f32.nbytes, 0)
             assert manager.stats.registrations == 1
@@ -3407,7 +3407,7 @@ class _PausingCpuDestination:
 
 def _start_paused_sync_transfer(
     manager: PinManager,
-    source: FileTensor,
+    source: FileBackedTensor,
     target: torch.Tensor,
 ) -> tuple[threading.Thread, threading.Event, list[BaseException]]:
     in_copy, release_copy = threading.Event(), threading.Event()
@@ -3435,7 +3435,7 @@ def test_file_tensor_empty_is_noop_without_io_or_slab(
     empty_ft, path = _make_file_tensor(tmp_path, empty_expected, "empty_ft", offset_pad=16)
 
     def unexpected_io(*_args, **_kwargs):
-        raise AssertionError("Empty FileTensor must not perform file I/O")
+        raise AssertionError("Empty FileBackedTensor must not perform file I/O")
 
     monkeypatch.setattr(file_tensor_module, "open_verified_file_ref", unexpected_io)
     monkeypatch.setattr(file_tensor_module, "_read_opened_exact", unexpected_io)
@@ -3524,7 +3524,7 @@ def test_file_tensor_cuda_bounce_and_ineligible_buffered_fallbacks(tmp_path: Pat
         min_bounce_bytes=64 * 1024,
     )
     try:
-        # Eligible uncached FileTensor -> CUDA streams via PinnedBounceRing with zero Tier 2 RAM.
+        # Eligible uncached FileBackedTensor -> CUDA streams via PinnedBounceRing with zero Tier 2 RAM.
         dst_big = torch.empty_like(big_expected, device="cuda")
         dst_small = torch.empty_like(small_expected, device="cuda")
         dst_strided = torch.zeros((big_expected.numel() * 2,), dtype=torch.float32, device="cuda")[::2]
@@ -3725,7 +3725,7 @@ def test_file_tensor_paused_sync_transfer_does_not_authorize_unleased_async_cuda
 ) -> None:
     expected = torch.arange(2 * PAGE // 4, dtype=torch.float32)
     ft1, _ = _make_file_tensor(tmp_path, expected, "sync_auth_guard")
-    ft2 = FileTensor(ft1.file, ft1.offset, ft1.dtype, ft1.shape)
+    ft2 = FileBackedTensor(ft1.file, ft1.offset, ft1.dtype, ft1.shape)
 
     manager = PinManager(4 * PAGE, max_private_bytes=0, slab_bytes=2 * PAGE)
     sync_dst = torch.zeros_like(expected)
@@ -3749,7 +3749,7 @@ def test_file_tensor_paused_sync_transfer_does_not_authorize_unleased_async_cuda
         manager.clear()
 
 
-def _demote_file_tensor_to_tier2b(manager: PinManager, ft: FileTensor, tmp_path: Path) -> None:
+def _demote_file_tensor_to_tier2b(manager: PinManager, ft: FileBackedTensor, tmp_path: Path) -> None:
     evictor, _ = _make_file_tensor(tmp_path, torch.arange(2 * PAGE // 4, dtype=torch.float32) + 10.0, "tier2b_evictor")
     with manager.acquire([ft], pin=True):
         pass
@@ -3761,7 +3761,7 @@ def _demote_file_tensor_to_tier2b(manager: PinManager, ft: FileTensor, tmp_path:
 def test_file_tensor_cuda_buffered_fallback_verify_chunked_and_staging_lifetime(
     tmp_path: Path,
 ) -> None:
-    # 1. Tampered huge FileTensor fails verify_fd BEFORE allocating staging buffer.
+    # 1. Tampered huge FileBackedTensor fails verify_fd BEFORE allocating staging buffer.
     tiny = tmp_path / "tampered_huge.bin"
     tiny.write_bytes(b"ABCD")
     st = tiny.stat()
@@ -3773,7 +3773,7 @@ def test_file_tensor_cuda_buffered_fallback_verify_chunked_and_staging_lifetime(
         mtime_ns=st.st_mtime_ns,
         ctime_ns=st.st_ctime_ns,
     )
-    huge_ft = FileTensor(huge_ref, 0, torch.uint8, (1 << 40,))
+    huge_ft = FileBackedTensor(huge_ref, 0, torch.uint8, (1 << 40,))
     pm = PinManager(0, max_private_bytes=0, bounce_slots=0)
     try:
         with pytest.raises(OSError, match="size 4 !="):

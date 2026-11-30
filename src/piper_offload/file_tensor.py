@@ -16,6 +16,7 @@ from typing import Self, cast
 import torch
 
 from ._host_region import _validate_int
+from .checkpoint_tensor import split_ranges
 
 _MAX_BUFFERED_CHUNK_BYTES = 1 << 29  # 512 MiB per buffered readinto/pread call
 
@@ -115,7 +116,7 @@ class _FileSlice:
     """Internal byte range ``[offset, offset + length)`` in an immutable :class:`FileRef`.
 
     Raw byte readers (Direct I/O, bounce staging, and Tier 2a fills) consume
-    spans; callers describe file-backed payloads with :class:`FileTensor`.
+    spans; callers describe file-backed payloads with :class:`FileBackedTensor`.
     """
 
     file: FileRef
@@ -300,7 +301,7 @@ def read_file_slice_buffered(
 
 
 @dataclass(frozen=True, slots=True, weakref_slot=True)
-class FileTensor:
+class FileBackedTensor:
     """Strictly contiguous, handle-free tensor descriptor at ``offset`` in a :class:`FileRef`.
 
     Holds no OS file descriptor, no stride, and no storage offset. The payload
@@ -316,18 +317,18 @@ class FileTensor:
 
     def __post_init__(self) -> None:
         if not isinstance(self.file, FileRef):
-            raise TypeError(f"FileTensor.file must be a FileRef, got {type(self.file).__name__}.")
-        _validate_int(self.offset, "FileTensor.offset", minimum=0)
+            raise TypeError(f"FileBackedTensor.file must be a FileRef, got {type(self.file).__name__}.")
+        _validate_int(self.offset, "FileBackedTensor.offset", minimum=0)
         if not isinstance(self.dtype, torch.dtype):
-            raise TypeError(f"FileTensor.dtype must be a torch.dtype, got {type(self.dtype).__name__}.")
+            raise TypeError(f"FileBackedTensor.dtype must be a torch.dtype, got {type(self.dtype).__name__}.")
         if not isinstance(self.shape, tuple):
-            raise TypeError(f"FileTensor.shape must be a tuple[int, ...], got {type(self.shape).__name__}.")
+            raise TypeError(f"FileBackedTensor.shape must be a tuple[int, ...], got {type(self.shape).__name__}.")
         for dim in self.shape:
-            _validate_int(dim, "FileTensor.shape dimension", minimum=0)
+            _validate_int(dim, "FileBackedTensor.shape dimension", minimum=0)
         end = self.offset + self.nbytes
         if end > self.file.size:
             raise ValueError(
-                f"FileTensor [{self.offset}, {end}) with shape {self.shape} and dtype {self.dtype} "
+                f"FileBackedTensor [{self.offset}, {end}) with shape {self.shape} and dtype {self.dtype} "
                 f"exceeds FileRef size {self.file.size} for {self.file.path}."
             )
 
@@ -354,7 +355,7 @@ class FileTensor:
         """Number of dimensions."""
         return len(self.shape)
 
-    def reshape(self, new_shape: Sequence[int]) -> FileTensor:
+    def reshape(self, new_shape: Sequence[int]) -> FileBackedTensor:
         """Return a metadata-only reshaped view with identical byte backing and element count."""
         if isinstance(new_shape, (str, bytes)) or not isinstance(new_shape, Sequence):
             raise TypeError(f"new_shape must be a Sequence[int], got {type(new_shape).__name__}.")
@@ -376,20 +377,24 @@ class FileTensor:
             known = math.prod(d for d in dims if d != -1)
             if known == 0 or current_numel % known != 0:
                 raise ValueError(
-                    f"Cannot reshape FileTensor of {current_numel} elements into shape {tuple(dims)}."
+                    f"Cannot reshape FileBackedTensor of {current_numel} elements into shape {tuple(dims)}."
                 )
             dims[infer_idx] = current_numel // known
         elif math.prod(dims) != current_numel:
             raise ValueError(
-                f"Cannot reshape FileTensor of {current_numel} elements into shape {tuple(dims)}."
+                f"Cannot reshape FileBackedTensor of {current_numel} elements into shape {tuple(dims)}."
             )
 
-        return FileTensor(self.file, self.offset, self.dtype, tuple(dims))
+        return FileBackedTensor(self.file, self.offset, self.dtype, tuple(dims))
 
-    def slice_dim0(self, start: int, end: int) -> FileTensor:
+    def split(self, sizes: tuple[int, ...], /, dim: int = 0) -> tuple[FileBackedTensor, ...]:
+        """Partition logical output rows into handle-free descriptors."""
+        return tuple(self.slice_dim0(start, end) for start, end in split_ranges(self.shape, sizes, dim))
+
+    def slice_dim0(self, start: int, end: int) -> FileBackedTensor:
         """Return a metadata-only contiguous dim-0 byte sub-slice for ``0 <= start <= end <= shape[0]``."""
         if self.ndim == 0:
-            raise ValueError("Cannot slice_dim0 on a 0-D scalar FileTensor.")
+            raise ValueError("Cannot slice_dim0 on a 0-D scalar FileBackedTensor.")
         _validate_exact_int(start, "start")
         _validate_exact_int(end, "end")
         dim0 = self.shape[0]
@@ -399,7 +404,7 @@ class FileTensor:
             )
         row_bytes = math.prod(self.shape[1:]) * self.dtype.itemsize
         new_shape = (end - start, *self.shape[1:])
-        return FileTensor(self.file, self.offset + start * row_bytes, self.dtype, new_shape)
+        return FileBackedTensor(self.file, self.offset + start * row_bytes, self.dtype, new_shape)
 
     def _enforce_max_bytes(self, max_bytes: int | None, *, required: bool) -> None:
         if not required and max_bytes is None:
@@ -408,7 +413,7 @@ class FileTensor:
         assert max_bytes is not None
         if self.nbytes > max_bytes:
             raise ValueError(
-                f"FileTensor requires {self.nbytes} bytes, exceeding max_bytes={max_bytes}."
+                f"FileBackedTensor requires {self.nbytes} bytes, exceeding max_bytes={max_bytes}."
             )
 
     def read_bytes(self, *, max_bytes: int) -> bytes:
@@ -471,28 +476,28 @@ def _is_contiguous_box(
 
 
 def narrow_file_tensor_contiguous(
-    source: FileTensor,
+    source: FileBackedTensor,
     *,
     offsets: tuple[int, ...],
     local_shape: tuple[int, ...],
     logical_shape: tuple[int, ...] | None = None,
-) -> FileTensor | None:
+) -> FileBackedTensor | None:
     """Narrow ``source`` when the requested box forms a contiguous byte range, else ``None``."""
-    if not isinstance(source, FileTensor):
-        raise TypeError(f"Expected FileTensor, got {type(source).__name__}.")
+    if not isinstance(source, FileBackedTensor):
+        raise TypeError(f"Expected FileBackedTensor, got {type(source).__name__}.")
     base_shape = source.shape if logical_shape is None else tuple(logical_shape)
     for dim in base_shape:
         _validate_exact_int(dim, "logical_shape", minimum=0)
     if logical_shape is not None and math.prod(base_shape) != source.numel:
         raise ValueError(
-            f"Cannot interpret FileTensor of shape {source.shape} ({source.numel} elements) "
+            f"Cannot interpret FileBackedTensor of shape {source.shape} ({source.numel} elements) "
             f"as logical shape {base_shape}."
         )
     _validate_box_bounds(base_shape, offsets, local_shape)
     if logical_shape is None and tuple(local_shape) == source.shape and all(off == 0 for off in offsets):
         return source
     if any(size == 0 for size in local_shape):
-        return FileTensor(source.file, source.offset, source.dtype, tuple(local_shape))
+        return FileBackedTensor(source.file, source.offset, source.dtype, tuple(local_shape))
     if not _is_contiguous_box(base_shape, offsets, local_shape):
         return None
     elem_offset = 0
@@ -501,7 +506,7 @@ def narrow_file_tensor_contiguous(
         elem_offset += off * stride
         stride *= dim_size
     elem_bytes = source.dtype.itemsize
-    return FileTensor(source.file, source.offset + elem_offset * elem_bytes, source.dtype, tuple(local_shape))
+    return FileBackedTensor(source.file, source.offset + elem_offset * elem_bytes, source.dtype, tuple(local_shape))
 
 
-__all__ = ["FileRef", "FileTensor", "narrow_file_tensor_contiguous"]
+__all__ = ["FileBackedTensor", "FileRef", "narrow_file_tensor_contiguous"]

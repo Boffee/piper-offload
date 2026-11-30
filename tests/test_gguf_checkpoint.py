@@ -1,4 +1,4 @@
-"""GGUF manifests, QuantizedEntry(GgufTensor, ...), and their pin/activation integration."""
+"""GGUF state dicts, QuantizedCheckpointTensor(GgufTensor, ...), and their pin/activation integration."""
 
 import builtins
 import mmap
@@ -19,12 +19,12 @@ from torch import nn
 import piper_offload.file_tensor as file_tensor_module
 from piper_offload import (
     CheckpointError,
-    CheckpointManifest,
-    FileTensor,
+    LazyStateDict,
+    FileBackedTensor,
     ModelStore,
     OffloadConfig,
     PinManager,
-    QuantizedEntry,
+    QuantizedCheckpointTensor,
     requires_activation,
 )
 from piper_offload._pin_stores import _file_range_key
@@ -60,7 +60,7 @@ def _alignment(value: int) -> bytes:
 
 def test_rejects_byte_swapped_header():
     with pytest.raises(CheckpointError, match="byte-swapped"):
-        CheckpointManifest.open(_FIXTURES / "two-tensors-be.gguf")
+        LazyStateDict.open(_FIXTURES / "two-tensors-be.gguf")
 
 
 @pytest.mark.parametrize(("damage", "message"), [
@@ -77,24 +77,24 @@ def test_rejects_unreadable_headers(tmp_path, damage, message):
     path = tmp_path / "model.gguf"
     path.write_bytes(damage((_FIXTURES / "two-tensors.gguf").read_bytes()))
     with pytest.raises(CheckpointError, match=message):
-        CheckpointManifest.open(path)
+        LazyStateDict.open(path)
 
 
-def test_capture_entry_and_host_parameter_semantics(checkpoint):
+def test_capture_checkpoint_tensor_and_host_parameter_semantics(checkpoint):
     path, packed = checkpoint
-    manifest = CheckpointManifest.open(path)
-    entry = manifest["weight"]
-    assert isinstance(entry, QuantizedEntry)
+    state_dict = LazyStateDict.open(path)
+    entry = state_dict["weight"]
+    assert isinstance(entry, QuantizedCheckpointTensor)
     assert entry.wrapper_type is GgufTensor
     assert entry.resolved_active_type is ConvRotInt8Tensor
-    captured, _sig, _dtype = PiperQuantizedAdapter.capture_entry(entry)
+    captured, _sig, _dtype = PiperQuantizedAdapter.capture_checkpoint_tensor(entry)
     assert captured.storage == (entry.storage["packed"],)
-    assert isinstance(captured.storage[0], FileTensor)
+    assert isinstance(captured.storage[0], FileBackedTensor)
 
     weight = entry.read_cpu()
     assert isinstance(weight, GgufTensor)
     assert requires_activation(weight)
-    assert not requires_activation(manifest["bias"].read_cpu())
+    assert not requires_activation(state_dict["bias"].read_cpu())
     model = nn.Linear(64, 64, bias=False, device="meta")
     model.load_state_dict({"weight": weight}, assign=True)
     model.requires_grad_(False)
@@ -112,10 +112,10 @@ def test_pins_owned_copy_and_eviction_releases_it(checkpoint):
     from piper_offload.host_arena import ArenaAllocation
 
     path, expected = checkpoint
-    entry = CheckpointManifest.open(path)["weight"]
-    assert isinstance(entry, QuantizedEntry)
-    raw = PiperQuantizedAdapter.capture_entry(entry)[0].storage[0]
-    assert isinstance(raw, FileTensor)
+    entry = LazyStateDict.open(path)["weight"]
+    assert isinstance(entry, QuantizedCheckpointTensor)
+    raw = PiperQuantizedAdapter.capture_checkpoint_tensor(entry)[0].storage[0]
+    assert isinstance(raw, FileBackedTensor)
     backend = FakeBackend()
     manager = PinManager(4 * mmap.PAGESIZE, backend=backend)
     with manager.acquire([raw]) as lease:
@@ -136,9 +136,9 @@ def test_pins_owned_copy_and_eviction_releases_it(checkpoint):
 def test_file_gguf_parameter_activates_and_restores_source(checkpoint):
     path, packed = checkpoint
     original_bytes = path.read_bytes()
-    manifest = CheckpointManifest.open(path)
+    state_dict = LazyStateDict.open(path)
     model = nn.Linear(64, 64, bias=False, device="meta").requires_grad_(False)
-    store = ModelStore.from_entries({"weight": manifest["weight"]})
+    store = ModelStore.from_state_dict({"weight": state_dict["weight"]})
     offloader = store.bind(model)
     offloader.activate("cuda")
     try:
@@ -150,7 +150,7 @@ def test_file_gguf_parameter_activates_and_restores_source(checkpoint):
     finally:
         offloader.deactivate()
     assert model.weight.is_meta
-    read_back = manifest["weight"].read_cpu()
+    read_back = state_dict["weight"].read_cpu()
     assert isinstance(read_back, GgufTensor)
     torch.testing.assert_close(read_back.packed, packed)
     assert path.read_bytes() == original_bytes
@@ -161,12 +161,12 @@ def test_file_gguf_parameter_activates_and_restores_source(checkpoint):
 def test_file_gguf_blocks_execute_and_preserve_pinning_policy(checkpoint, pins, mode):
     path, packed = checkpoint
     manager, backend = pins
-    manifest = CheckpointManifest.open(path)
+    state_dict = LazyStateDict.open(path)
     model = _BlockModel(blocks=[nn.Linear(64, 64, bias=False, device="meta") for _ in range(2)])
-    store = ModelStore.from_entries(
+    store = ModelStore.from_state_dict(
         {
-            "blocks.0.weight": manifest["weight"],
-            "blocks.1.weight": manifest["weight2"],
+            "blocks.0.weight": state_dict["weight"],
+            "blocks.1.weight": state_dict["weight2"],
         },
     )
     offloader = store.bind(
@@ -195,11 +195,11 @@ def test_file_gguf_blocks_execute_and_preserve_pinning_policy(checkpoint, pins, 
     assert manager.stats.pinned_bytes == 0
     for unit in offloaded_units(offloader):
         hp = unit.params["weight"]
-        assert isinstance(hp.storage_tensors()[0], FileTensor)
+        assert isinstance(hp.storage_tensors()[0], FileBackedTensor)
 
 
 # ---------------------------------------------------------------------------
-# CheckpointManifest (non-mmap GGUF) & QuantizedEntry(GgufTensor, ...)
+# LazyStateDict (non-mmap GGUF) & QuantizedCheckpointTensor(GgufTensor, ...)
 # ---------------------------------------------------------------------------
 
 
@@ -239,27 +239,27 @@ def _build_synthetic_gguf(
     return bytes(out)
 
 
-def test_manifest_gguf_parses_without_mmap_and_reads_entries(checkpoint, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_state_dict_gguf_parses_without_mmap_and_reads_entries(checkpoint, monkeypatch: pytest.MonkeyPatch) -> None:
     path, packed = checkpoint
 
     def forbid_mmap(*_args: object, **_kwargs: object) -> None:
-        raise AssertionError("CheckpointManifest must never call mmap.mmap")
+        raise AssertionError("LazyStateDict must never call mmap.mmap")
 
     monkeypatch.setattr(mmap, "mmap", forbid_mmap)
 
-    with CheckpointManifest.open(path) as manifest:
-        assert manifest.metadata() is None
-        assert manifest.shard_metadata() == {path.resolve(): None}
+    with LazyStateDict.open(path) as state_dict:
+        assert state_dict.metadata() is None
+        assert state_dict.shard_metadata() == {path.resolve(): None}
 
-        weight_entry = manifest["weight"]
-        assert isinstance(weight_entry, QuantizedEntry)
+        weight_entry = state_dict["weight"]
+        assert isinstance(weight_entry, QuantizedCheckpointTensor)
         assert weight_entry.wrapper_type is GgufTensor
         assert weight_entry.logical_shape == (64, 64)
         assert weight_entry.shape == (64, 64)
         assert weight_entry.metadata["quant_type"] == GGUFQuantizationType.Q4_0
         assert weight_entry.nbytes == packed.nbytes
         packed_ft = weight_entry.storage["packed"]
-        assert isinstance(packed_ft, FileTensor)
+        assert isinstance(packed_ft, FileBackedTensor)
         assert packed_ft.file_ref.path == path.resolve()
         assert packed_ft.dtype is torch.uint8
         assert packed_ft.shape == (64, 36)
@@ -272,53 +272,53 @@ def test_manifest_gguf_parses_without_mmap_and_reads_entries(checkpoint, monkeyp
         assert not param.requires_grad
         torch.testing.assert_close(param.packed, packed)
 
-        via_manifest = manifest.read_tensor("weight", max_bytes=packed.nbytes)
-        assert isinstance(via_manifest, GgufTensor)
-        torch.testing.assert_close(via_manifest.packed, packed)
-        raw_bytes = manifest.read_bytes("weight", max_bytes=packed.nbytes)
+        via_state_dict = state_dict.read_tensor("weight", max_bytes=packed.nbytes)
+        assert isinstance(via_state_dict, GgufTensor)
+        torch.testing.assert_close(via_state_dict.packed, packed)
+        raw_bytes = state_dict.read_bytes("weight", max_bytes=packed.nbytes)
         assert raw_bytes == bytes(packed.flatten().tolist())
 
         with pytest.raises(ValueError, match="exceeding max_bytes"):
-            manifest.read_bytes("weight", max_bytes=packed.nbytes - 1)
+            state_dict.read_bytes("weight", max_bytes=packed.nbytes - 1)
         with pytest.raises(ValueError, match="exceeding max_bytes"):
-            manifest.read_tensor("weight", max_bytes=packed.nbytes - 1)
+            state_dict.read_tensor("weight", max_bytes=packed.nbytes - 1)
 
         for name, dtype, count in (
             ("bias", torch.float32, 64),
             ("half", torch.float16, 5),
             ("bf16", torch.bfloat16, 4),
         ):
-            entry = manifest[name]
-            assert isinstance(entry, FileTensor)
+            entry = state_dict[name]
+            assert isinstance(entry, FileBackedTensor)
             assert entry.dtype is dtype
             assert entry.shape == (count,)
-            tensor = manifest.read_tensor(name, max_bytes=entry.nbytes)
+            tensor = state_dict.read_tensor(name, max_bytes=entry.nbytes)
             assert type(tensor) is torch.Tensor
             torch.testing.assert_close(tensor, torch.arange(count, dtype=dtype))
 
 
-def test_manifest_gguf_selective_skip_and_mixed_header_without_mmap(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_state_dict_gguf_selective_skip_and_mixed_header_without_mmap(monkeypatch: pytest.MonkeyPatch) -> None:
     def forbid_mmap(*_args: object, **_kwargs: object) -> None:
-        raise AssertionError("CheckpointManifest must never call mmap.mmap")
+        raise AssertionError("LazyStateDict must never call mmap.mmap")
 
     monkeypatch.setattr(mmap, "mmap", forbid_mmap)
     monkeypatch.setitem(sys.modules, "gguf", None)
 
     # 1. unsupported-type.gguf
-    manifest_unsup = CheckpointManifest.open(_FIXTURES / "unsupported-type.gguf")
-    assert len(manifest_unsup) == 2
-    assert list(manifest_unsup) == ["supported", "unsupported"]
-    assert list(manifest_unsup.keys()) == ["supported", "unsupported"]
-    assert "supported" in manifest_unsup
-    assert "unsupported" in manifest_unsup
-    assert "missing" not in manifest_unsup
-    assert manifest_unsup.get("missing") is None
-    torch.testing.assert_close(manifest_unsup.read_tensor("supported", max_bytes=16), torch.ones(4))
+    mixed_state = LazyStateDict.open(_FIXTURES / "unsupported-type.gguf")
+    assert len(mixed_state) == 2
+    assert list(mixed_state) == ["supported", "unsupported"]
+    assert list(mixed_state.keys()) == ["supported", "unsupported"]
+    assert "supported" in mixed_state
+    assert "unsupported" in mixed_state
+    assert "missing" not in mixed_state
+    assert mixed_state.get("missing") is None
+    torch.testing.assert_close(mixed_state.read_tensor("supported", max_bytes=16), torch.ones(4))
     for fn in (
-        lambda: manifest_unsup["unsupported"],
-        lambda: manifest_unsup.get("unsupported"),
-        lambda: manifest_unsup.read_bytes("unsupported", max_bytes=1024),
-        lambda: manifest_unsup.read_tensor("unsupported", max_bytes=1024),
+        lambda: mixed_state["unsupported"],
+        lambda: mixed_state.get("unsupported"),
+        lambda: mixed_state.read_bytes("unsupported", max_bytes=1024),
+        lambda: mixed_state.read_tensor("unsupported", max_bytes=1024),
     ):
         with pytest.raises(CheckpointError, match="unsupported GGUF quantization type"):
             fn()
@@ -333,33 +333,33 @@ def test_manifest_gguf_selective_skip_and_mixed_header_without_mmap(monkeypatch:
         ("f16", (7,), 5120, 14, None),
         ("bf16", (2, 6), 6144, 24, None),
     ]
-    manifest = CheckpointManifest.open(path)
-    assert list(manifest) == sorted(["iq3_s", *(name for name, *_ in expected)])
-    assert "iq3_s" in manifest
+    state_dict = LazyStateDict.open(path)
+    assert list(state_dict) == sorted(["iq3_s", *(name for name, *_ in expected)])
+    assert "iq3_s" in state_dict
     with pytest.raises(CheckpointError, match="unsupported GGUF quantization type 21"):
-        _ = manifest["iq3_s"]
+        _ = state_dict["iq3_s"]
 
     for name, shape, offset, nbytes, packed in expected:
-        entry = manifest[name]
+        entry = state_dict[name]
         assert entry.shape == shape
         assert entry.nbytes == nbytes
         if packed is not None:
             quant_type, packed_shape = packed
-            assert isinstance(entry, QuantizedEntry)
+            assert isinstance(entry, QuantizedCheckpointTensor)
             assert entry.wrapper_type is GgufTensor
             assert entry.metadata["quant_type"] == GGUFQuantizationType(quant_type)
             packed_ft = entry.storage["packed"]
-            assert isinstance(packed_ft, FileTensor)
+            assert isinstance(packed_ft, FileBackedTensor)
             assert packed_ft.shape == packed_shape
             assert packed_ft.offset == offset
-            loaded = manifest.read_tensor(name, max_bytes=nbytes)
+            loaded = state_dict.read_tensor(name, max_bytes=nbytes)
             assert isinstance(loaded, GgufTensor)
             assert loaded.quant_type == GGUFQuantizationType(quant_type)
             raw = bytes(loaded.packed.flatten().tolist())
         else:
-            assert isinstance(entry, FileTensor)
+            assert isinstance(entry, FileBackedTensor)
             assert entry.offset == offset
-            loaded = manifest.read_tensor(name, max_bytes=nbytes)
+            loaded = state_dict.read_tensor(name, max_bytes=nbytes)
             assert type(loaded) is torch.Tensor
             raw = bytes(loaded.view(torch.uint8).flatten().tolist())
         assert raw == contents[offset : offset + nbytes]
@@ -367,11 +367,11 @@ def test_manifest_gguf_selective_skip_and_mixed_header_without_mmap(monkeypatch:
 
 def test_gguf_entry_slice_rows_and_read_cpu(checkpoint, monkeypatch: pytest.MonkeyPatch) -> None:
     path, packed = checkpoint
-    manifest = CheckpointManifest.open(path)
-    entry = manifest["weight"]
-    assert isinstance(entry, QuantizedEntry)
+    state_dict = LazyStateDict.open(path)
+    entry = state_dict["weight"]
+    assert isinstance(entry, QuantizedCheckpointTensor)
     orig_ft = entry.storage["packed"]
-    assert isinstance(orig_ft, FileTensor)
+    assert isinstance(orig_ft, FileBackedTensor)
 
     def forbid_open(*_args: object, **_kwargs: object) -> None:
         raise AssertionError("slice_rows must not touch disk")
@@ -379,7 +379,7 @@ def test_gguf_entry_slice_rows_and_read_cpu(checkpoint, monkeypatch: pytest.Monk
     with monkeypatch.context() as patch:
         patch.setattr(os, "open", forbid_open)
         patch.setattr(builtins, "open", forbid_open)
-        mid = entry.slice_rows(10, 26)
+        _, mid, _ = entry.split((10, 16, 38))
         chained = mid.slice_rows(4, 12)
         full = entry.slice_rows(0, 64)
         empty_mid = entry.slice_rows(10, 10)
@@ -394,9 +394,9 @@ def test_gguf_entry_slice_rows_and_read_cpu(checkpoint, monkeypatch: pytest.Monk
         chained.storage["packed"],
         empty_end.storage["packed"],
     )
-    assert isinstance(mid_ft, FileTensor) and mid_ft.offset == orig_ft.offset + 10 * 36
-    assert isinstance(chained_ft, FileTensor) and chained_ft.offset == orig_ft.offset + 14 * 36
-    assert isinstance(empty_end_ft, FileTensor) and empty_end_ft.offset == orig_ft.offset + entry.nbytes
+    assert isinstance(mid_ft, FileBackedTensor) and mid_ft.offset == orig_ft.offset + 10 * 36
+    assert isinstance(chained_ft, FileBackedTensor) and chained_ft.offset == orig_ft.offset + 14 * 36
+    assert isinstance(empty_end_ft, FileBackedTensor) and empty_end_ft.offset == orig_ft.offset + entry.nbytes
 
     mid_param, chained_param = mid.read_cpu(max_bytes=mid.nbytes), chained.read_cpu()
     assert isinstance(mid_param, GgufTensor) and mid_param.shape == (16, 64)
@@ -420,16 +420,16 @@ def test_gguf_entry_slice_rows_and_read_cpu(checkpoint, monkeypatch: pytest.Monk
 
 def test_gguf_entry_validation_and_immutability(checkpoint) -> None:
     path, _packed = checkpoint
-    manifest = CheckpointManifest.open(path)
-    entry = manifest["weight"]
-    assert isinstance(entry, QuantizedEntry)
+    state_dict = LazyStateDict.open(path)
+    entry = state_dict["weight"]
+    assert isinstance(entry, QuantizedCheckpointTensor)
     packed_ft = entry.storage["packed"]
-    assert isinstance(packed_ft, FileTensor)
+    assert isinstance(packed_ft, FileBackedTensor)
 
     # Frozen, hashable, weak-referenceable.
     with pytest.raises(FrozenInstanceError):
         entry.logical_shape = (32, 64)  # type: ignore[misc]
-    rebuilt = QuantizedEntry(
+    rebuilt = QuantizedCheckpointTensor(
         GgufTensor,
         storage={"packed": packed_ft},
         metadata={"quant_type": GGUFQuantizationType.Q4_0, "dtype": torch.bfloat16},
@@ -441,7 +441,7 @@ def test_gguf_entry_validation_and_immutability(checkpoint) -> None:
 
     # Explicit direct-execution active_type on GgufTensor is rejected upfront.
     with pytest.raises(NotImplementedError, match="direct execution"):
-        QuantizedEntry(
+        QuantizedCheckpointTensor(
             GgufTensor,
             storage={"packed": packed_ft},
             metadata={"quant_type": GGUFQuantizationType.Q4_0, "dtype": torch.bfloat16},
@@ -456,30 +456,30 @@ def test_gguf_entry_validation_and_immutability(checkpoint) -> None:
         entry.slice_rows(True, 4)  # type: ignore[arg-type]
 
     # Constructor validation errors delegated through GgufTensor.from_storage().
-    f32_ft = manifest["bias"]
-    assert isinstance(f32_ft, FileTensor)
+    f32_ft = state_dict["bias"]
+    assert isinstance(f32_ft, FileBackedTensor)
     with pytest.raises(ValueError, match="uint8|2-D"):
-        QuantizedEntry(
+        QuantizedCheckpointTensor(
             GgufTensor,
             storage={"packed": f32_ft},
             metadata={"quant_type": GGUFQuantizationType.Q4_0, "dtype": torch.bfloat16},
         )
     with pytest.raises(ValueError, match="logical_shape"):
-        QuantizedEntry(
+        QuantizedCheckpointTensor(
             GgufTensor,
             storage={"packed": packed_ft},
             metadata={"quant_type": GGUFQuantizationType.Q4_0, "dtype": torch.bfloat16},
             logical_shape=(32, 64),
         )
     with pytest.raises((TypeError, ValueError)):
-        QuantizedEntry(
+        QuantizedCheckpointTensor(
             GgufTensor,
             storage={"packed": packed_ft},
             metadata={"quant_type": 21, "dtype": torch.bfloat16},
         )
 
 
-def test_manifest_gguf_large_tokenizer_skip_rank_validation_and_edge_shapes(
+def test_state_dict_gguf_large_tokenizer_skip_rank_validation_and_edge_shapes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     tokens = [f"tok_{i:05d}_abcdefghij".encode() for i in range(4000)]  # > 100 KiB across chunks
@@ -520,24 +520,24 @@ def test_manifest_gguf_large_tokenizer_skip_rank_validation_and_edge_shapes(
     path.write_bytes(gguf_bytes)
 
     def forbid_mmap(*_args: object, **_kwargs: object) -> None:
-        raise AssertionError("CheckpointManifest must never call mmap.mmap")
+        raise AssertionError("LazyStateDict must never call mmap.mmap")
 
     monkeypatch.setattr(mmap, "mmap", forbid_mmap)
 
-    manifest = CheckpointManifest.open(path)
-    assert len(manifest) == 6
-    assert "q4_1d" in manifest and "q4_3d" in manifest
+    state_dict = LazyStateDict.open(path)
+    assert len(state_dict) == 6
+    assert "q4_1d" in state_dict and "q4_3d" in state_dict
 
     # Non-2D quantized tensors fail on access cleanly while 2-D siblings work.
     with pytest.raises(CheckpointError, match="must be a matrix"):
-        _ = manifest["q4_1d"]
+        _ = state_dict["q4_1d"]
     with pytest.raises(CheckpointError, match="must be a matrix"):
-        _ = manifest["q4_3d"]
+        _ = state_dict["q4_3d"]
     with pytest.raises(CheckpointError, match="must be a matrix"):
-        manifest.read_tensor("q4_1d", max_bytes=1024)
+        state_dict.read_tensor("q4_1d", max_bytes=1024)
 
-    q4_2d = manifest["q4_2d"]
-    assert isinstance(q4_2d, QuantizedEntry)
+    q4_2d = state_dict["q4_2d"]
+    assert isinstance(q4_2d, QuantizedCheckpointTensor)
     assert q4_2d.shape == (2, 64)
     q4_2d_loaded = q4_2d.read_cpu()
     assert isinstance(q4_2d_loaded, GgufTensor)
@@ -546,20 +546,20 @@ def test_manifest_gguf_large_tokenizer_skip_rank_validation_and_edge_shapes(
         torch.frombuffer(bytearray(q4_2d_bytes), dtype=torch.uint8).reshape(2, 36),
     )
 
-    q4_empty = manifest["q4_zero_rows"]
-    assert isinstance(q4_empty, QuantizedEntry)
+    q4_empty = state_dict["q4_zero_rows"]
+    assert isinstance(q4_empty, QuantizedCheckpointTensor)
     assert q4_empty.shape == (0, 64) and q4_empty.nbytes == 0
-    assert manifest.read_tensor("q4_zero_rows", max_bytes=0).shape == (0, 64)
+    assert state_dict.read_tensor("q4_zero_rows", max_bytes=0).shape == (0, 64)
 
-    scalar_t = manifest.read_tensor("scalar_f32", max_bytes=4)
+    scalar_t = state_dict.read_tensor("scalar_f32", max_bytes=4)
     assert scalar_t.shape == () and scalar_t.item() == pytest.approx(4.25)
-    empty_t = manifest.read_tensor("empty_f16", max_bytes=0)
+    empty_t = state_dict.read_tensor("empty_f16", max_bytes=0)
     assert empty_t.shape == (0, 4) and empty_t.dtype is torch.float16
 
 
-def test_manifest_gguf_rejects_bad_headers_dos_counts_and_tight_limits(tmp_path: Path) -> None:
+def test_state_dict_gguf_rejects_bad_headers_dos_counts_and_tight_limits(tmp_path: Path) -> None:
     with pytest.raises(CheckpointError, match="byte-swapped"):
-        CheckpointManifest.open(_FIXTURES / "two-tensors-be.gguf")
+        LazyStateDict.open(_FIXTURES / "two-tensors-be.gguf")
 
     base = (_FIXTURES / "two-tensors.gguf").read_bytes()
     for damage, message in (
@@ -575,7 +575,7 @@ def test_manifest_gguf_rejects_bad_headers_dos_counts_and_tight_limits(tmp_path:
         bad_path = tmp_path / "bad.gguf"
         bad_path.write_bytes(damage(base))
         with pytest.raises(CheckpointError, match=message):
-            CheckpointManifest.open(bad_path)
+            LazyStateDict.open(bad_path)
 
     huge_dims_payload = (
         struct.pack("<4sIQQ", b"GGUF", 3, 1, 0)
@@ -612,7 +612,18 @@ def test_manifest_gguf_rejects_bad_headers_dos_counts_and_tight_limits(tmp_path:
         bad_path = tmp_path / "crafted.gguf"
         bad_path.write_bytes(payload)
         with pytest.raises(CheckpointError, match=message):
-            CheckpointManifest.open(bad_path)
+            LazyStateDict.open(bad_path)
+
+
+def test_gguf_truncated_non_matrix_fails_at_open(tmp_path: Path) -> None:
+    path = tmp_path / "truncated.gguf"
+    truncated = _build_synthetic_gguf(
+        metadata_blobs=[],
+        tensors=[("vector", (32,), int(GGUFQuantizationType.Q4_0), b"")],
+    )
+    path.write_bytes(truncated)
+    with pytest.raises(CheckpointError, match="'vector' extends outside the checkpoint"):
+        LazyStateDict.open(path)
 
 
 def test_gguf_zero_column_quantized_defers_error_until_access(tmp_path: Path) -> None:
@@ -628,14 +639,14 @@ def test_gguf_zero_column_quantized_defers_error_until_access(tmp_path: Path) ->
     path = tmp_path / "zero_col.gguf"
     path.write_bytes(gguf_bytes)
 
-    manifest = CheckpointManifest.open(path)
-    assert list(manifest) == ["bias", "zero_col"]
-    torch.testing.assert_close(manifest.read_tensor("bias", max_bytes=bias.nbytes), bias)
+    state_dict = LazyStateDict.open(path)
+    assert list(state_dict) == ["bias", "zero_col"]
+    torch.testing.assert_close(state_dict.read_tensor("bias", max_bytes=bias.nbytes), bias)
     with pytest.raises(CheckpointError, match="non-zero columns"):
-        _ = manifest["zero_col"]
+        _ = state_dict["zero_col"]
 
 
-def test_manifest_gguf_allows_immediate_os_replace_and_detects_replacement(tmp_path: Path) -> None:
+def test_state_dict_gguf_allows_immediate_os_replace_and_detects_replacement(tmp_path: Path) -> None:
     raw = (_FIXTURES / "weights.gguf").read_bytes()
     mutated = bytearray(raw)
     mutated[288] ^= 0xFF
@@ -646,19 +657,19 @@ def test_manifest_gguf_allows_immediate_os_replace_and_detects_replacement(tmp_p
     r1 = tmp_path / "r1.gguf"
     p1.write_bytes(raw)
     r1.write_bytes(mutated)
-    m1 = CheckpointManifest.open(p1)
+    m1 = LazyStateDict.open(p1)
     r1.replace(p1)
     with pytest.raises(OSError, match="changed since FileRef was captured"):
         m1.read_tensor("weight", max_bytes=4096)
 
-    # 2. Immediate os.replace after entry.read_cpu() and manifest.read_bytes().
+    # 2. Immediate os.replace after entry.read_cpu() and state_dict.read_bytes().
     p2 = tmp_path / "m2.gguf"
     r2 = tmp_path / "r2.gguf"
     p2.write_bytes(raw)
     r2.write_bytes(mutated)
-    m2 = CheckpointManifest.open(p2)
+    m2 = LazyStateDict.open(p2)
     w2 = m2["weight"]
-    assert isinstance(w2, QuantizedEntry)
+    assert isinstance(w2, QuantizedCheckpointTensor)
     _ = w2.read_cpu()
     _ = m2.read_bytes("bias", max_bytes=256)
     r2.replace(p2)

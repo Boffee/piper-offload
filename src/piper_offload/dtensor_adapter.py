@@ -34,7 +34,7 @@ non-``nn.Parameter``-subclass quantized host parameter (such as Piper
 target DTensor supplies only its distributed layout and may use a meta local
 tensor; host storage remains a zero-copy view or alias of the original host
 allocation (including mmap-backed checkpoint storage and narrowed handle-free
-:class:`~piper_offload.FileTensor` / :class:`~piper_offload.QuantizedEntry`
+:class:`~piper_offload.FileBackedTensor` / :class:`~piper_offload.QuantizedCheckpointTensor`
 slices for all-``Replicate`` and contiguous ``Shard(0)`` placements, whose
 resting local shards stay on ``meta``) where the format's layout permits, or
 re-packs rank-local streams when required by variable-width layouts such as
@@ -82,7 +82,7 @@ from ._dtensor import (
     rebuild_dtensor,
     require_dtensor,
 )
-from .file_tensor import FileTensor
+from .file_tensor import FileBackedTensor
 from .pin_manager import HostSource
 from .piper_quantized_adapter import PiperQuantizedAdapter, _ProjectedStructuredShard
 from .seeding import derive_seed
@@ -470,13 +470,13 @@ def _project_sharded_host(
     if resolved_shape != tuple(dt.shape):
         raise ValueError("DTensor projection source and target shapes must match.")
     # On uneven multi-rank shards, validate worst-case rank-0 contiguity so
-    # trailing smaller/empty ranks never accept a FileTensor placement that
+    # trailing smaller/empty ranks never accept a FileBackedTensor placement that
     # rank 0 rejects.
     if (
         rank0_shape is not None
         and rank0_offsets is not None
         and rank0_shape != local_shape
-        and any(isinstance(src, FileTensor) for src in source_adapter.storage_tensors(source_state))
+        and any(isinstance(src, FileBackedTensor) for src in source_adapter.storage_tensors(source_state))
     ):
         source_adapter.project_shard(
             source_state,
@@ -700,7 +700,7 @@ class DTensorAdapter(TensorAdapter[_DTensorHost, _DTensorGpu]):
         # store and a deactivated block is still a DTensor), using the cached
         # CPU mesh captured at construction so deactivation neither allocates
         # GPU memory nor requires an active distributed context. The local
-        # aliases the inner adapter's host storage (or resting meta for FileTensor).
+        # aliases the inner adapter's host storage (or resting meta for FileBackedTensor).
         with torch.inference_mode(False):
             local = state.inner.cpu_param(state.inner_state).data
             dt = rebuild_dtensor(
