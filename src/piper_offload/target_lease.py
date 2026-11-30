@@ -1,7 +1,5 @@
 """CUDA target storage lifetime and stream synchronization."""
 
-from collections.abc import Iterable
-
 import torch
 
 from .host_module import HostModuleLoadPlan, HostModuleTarget
@@ -30,7 +28,6 @@ class CudaTargetLease:
         device: torch.device,
         *,
         allocation_stream: torch.cuda.Stream | None = None,
-        buffer_names: Iterable[str] | None = None,
     ) -> CudaTargetLease:
         """Allocate a reusable CUDA target from the requested stream's pool."""
         stream = (
@@ -39,7 +36,7 @@ class CudaTargetLease:
             else allocation_stream
         )
         with torch.cuda.stream(stream):
-            target = plan.allocate_target(device, buffer_names=buffer_names)
+            target = plan.allocate_target(device)
         return cls(target, stream)
 
     @property

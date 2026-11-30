@@ -30,21 +30,20 @@ from piper_offload._host_weights import (
     copy_to_gpu,
     logical_shape,
     make_cpu_param,
-    materialize_weight,
+    materialize_cpu_param,
     merge_dense_,
     storage_sources,
-    target_layout_for_tensor,
+    target_layout,
     tensor_id,
-    tensor_logical_shape,
     validate_dense_merge,
     validate_lora_merge,
     weight_cache_bytes,
 )
+from piper_offload._parameter_update import ParameterUpdate
 from piper_offload.host_module import HostModuleStore
-from piper_offload.lora import LoRATransform
 from tests.conftest import activated_model, resident_instance
 
-_param_target_layout = target_layout_for_tensor
+_param_target_layout = target_layout
 
 CUDA = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 
@@ -156,7 +155,7 @@ class TestPiperConvRotInt8Adapter:
 
     def test_meta_layout_preserves_representation(self) -> None:
         convrot = _make_convrot(device="meta")
-        layout_kind, signature = target_layout_for_tensor(convrot)
+        layout_kind, signature = target_layout(convrot)
 
         assert layout_kind == "quantized"
         assert convrot.device.type == "meta"
@@ -189,7 +188,7 @@ class TestPiperConvRotInt8Adapter:
         assert host.dtype is torch.float16
         assert tuple(host.shape) == (8, 64)
         assert logical_shape(host_weight) == (8, 64)
-        assert tensor_logical_shape(host) == (8, 64)
+        assert logical_shape(host) == (8, 64)
         assert compute_dtype(host_weight) is torch.float16
         assert weight_cache_bytes(host_weight) == source.qdata.nbytes + source.scale.nbytes
         assert torch.equal(host.qdata, source.qdata)
@@ -308,8 +307,9 @@ class TestPiperConvRotInt8Adapter:
         param = nn.Parameter(convrot, requires_grad=False)
         a = torch.randn(rank, cols)
         b = torch.randn(rows, rank)
-        transform = LoRATransform(
-            [ScaledLoRAFactor.from_tensors(a, b, 0.5)], beta=beta,
+        transform = ParameterUpdate(
+            lora_factors=[ScaledLoRAFactor.from_tensors(a, b, 0.5)],
+            source_scale=beta,
         )
         original_param = param
         qdata_ptr = param.data.qdata.data_ptr()
@@ -1057,7 +1057,7 @@ class TestPiperConvRotInt8Adapter:
                 assert not model.fc1.weight.is_inference()
                 assert torch.isfinite(model.fc1(x)).all()
             assert not shell.fc1.weight.is_inference()
-            mat = materialize_weight(hp1, torch.device("cpu"))
+            mat = materialize_cpu_param(hp1)
             assert not mat.is_inference()
 
     @CUDA
@@ -1113,7 +1113,9 @@ class TestPiperConvRotInt8Adapter:
                 assert not model.fc1.weight.is_inference()
                 assert not model.fc2.weight.is_inference()
                 assert torch.isfinite(model.fc2(model.fc1(x))).all()
-            mat1 = materialize_weight(hp1, torch.device("cuda"))
-            mat2 = materialize_weight(hp2, torch.device("cuda"))
-            assert not mat1.is_inference()
-            assert not mat2.is_inference()
+            t1 = alloc_gpu_target(hp1, torch.device("cuda"))
+            copy_to_gpu(hp1, t1)
+            t2 = alloc_gpu_target(hp2, torch.device("cuda"))
+            copy_to_gpu(hp2, t2)
+            assert not t1.param.is_inference()
+            assert not t2.param.is_inference()

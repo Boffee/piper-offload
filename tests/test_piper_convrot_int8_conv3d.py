@@ -10,7 +10,7 @@ from piper_offload._host_weights import (
     copy_to_gpu,
     make_cpu_param,
     storage_sources,
-    target_layout_for_tensor,
+    target_layout,
     tensor_id,
     validate_dense_merge,
     validate_lora_merge,
@@ -51,12 +51,12 @@ class TestConv3dWeight:
     def test_activation_scale_participates_in_identity_and_layout(self):
         weight = self._weight()
         original_id = tensor_id(weight)
-        original_layout = target_layout_for_tensor(weight)
+        original_layout = target_layout(weight)
         weight.act_per_tensor_scale = torch.tensor(0.03)
         assert tensor_id(weight) != original_id
-        assert target_layout_for_tensor(weight) == original_layout
+        assert target_layout(weight) == original_layout
         weight.act_per_tensor_scale = None
-        assert target_layout_for_tensor(weight) != original_layout
+        assert target_layout(weight) != original_layout
 
     @CUDA
     def test_offloaded_weight_preserves_scale_and_convolution_execution(self):

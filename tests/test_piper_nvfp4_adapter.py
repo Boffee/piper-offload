@@ -21,16 +21,16 @@ from piper_offload._host_weights import (
     make_cpu_param,
     merge_dense_,
     merge_lora_,
-    target_layout_for_tensor,
+    target_layout,
     tensor_id,
     validate_dense_merge,
     validate_lora_merge,
     weight_cache_bytes,
 )
-from piper_offload.lora import LoRATransform
+from piper_offload._parameter_update import ParameterUpdate
 from tests.conftest import activated_model
 
-_param_target_layout = target_layout_for_tensor
+_param_target_layout = target_layout
 
 
 def _exact_sm120_available() -> bool:
@@ -112,7 +112,7 @@ class TestPiperNvfp4Adapter:
         assert cap_piper.wrapper_type is type(piper_w)
         assert cap_convrot.wrapper_type is type(convrot_w)
         assert tensor_id(piper_w) != tensor_id(convrot_w)
-        assert target_layout_for_tensor(piper_w) != target_layout_for_tensor(convrot_w)
+        assert target_layout(piper_w) != target_layout(convrot_w)
 
     def test_capture_and_reconstruct_preserve_storage_and_metadata(self) -> None:
         piper_w, _dense = _make_piper_nvfp4(high_first=True, act_per_tensor_scale=torch.tensor(0.25))
@@ -160,7 +160,10 @@ class TestPiperNvfp4Adapter:
         param = nn.Parameter(piper_w, requires_grad=False)
         a = torch.randn(rank, cols, dtype=piper_w.dtype)
         b = torch.randn(rows, rank, dtype=piper_w.dtype)
-        transform = LoRATransform([ScaledLoRAFactor.from_tensors(a, b, 0.25)], beta=beta)
+        transform = ParameterUpdate(
+            lora_factors=[ScaledLoRAFactor.from_tensors(a, b, 0.25)],
+            source_scale=beta,
+        )
         expected = piper_w.clone()
         expected.addmm_(b.to(device), a.to(device), alpha=0.25, beta=beta)
         qdata_ptr = piper_w.qdata.data_ptr()

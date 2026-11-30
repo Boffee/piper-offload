@@ -1,4 +1,4 @@
-"""Stable seed derivation shared by Piper Offload and external adapters."""
+"""Stable seed derivation for deterministic stochastic rounding."""
 
 from hashlib import blake2s
 

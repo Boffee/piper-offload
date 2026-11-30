@@ -8,9 +8,9 @@ Lock ordering:
 - ``_PinState.lock`` -> (``_CachedRuntimeDescriptor._lock`` | ``_RETAINED_STORAGES_LOCK``)
 
 ``_RETAINED_LOCK`` and ``_RETAINED_STORAGES_LOCK`` are strict leaf locks.
-Callers holding subsystem locks (such as ``_ParallelTransport._lock`` or
-``_RelayProcessGroup._p2p_lock``) must release them before calling
-``PinnedHostBuffer.ensure_pinned()`` or ``PinnedHostBuffer.close()``.
+Callers holding subsystem locks (such as ``_RelayProcessGroup._p2p_lock``)
+must release them before calling ``PinnedHostBuffer.ensure_pinned()`` or
+``PinnedHostBuffer.close()``.
 """
 
 from __future__ import annotations

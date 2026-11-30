@@ -117,7 +117,7 @@ def test_gpu_param_wraps_target_state() -> None:
 def test_stage_packed_tensors_cuda_bucketing_and_background_chunking() -> None:
     nbytes = 2 * 1024 * 1024 + 512
     host = torch.randint(0, 256, (nbytes,), dtype=torch.uint8)
-    with register_foreground_producer([torch.device("cuda")]), background_transfers():
+    with register_foreground_producer(), background_transfers():
         staged = _stage_packed_tensors((host,), torch.device("cuda"), non_blocking=True)
         assert _can_chunk(staged[0], host)
         assert staged[0].untyped_storage().nbytes() >= 3 * 1024 * 1024

@@ -17,9 +17,9 @@ from piper_offload._host_weights import (
     is_meta_weight,
     logical_shape,
     make_cpu_param,
-    materialize_weight,
+    materialize_cpu_param,
     storage_sources,
-    target_layout_for_tensor,
+    target_layout,
     tensor_id,
     weight_cache_bytes,
 )
@@ -105,7 +105,7 @@ class TestHostParam:
         host = capture_host_param(source)
 
         with pytest.raises(RuntimeError, match="active parameter value"):
-            materialize_weight(host, torch.device("cpu"))
+            materialize_cpu_param(host)
 
     def test_meta_target_layout_includes_stride(self) -> None:
         contiguous = nn.Parameter(
@@ -119,7 +119,7 @@ class TestHostParam:
 
         assert contiguous.shape == transposed.shape
         assert contiguous.stride() != transposed.stride()
-        assert target_layout_for_tensor(contiguous) != target_layout_for_tensor(transposed)
+        assert target_layout(contiguous) != target_layout(transposed)
 
     def test_meta_target_layout_includes_storage_offset(self) -> None:
         backing = torch.empty(12, device="meta")
@@ -135,20 +135,20 @@ class TestHostParam:
         assert first.shape == second.shape
         assert first.stride() == second.stride()
         assert first.storage_offset() != second.storage_offset()
-        assert target_layout_for_tensor(first) != target_layout_for_tensor(second)
+        assert target_layout(first) != target_layout(second)
 
     def test_capture_host_tensor_retains_complete_cpu_storage(
         self,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        source = torch.arange(12, dtype=torch.float32).reshape(3, 4).t()
+        source = torch.arange(12, dtype=torch.float32).reshape(3, 4)
         monkeypatch.setattr(torch, "empty_like", _unexpected_allocation)
 
         host = capture_host_tensor(source)
 
         assert host.data_ptr() == source.data_ptr()
         assert not host.is_pinned()
-        assert host.stride() == source.stride()
+        assert host.is_contiguous()
         torch.testing.assert_close(host, source)
 
     def test_capture_host_tensor_normalizes_partial_cpu_storage(self) -> None:
@@ -187,12 +187,12 @@ class TestHostParam:
         torch.testing.assert_close(host, source)
 
     @CUDA
-    def test_capture_host_tensor_preserves_cuda_source_stride(self) -> None:
+    def test_capture_host_tensor_normalizes_cuda_source_to_contiguous_cpu(self) -> None:
         source = torch.arange(24, device="cuda").reshape(4, 6)[:, ::2]
 
         host = capture_host_tensor(source)
 
-        assert host.stride() == source.stride()
+        assert host.is_contiguous()
         assert not host.is_pinned()
         torch.testing.assert_close(host, source.cpu())
 
@@ -282,7 +282,6 @@ class TestHostBuffer:
         assert host.is_contiguous()
         assert buffer_target_layout(host) == (
             tuple(host.shape),
-            tuple(host.stride()),
             host.dtype,
             host.layout,
         )

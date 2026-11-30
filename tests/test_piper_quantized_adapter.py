@@ -31,7 +31,7 @@ from piper_offload._host_weights import (
     gpu_target_bytes,
     make_cpu_param,
     storage_sources,
-    target_layout_for_tensor,
+    target_layout,
     tensor_id,
     validate_dense_merge,
     validate_lora_merge,
@@ -208,7 +208,7 @@ class TestConvRotTrellisOffload:
             assert rebuilt.block_size == weight.block_size
             assert rebuilt.dtype == weight.dtype
             assert tensor_id(rebuilt) == tensor_id(weight)
-            assert target_layout_for_tensor(rebuilt) == target_layout_for_tensor(weight)
+            assert target_layout(rebuilt) == target_layout(weight)
             torch.testing.assert_close(rebuilt.dequantize(), weight.dequantize(), rtol=0, atol=0)
 
         diff_group = _make_trellis_weight(32, 128, bpw=3, group_size=16, seed=1)
@@ -220,10 +220,10 @@ class TestConvRotTrellisOffload:
         assert tensor_id(uniform) != tensor_id(diff_group)
         assert tensor_id(uniform) != tensor_id(diff_dtype)
         assert tensor_id(uniform) != tensor_id(other_storage)
-        assert target_layout_for_tensor(uniform) != target_layout_for_tensor(diff_group)
-        assert target_layout_for_tensor(uniform) != target_layout_for_tensor(diff_dtype)
-        assert target_layout_for_tensor(uniform) != target_layout_for_tensor(variable)
-        assert target_layout_for_tensor(uniform) == target_layout_for_tensor(other_storage)
+        assert target_layout(uniform) != target_layout(diff_group)
+        assert target_layout(uniform) != target_layout(diff_dtype)
+        assert target_layout(uniform) != target_layout(variable)
+        assert target_layout(uniform) == target_layout(other_storage)
 
     @pytest.mark.parametrize("bpw", [2, 3, 4, 5, 6])
     def test_cpu_offloader_resident_and_streaming_parity(self, bpw: int) -> None:
@@ -540,9 +540,9 @@ class TestCustomQuantizedWeightSubclass:
         )
         w_without = _SyntheticQuantizedWeight(qdata.clone(), scale.clone(), torch.bfloat16, 7, extra_scale=None)
         assert tensor_id(w) != tensor_id(w_tag)
-        assert target_layout_for_tensor(w) != target_layout_for_tensor(w_tag)
+        assert target_layout(w) != target_layout(w_tag)
         assert tensor_id(w_with) != tensor_id(w_without)
-        assert target_layout_for_tensor(w_with) != target_layout_for_tensor(w_without)
+        assert target_layout(w_with) != target_layout(w_without)
 
         model = _TrellisNet(out_features=16, in_features=32, weights=[w])
         x = torch.randn(2, 32, dtype=torch.bfloat16)
@@ -656,7 +656,7 @@ class TestCustomQuantizedWeightSubclass:
             base.qdata, base.scale, base.block_size, base.dtype, None, shared_scalar, False, None
         )
         assert tensor_id(w1) != tensor_id(w2)
-        assert target_layout_for_tensor(w1) != target_layout_for_tensor(w2)
+        assert target_layout(w1) != target_layout(w2)
 
         model = _TrellisNet(out_features=16, in_features=64, weights=[w1, w2])
         store = ModelStore.from_module(model)

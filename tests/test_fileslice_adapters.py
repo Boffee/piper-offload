@@ -42,10 +42,8 @@ from piper_offload._host_weights import (
     is_file_backed,
     make_cpu_param,
 )
-from piper_offload._parameter_update import (
-    _DenseMergeTransform,
-)
-from piper_offload.lora import LoRATransform, _copy_host_to_gpu
+from piper_offload._parameter_update import ParameterUpdate
+from piper_offload.lora import _copy_host_to_gpu
 from tests.conftest import activated_model
 from tests.test_checkpoint import _write as _write_safetensors
 
@@ -696,13 +694,16 @@ def test_file_adapter_cuda_activation_resident_and_streamed(
         ),
     })
 
-    lora_t = LoRATransform([cast(ParameterDelta, ad_file_2.targets["unit.base.weight"]).lora.scaled(0.5)])  # type: ignore[union-attr]
+    lora_t = ParameterUpdate(
+        lora_factors=(cast(ParameterDelta, ad_file_2.targets["unit.base.weight"]).lora.scaled(0.5),),  # type: ignore[union-attr]
+    )
     lora_t.validate_host_param(off_file._partition.host_params()["unit.base.weight"])
     assert any(isinstance(src, FileBackedTensor) for src in lora_t.storage_tensors())
 
-    dense_t = _DenseMergeTransform(
-        (cast(ParameterDelta, ad_file_1.targets["unit.base.weight"]).scaled(0.75),),
-        (),
+    dense_delta = cast(ParameterDelta, ad_file_1.targets["unit.base.weight"]).dense
+    assert dense_delta is not None
+    dense_t = ParameterUpdate(
+        dense_sources=((dense_delta, 0.75),),
         source_scale=1.0,
         stochastic_rounding=False,
         target_key="unit.base.weight",

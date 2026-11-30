@@ -9,26 +9,13 @@ from typing import Self
 import torch
 
 from ._devices import canonical_device
+from ._host_region import _shutdown_executor
 
 
 class _State(enum.Enum):
     OPEN = "open"
     CLOSING = "closing"
     CLOSED = "closed"
-
-
-def _shutdown_executor(executor: ThreadPoolExecutor) -> None:
-    """Shut down ``executor`` and wait for its worker thread even if interrupted."""
-    interrupt: BaseException | None = None
-    while True:
-        try:
-            executor.shutdown(wait=True)
-            break
-        except BaseException as exc:
-            if interrupt is None:
-                interrupt = exc
-    if interrupt is not None:
-        raise interrupt
 
 
 class DeviceTransferContext:
@@ -162,16 +149,9 @@ class DeviceTransferContext:
         with self._lock:
             executor, self._executor = self._executor, None
         if executor is not None:
-            _shutdown_executor(executor)
-
-    def _synchronize_stream(self) -> None:
-        with self._lock:
-            stream = self._copy_stream
-        if stream is not None:
-            stream.synchronize()
-            with self._lock:
-                if self._copy_stream is stream:
-                    self._copy_stream = None
+            err = _shutdown_executor(executor)
+            if err is not None:
+                raise err
 
     def close(self) -> None:
         """Join pending executor work, synchronize the copy stream, and close permanently.
@@ -197,7 +177,9 @@ class DeviceTransferContext:
                 executor, self._executor = self._executor, None
                 stream = self._copy_stream
             if executor is not None:
-                _shutdown_executor(executor)
+                err = _shutdown_executor(executor)
+                if err is not None:
+                    raise err
             if stream is not None:
                 stream.synchronize()
             with self._lock:

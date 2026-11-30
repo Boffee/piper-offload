@@ -8,21 +8,22 @@ could run, such as a collective whose output a queued kernel reads, runs inside
 such as prefetching the next block while this one runs, runs inside
 :func:`background_transfers`.
 
-When a foreground producer is registered for a target device (via
+When a foreground producer is registered (via
 :func:`register_foreground_producer`) or a :func:`foreground_transfer` is active
-on that device, :func:`copy_host_to_device` waits for active foreground transfers
-and limits queued background work: large contiguous copies pipeline in 2 MiB
-chunks with at most two events in flight (4 MiB max pending), while smaller or
-non-contiguous tensors synchronize at tensor boundaries. When no foreground
-producer or transfer targets that device, background copies enqueue directly
-without per-chunk or per-tensor synchronizations. Foreground activity on one
-device never stalls background transfers targeting another device.
+on a target device, :func:`copy_host_to_device` waits for active foreground
+transfers and limits queued background work: large contiguous copies pipeline in
+2 MiB chunks with at most two events in flight (4 MiB max pending), while
+smaller or non-contiguous tensors synchronize at tensor boundaries. When no
+foreground producer is registered and no foreground transfer is active on that
+device, background copies enqueue directly without per-chunk or per-tensor
+synchronizations. Foreground activity on one device never stalls background
+transfers targeting another device.
 """
 
 import threading
 import weakref
 from collections import deque
-from collections.abc import Generator, Iterable
+from collections.abc import Generator
 from contextlib import contextmanager
 from typing import Self, cast
 
@@ -38,8 +39,7 @@ class _Foreground:
     def __init__(self) -> None:
         self.condition = threading.Condition()
         self.counts: dict[torch.device, int] = {}
-        self.wildcard_producers = 0
-        self.device_producers: dict[torch.device, int] = {}
+        self.producers = 0
 
     def count(self, device: torch.device | str) -> int:
         key = canonical_device(device)
@@ -55,59 +55,22 @@ _foreground = _Foreground()
 _local = _Local()
 
 
-def _decrement_devices_locked(devices: Iterable[torch.device]) -> None:
-    for device in devices:
-        remaining = _foreground.device_producers.get(device, 0) - 1
-        if remaining > 0:
-            _foreground.device_producers[device] = remaining
-        else:
-            _foreground.device_producers.pop(device, None)
-
-
-def _release_producer(devices: tuple[torch.device, ...] | None) -> None:
+def _release_producer() -> None:
     with _foreground.condition:
-        if devices is None:
-            if _foreground.wildcard_producers > 0:
-                _foreground.wildcard_producers -= 1
-            return
-        _decrement_devices_locked(devices)
+        if _foreground.producers > 0:
+            _foreground.producers -= 1
 
 
 class ForegroundProducer:
     """Handle keeping chunked background yielding enabled while a producer lives."""
 
-    def __init__(
-        self,
-        devices: Iterable[torch.device | str] | None = None,
-    ) -> None:
-        scoped_devices: tuple[torch.device, ...] | None = (
-            None
-            if devices is None
-            else tuple(dict.fromkeys(canonical_device(device) for device in devices))
-        )
-        finalizer = weakref.finalize(self, _release_producer, scoped_devices)
+    def __init__(self) -> None:
+        finalizer = weakref.finalize(self, _release_producer)
         try:
             finalizer.atexit = False
             self._finalizer = finalizer
-            added_wildcard = False
-            added_devices: list[torch.device] = []
             with _foreground.condition:
-                try:
-                    if scoped_devices is None:
-                        _foreground.wildcard_producers += 1
-                        added_wildcard = True
-                    else:
-                        for device in scoped_devices:
-                            _foreground.device_producers[device] = (
-                                _foreground.device_producers.get(device, 0) + 1
-                            )
-                            added_devices.append(device)
-                except BaseException:
-                    if added_wildcard and _foreground.wildcard_producers > 0:
-                        _foreground.wildcard_producers -= 1
-                    elif added_devices:
-                        _decrement_devices_locked(added_devices)
-                    raise
+                _foreground.producers += 1
         except BaseException:
             finalizer.detach()
             raise
@@ -129,26 +92,16 @@ class ForegroundProducer:
         self.close()
 
 
-def register_foreground_producer(
-    devices: Iterable[torch.device | str] | None = None,
-) -> ForegroundProducer:
-    """Register an active foreground-transfer producer (e.g., ``piper_relay``).
-
-    Pass ``devices`` to limit yielding to those canonical devices, or ``None``
-    when the producer's devices are not known at construction time.
-    """
-    return ForegroundProducer(devices)
+def register_foreground_producer() -> ForegroundProducer:
+    """Register an active foreground-transfer producer (e.g., ``piper_relay``)."""
+    return ForegroundProducer()
 
 
 def should_yield(device: torch.device | str) -> bool:
     """Return whether background copies to ``device`` should yield between chunks."""
     key = canonical_device(device)
     with _foreground.condition:
-        return bool(
-            _foreground.wildcard_producers
-            or _foreground.device_producers.get(key, 0)
-            or _foreground.counts.get(key, 0)
-        )
+        return bool(_foreground.producers or _foreground.counts.get(key, 0))
 
 
 def _wait_for_foreground(device: torch.device) -> None:
@@ -231,13 +184,13 @@ def background_transfers() -> Generator[None]:
 def copy_host_to_device(destination: torch.Tensor, source: torch.Tensor) -> None:
     """Asynchronously copy host ``source`` into GPU ``destination`` on the current stream.
 
-    Inside :func:`background_transfers`, copies targeting a device with no
-    registered foreground producer and no active foreground transfer enqueue
-    directly. Otherwise the copy waits for active foreground transfers and
-    synchronizes so queued work cannot overrun a subsequent collective: large
-    contiguous copies (> 2 MiB) pipeline 2 MiB chunks with depth 2 (at most
-    4 MiB in flight), and smaller or non-contiguous copies synchronize per
-    tensor.
+    Inside :func:`background_transfers`, copies enqueue directly when no
+    foreground producer is registered and no foreground transfer is active on
+    the destination device. Otherwise the copy waits for active foreground
+    transfers on that device and synchronizes so queued work cannot overrun a
+    subsequent collective: large contiguous copies (> 2 MiB) pipeline 2 MiB
+    chunks with depth 2 (at most 4 MiB in flight), and smaller or
+    non-contiguous copies synchronize per tensor.
     """
     if not _local.background:
         destination.copy_(source, non_blocking=True)

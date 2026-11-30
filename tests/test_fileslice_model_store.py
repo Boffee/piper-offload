@@ -37,7 +37,6 @@ from piper_offload._host_weights import (
     buffer_target_layout,
     capture_host_buffer,
     capture_host_value,
-    contiguous_strides,
     copy_to_gpu,
     is_meta_weight,
 )
@@ -546,9 +545,8 @@ def test_quantized_entry_canonical_storage_and_eq_hash() -> None:
     assert te1 != te2_diff
 
 
-def test_contiguous_strides_non_leading_zero_dim_parity(tmp_path: Path) -> None:
+def test_buffer_target_layout_non_leading_zero_dim_parity(tmp_path: Path) -> None:
     empty_t = torch.empty((4, 0, 8), dtype=torch.bfloat16)
-    assert contiguous_strides((4, 0, 8)) == tuple(empty_t.stride())
     ckpt = tmp_path / "zero_mid.safetensors"
     _write_safetensors(ckpt, {"empty": empty_t})
     m = LazyStateDict.open(ckpt)

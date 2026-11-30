@@ -21,16 +21,16 @@ from piper_offload._host_weights import (
     make_cpu_param,
     merge_dense_,
     merge_lora_,
-    target_layout_for_tensor,
+    target_layout,
     tensor_id,
     validate_dense_merge,
     validate_lora_merge,
     weight_cache_bytes,
 )
-from piper_offload.lora import LoRATransform
+from piper_offload._parameter_update import ParameterUpdate
 from tests.conftest import activated_model
 
-_param_target_layout = target_layout_for_tensor
+_param_target_layout = target_layout
 
 
 def _exact_sm120_available() -> bool:
@@ -179,7 +179,10 @@ class TestPiperConvRotNVFP4Adapter:
         param = nn.Parameter(convrot, requires_grad=False)
         a = torch.randn(rank, cols, dtype=convrot.dtype)
         b = torch.randn(rows, rank, dtype=convrot.dtype)
-        transform = LoRATransform([ScaledLoRAFactor.from_tensors(a, b, 0.25)], beta=beta)
+        transform = ParameterUpdate(
+            lora_factors=[ScaledLoRAFactor.from_tensors(a, b, 0.25)],
+            source_scale=beta,
+        )
         expected = convrot.clone()
         expected.addmm_(b.to(device), a.to(device), alpha=0.25, beta=beta)
         qdata_ptr = convrot.qdata.data_ptr()

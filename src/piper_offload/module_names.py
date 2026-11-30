@@ -29,20 +29,6 @@ def resolve_parent_leaf(root: nn.Module, name: str) -> tuple[nn.Module, str]:
     return parent, leaf
 
 
-def parameter_names(module: nn.Module) -> set[str]:
-    return {
-        name
-        for name, _param in module.named_parameters(remove_duplicate=False)
-    }
-
-
-def buffer_names(module: nn.Module) -> set[str]:
-    return {
-        name
-        for name, _buffer in module.named_buffers(remove_duplicate=False)
-    }
-
-
 def named_parameter_entries(
     module: nn.Module,
 ) -> Iterator[tuple[str, nn.Module, str, nn.Parameter]]:

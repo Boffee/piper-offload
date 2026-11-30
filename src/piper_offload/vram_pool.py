@@ -94,12 +94,12 @@ def target_gpu_bytes(target: HostModuleTarget) -> int:
         total += param_target.gpu_target_bytes
 
     seen_buffers: set[int] = set()
-    for buffer_target in target.buffer_targets.values():
-        key = id(buffer_target)
+    for buffer_tensor in target.buffer_targets.values():
+        key = id(buffer_tensor)
         if key in seen_buffers:
             continue
         seen_buffers.add(key)
-        total += buffer_target.tensor.nbytes
+        total += buffer_tensor.nbytes
     return total
 
 

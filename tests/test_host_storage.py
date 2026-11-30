@@ -77,7 +77,7 @@ def test_buffer_enumeration_preserves_shared_storage_and_view_layout() -> None:
 
     assert whole is backing
     assert part is view
-    assert buffer_target_layout(view) == ((5,), (2,), view.dtype, torch.strided)
+    assert buffer_target_layout(view) == ((5,), view.dtype, torch.strided)
     assert part.untyped_storage().data_ptr() == whole.untyped_storage().data_ptr()
     assert part.data_ptr() != whole.data_ptr()
     assert part.storage_offset() == 3

@@ -30,8 +30,8 @@ from .offload_config import (
     OffloadConfig,
     _UseConfigBudget,
     resolve_offload_config,
-    validate_vram_budget,
 )
+from .residency_engine import _validate_activation_resources
 from .vram_budget import VramBudget
 
 
@@ -246,35 +246,6 @@ class ModelOffloader:
         """
         return self._engine.no_record_trace()
 
-    def _validate_activation_resources(
-        self,
-        device: torch.device | str | None,
-        *,
-        vram_budget_bytes: int | _UseConfigBudget | None,
-        vram_budget: VramBudget | None,
-        transfer_context: DeviceTransferContext | None,
-    ) -> torch.device:
-        if not isinstance(vram_budget_bytes, _UseConfigBudget):
-            validate_vram_budget(vram_budget_bytes)
-        if vram_budget is not None and not isinstance(vram_budget, VramBudget):
-            raise TypeError(
-                f"vram_budget must be a VramBudget or None; got {type(vram_budget).__name__}."
-            )
-        if transfer_context is not None and not isinstance(
-            transfer_context, DeviceTransferContext
-        ):
-            raise TypeError(
-                "transfer_context must be a DeviceTransferContext or None; "
-                f"got {type(transfer_context).__name__}."
-            )
-        active_device = self._resolve_device(device)
-        if transfer_context is not None and transfer_context.device != active_device:
-            raise ValueError(
-                f"transfer_context device {transfer_context.device} does not match "
-                f"activation device {active_device}."
-            )
-        return active_device
-
     def activate(
         self,
         device: torch.device | str | None = None,
@@ -321,11 +292,12 @@ class ModelOffloader:
         release; if it fails again, activation raises
         :class:`ModelRuntimeFailedError` before activating any component.
         """
-        active_device = self._validate_activation_resources(
+        active_device, _ = _validate_activation_resources(
             device,
             vram_budget_bytes=vram_budget_bytes,
             vram_budget=vram_budget,
             transfer_context=transfer_context,
+            device_resolver=self._resolve_device,
         )
         if not self._activation_lock.acquire(blocking=False):
             raise ModelRuntimeInUseError(

@@ -267,13 +267,14 @@ All notable changes to Piper Offload are documented here. Versions follow the po
   `QuantizedWeight` subclasses (including GGUF and Trellis) remain supported
   without any `torchao` or `numpy` dependency.
 - Breaking: Removed `ParameterDeltaTransform` (`parameter_delta.py`),
-  `ParameterValueTransform` (`parameter_value.py`), and the
-  `piper_offload.parameter_transform` module; internalized `ParameterTransform` in
-  `piper_offload.host_module`; and removed `LoRATransform` from both
-  `piper_offload` and `piper_offload.lora.__all__` (along with duplicate
-  `LoRATransform` alias methods `validate_target`, `validate_weight_target`,
-  `apply`, and `apply_weight`). Compose updates through `Adapter`,
-  `ParameterDelta`, `ParameterValue`, `LoRAFactor`, `merge_adapter()`,
+  `ParameterValueTransform` (`parameter_value.py`), `LoRATransform` (`lora.py`),
+  and the `piper_offload.parameter_transform` module; internalized
+  `ParameterTransform` in `piper_offload.host_module` and unified activation/merge
+  arithmetic in `_parameter_update.py`. Also removed unused submodule helpers
+  (`HostBufferTarget`, `HostModuleStore.capture()`, `include_*_names`,
+  `HostModuleLoadPlan.load_to_target()`, `buffer_names` on target allocation,
+  and `module_names.{parameter_names,buffer_names}`). Compose updates through
+  `Adapter`, `ParameterDelta`, `ParameterValue`, `LoRAFactor`, `merge_adapter()`,
   `ModelOffloader`, and `ModelCache`.
 - Breaking: `Adapter.from_state_dict()` accepts both frozen PyTorch tensors and
   checkpoint descriptors. It validates every target before capturing any,

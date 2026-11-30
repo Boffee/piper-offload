@@ -53,21 +53,9 @@ class HostParamTarget:
 # --- low-level layout & capture helpers -------------------------------------
 
 
-def contiguous_strides(shape: tuple[int, ...]) -> tuple[int, ...]:
-    """Return canonical row-major strides matching ``torch.empty(shape).stride()``."""
-    strides = [1] * len(shape)
-    running = 1
-    for idx in range(len(shape) - 1, -1, -1):
-        strides[idx] = running
-        running *= max(shape[idx], 1)
-    return tuple(strides)
-
-
 def param_representation(param: torch.Tensor) -> torch.Tensor:
     """Return the tensor that carries ``param``'s runtime representation."""
-    if type(param) is nn.Parameter or type(param) is torch.Tensor:
-        return param.data
-    return param
+    return param.data if type(param) is nn.Parameter else param
 
 
 def _is_plain_meta_placeholder(
@@ -83,12 +71,8 @@ def _is_plain_meta_placeholder(
     )
 
 
-def capture_host_tensor(
-    t: torch.Tensor,
-    *,
-    memory_format: torch.memory_format = torch.preserve_format,
-) -> torch.Tensor:
-    """Transfer ownership of compatible CPU storage or copy into pageable host memory."""
+def capture_host_tensor(t: torch.Tensor) -> torch.Tensor:
+    """Transfer ownership of compatible contiguous CPU storage or copy into pageable host memory."""
     source = t.detach()
     source_storage = source.untyped_storage() if source.layout is torch.strided else None
     owns_complete_storage = False
@@ -102,10 +86,6 @@ def capture_host_tensor(
             source.storage_offset() == 0
             and source_storage.nbytes() == storage_span * source.element_size()
         )
-    requested_layout = (
-        memory_format is torch.preserve_format
-        or source.is_contiguous(memory_format=memory_format)
-    )
     transferable_storage = owns_complete_storage or (
         source.device.type == "cpu"
         and source_storage is not None
@@ -116,32 +96,19 @@ def capture_host_tensor(
         source.device.type == "cpu"
         and not source.is_pinned()
         and transferable_storage
-        and requested_layout
+        and source.is_contiguous()
     ):
         return source
 
     with torch.inference_mode(False):
-        if source.device.type != "cpu" and memory_format == torch.preserve_format:
-            host = torch.empty_strided(
-                tuple(source.shape),
-                source.stride(),
-                dtype=source.dtype,
-                device="cpu",
-                pin_memory=False,
-            )
-        else:
-            host = torch.empty_like(
-                source,
-                device="cpu",
-                memory_format=memory_format,
-                pin_memory=False,
-            )
+        host = torch.empty_like(
+            source,
+            device="cpu",
+            memory_format=torch.contiguous_format,
+            pin_memory=False,
+        )
         host.copy_(source)
     return host
-
-
-def _empty_like_strided(t: torch.Tensor, device: torch.device) -> torch.Tensor:
-    return torch.empty_strided(tuple(t.shape), t.stride(), dtype=t.dtype, device=device)
 
 
 # --- tensor identity & activation detection ---------------------------------
@@ -281,12 +248,13 @@ def _capture_quantized_weight(t: QuantizedWeight) -> QuantizedCheckpointTensor:
 
 
 def _capture_live_tensor(t: torch.Tensor) -> HostWeight:
-    if isinstance(t, QuantizedWeight):
-        return _capture_quantized_weight(t)
-    if type(t) is torch.Tensor or type(t) is nn.Parameter:
-        return capture_host_tensor(t.data, memory_format=torch.contiguous_format)
+    rep = param_representation(t)
+    if isinstance(rep, QuantizedWeight):
+        return _capture_quantized_weight(rep)
+    if type(rep) is torch.Tensor:
+        return capture_host_tensor(rep)
     raise NotImplementedError(
-        f"Unsupported tensor type {type(t).__name__!r}. "
+        f"Unsupported tensor type {type(rep).__name__!r}. "
         "Piper Offload supports plain torch.Tensor and "
         "piper_kernels.weights.QuantizedWeight subclasses."
     )
@@ -342,12 +310,11 @@ def capture_host_value(source: StateDictValue) -> HostWeight:
     if isinstance(source, torch.Tensor):
         if source.requires_grad:
             raise ValueError("ModelStore/Adapter entries must be frozen (requires_grad=False).")
-        param = (
-            cast(nn.Parameter, source)
-            if issubclass(type(source), nn.Parameter)
-            else nn.Parameter(source, requires_grad=False)
-        )
-        return capture_host_param(param, repoint_plain=False)
+        rep = param_representation(source)
+        if rep.is_meta:
+            _validate_meta_param(rep)
+            return rep.detach()
+        return _capture_live_tensor(rep)
     raise TypeError(
         "Expected torch.Tensor, FileBackedTensor, or QuantizedCheckpointTensor; "
         f"got {type(source).__name__}."
@@ -390,13 +357,26 @@ def storage_sources(weight: HostWeight) -> tuple[HostSource, ...]:
 
 
 def logical_shape(weight: HostWeight) -> tuple[int, ...]:
-    """Dense logical shape represented by ``weight``."""
-    return tuple(weight.shape) if isinstance(weight, torch.Tensor) else weight.shape
+    """Dense logical shape of a captured host weight or live tensor."""
+    if isinstance(weight, (FileBackedTensor, QuantizedCheckpointTensor)):
+        return weight.shape
+    rep = param_representation(weight)
+    if isinstance(rep, QuantizedWeight) or type(rep) is torch.Tensor:
+        return tuple(rep.shape)
+    raise NotImplementedError(f"Unsupported tensor type {type(rep).__name__!r}.")
 
 
 def compute_dtype(weight: HostWeight) -> torch.dtype:
-    """Logical compute dtype for operations using ``weight``."""
-    return weight.dtype
+    """Logical compute dtype of a captured host weight or live tensor."""
+    if isinstance(weight, (FileBackedTensor, QuantizedCheckpointTensor)):
+        return weight.dtype
+    rep = param_representation(weight)
+    if isinstance(rep, QuantizedWeight):
+        _validate_quantized_weight(rep)
+        return _active_probe_for_weight(rep).dtype
+    if type(rep) is torch.Tensor:
+        return rep.dtype
+    raise NotImplementedError(f"Unsupported tensor type {type(rep).__name__!r}.")
 
 
 def weight_cache_bytes(weight: HostWeight) -> int:
@@ -414,20 +394,12 @@ def gpu_target_bytes(weight: HostWeight) -> int:
 
 
 def target_layout(weight: HostWeight) -> tuple[object, ...]:
-    """Hashable active GPU pool layout signature for ``weight``."""
-    if isinstance(weight, torch.Tensor):
-        base = (tuple(weight.shape), weight.dtype, weight.layout)
-        if weight.is_meta:
-            return ("regular", ("meta", base, weight.stride(), weight.storage_offset()))
-        return ("regular", base)
+    """Hashable active GPU pool layout signature for a host weight or live tensor."""
     if isinstance(weight, FileBackedTensor):
         return ("regular", (weight.shape, weight.dtype, torch.strided))
-    return weight._target_layout
-
-
-def target_layout_for_tensor(t: torch.Tensor) -> tuple[object, ...]:
-    """Hashable active GPU pool layout signature for a live tensor or parameter."""
-    rep = param_representation(t)
+    if isinstance(weight, QuantizedCheckpointTensor):
+        return weight._target_layout
+    rep = param_representation(weight)
     if isinstance(rep, QuantizedWeight):
         _validate_quantized_weight(rep)
         return active_pool_layout(_active_probe_for_weight(rep))
@@ -461,7 +433,7 @@ def _accepts_quantized_bind_target(weight: QuantizedCheckpointTensor, target: to
     if target.is_meta:
         return False
     try:
-        if target_layout_for_tensor(target) == weight._target_layout:
+        if target_layout(target) == weight._target_layout:
             return True
     except NotImplementedError:
         return False
@@ -489,18 +461,10 @@ def accepts_bind_target(weight: HostWeight, param: nn.Parameter) -> bool:
     if isinstance(weight, QuantizedCheckpointTensor):
         return _accepts_quantized_bind_target(weight, target)
     return (
-        (type(target) is torch.Tensor or type(target) is nn.Parameter)
+        type(target) is torch.Tensor
         and target.layout is torch.strided
         and tuple(target.shape) == tuple(weight.shape)
     )
-
-
-def _active_meta_representation(weight: QuantizedCheckpointTensor) -> torch.Tensor:
-    probe = weight._meta_probe()
-    if not _is_transcoded(weight):
-        return probe
-    with torch.inference_mode(False):
-        return probe.empty_active(weight.resolved_active_type, device="meta")
 
 
 def _reconstruct_quantized(
@@ -508,20 +472,6 @@ def _reconstruct_quantized(
     tensors: dict[str, torch.Tensor],
 ) -> QuantizedWeight:
     return weight.wrapper_type.from_storage(tensors, dict(weight.metadata))
-
-
-def validation_representation(weight: HostWeight) -> torch.Tensor:
-    """Return a zero-I/O CPU or ``meta`` tensor representation for merge preflight."""
-    if isinstance(weight, torch.Tensor):
-        return weight
-    if isinstance(weight, FileBackedTensor):
-        with torch.inference_mode(False):
-            return torch.empty(weight.shape, dtype=weight.dtype, device="meta")
-    if _is_transcoded(weight):
-        return _active_meta_representation(weight)
-    if is_file_backed(weight):
-        return weight._meta_probe()
-    return _reconstruct_quantized(weight, cast(dict[str, torch.Tensor], dict(weight.storage)))
 
 
 def validate_cpu_activation(weight: HostWeight) -> None:
@@ -584,7 +534,7 @@ def materialize_cpu_param(weight: HostWeight, *, clone: bool = False) -> nn.Para
         for name in weight._storage_names:
             slot = weight.storage[name]
             t = slot.read_cpu() if isinstance(slot, FileBackedTensor) else slot
-            tensors[name] = t.clone(memory_format=torch.preserve_format) if clone else t
+            tensors[name] = t.clone(memory_format=torch.contiguous_format) if clone else t
         return nn.Parameter(_reconstruct_quantized(weight, tensors), requires_grad=False)
 
 
@@ -649,11 +599,7 @@ def _alloc_gpu_tensor(
     slot_map: dict[str, torch.Tensor] = {}
     for name in weight._storage_names:
         s = weight.storage[name]
-        slot_map[name] = (
-            _empty_like_strided(s, device)
-            if isinstance(s, torch.Tensor)
-            else torch.empty(s.shape, dtype=s.dtype, device=device)
-        )
+        slot_map[name] = torch.empty(s.shape, dtype=s.dtype, device=device)
     rebuilt = _reconstruct_quantized(weight, slot_map)
     return rebuilt, tuple(slot_map[name] for name in weight._storage_names)
 
@@ -681,7 +627,7 @@ def copy_to_gpu(
     """Copy or transcode host bytes from ``src`` into pre-allocated ``dst``."""
     if is_meta_weight(src):
         raise RuntimeError("A meta parameter cannot be materialized without an active parameter value.")
-    dst_tensor = dst.param.data
+    dst_tensor = param_representation(dst.param)
     if isinstance(src, (torch.Tensor, FileBackedTensor)):
         transfer_(dst_tensor, src, non_blocking=non_blocking)
         return
@@ -717,37 +663,19 @@ def copy_to_gpu(
     staged_source.transcode_into(dst_tensor)
 
 
-def materialize_weight(
-    weight: HostWeight,
-    device: torch.device,
-    *,
-    non_blocking: bool = False,
-) -> nn.Parameter:
-    """Build and populate a one-shot parameter representation on ``device``."""
-    if is_meta_weight(weight):
-        raise RuntimeError("A meta parameter cannot be materialized without an active parameter value.")
-    if device.type == "cpu":
-        return materialize_cpu_param(weight)
-    if device.type != "cuda":
-        raise ValueError(f"Host weight materialization supports CPU and CUDA devices; got {device}.")
-    target = alloc_gpu_target(weight, device)
-    copy_to_gpu(weight, target, non_blocking=non_blocking)
-    return target.param
-
-
 # --- buffer helpers (directly over HostSource) ------------------------------
 
 
 def capture_host_buffer(buffer: torch.Tensor) -> torch.Tensor:
     """Capture contiguous pageable CPU backing for a registered buffer."""
-    return capture_host_tensor(buffer, memory_format=torch.contiguous_format)
+    return capture_host_tensor(buffer)
 
 
 def buffer_target_layout(buf: HostSource) -> tuple[object, ...]:
     """Opaque target-compatibility layout for a host buffer."""
     if isinstance(buf, torch.Tensor):
-        return (tuple(buf.shape), tuple(buf.stride()), buf.dtype, buf.layout)
-    return (buf.shape, contiguous_strides(buf.shape), buf.dtype, torch.strided)
+        return (tuple(buf.shape), buf.dtype, buf.layout)
+    return (buf.shape, buf.dtype, torch.strided)
 
 
 def buffer_bind_layout(buf: HostSource) -> tuple[object, ...]:
@@ -774,19 +702,10 @@ def buffer_materialize_cpu(buf: HostSource) -> torch.Tensor:
 
 def buffer_allocate_gpu(buf: HostSource, device: torch.device) -> torch.Tensor:
     """Allocate contiguous GPU target buffer storage."""
-    if isinstance(buf, torch.Tensor):
-        return torch.empty_like(buf, device=device)
     return torch.empty(buf.shape, dtype=buf.dtype, device=device)
 
 
 # --- closed-dispatch merge helpers ------------------------------------------
-
-
-def tensor_logical_shape(t: torch.Tensor) -> tuple[int, ...]:
-    """Dense logical shape of a live or validation tensor."""
-    if isinstance(t, QuantizedWeight) or type(t) is torch.Tensor or type(t) is nn.Parameter:
-        return tuple(t.shape)
-    raise NotImplementedError(f"Unsupported tensor type {type(t).__name__!r}.")
 
 
 def quantized_value_compute_dtype(t: QuantizedWeight) -> torch.dtype:
@@ -797,20 +716,10 @@ def quantized_value_compute_dtype(t: QuantizedWeight) -> torch.dtype:
     return probe.dtype
 
 
-def tensor_compute_dtype(t: torch.Tensor) -> torch.dtype:
-    """Logical compute dtype of a live or validation tensor."""
-    if isinstance(t, QuantizedWeight):
-        _validate_quantized_weight(t)
-        return _active_probe_for_weight(t).dtype
-    if type(t) is torch.Tensor or type(t) is nn.Parameter:
-        return t.dtype
-    raise NotImplementedError(f"Unsupported tensor type {type(t).__name__!r}.")
-
-
-def _reject_plain_float8(target: torch.Tensor, operation: str) -> None:
-    if target.dtype.is_floating_point and torch.finfo(target.dtype).bits == 8:
+def _reject_plain_float8_dtype(dtype: torch.dtype, operation: str) -> None:
+    if dtype.is_floating_point and torch.finfo(dtype).bits == 8:
         raise ValueError(
-            f"{operation} do not support float8 targets with plain storage; got {target.dtype}."
+            f"{operation} do not support float8 targets with plain storage; got {dtype}."
         )
 
 
@@ -828,26 +737,52 @@ def _validate_quantized_update_capability(
     return weight
 
 
-def validate_broadcast_merge(target: torch.Tensor) -> None:
-    """Validate broadcast additive merge support for ``target``."""
-    if type(target) is torch.Tensor or type(target) is nn.Parameter:
-        _reject_plain_float8(target, "Broadcast merges")
+def validate_broadcast_merge(target: HostWeight) -> None:
+    """Validate broadcast additive merge support for a host weight or live tensor."""
+    if isinstance(target, FileBackedTensor):
+        _reject_plain_float8_dtype(target.dtype, "Broadcast merges")
+        return
+    if isinstance(target, QuantizedCheckpointTensor):
+        if target._active_capabilities is None:
+            _reject_plain_float8_dtype(target.dtype, "Broadcast merges")
+            return
+        raise ValueError(
+            f"{target.resolved_active_type.__name__} does not support broadcast additive merges; "
+            "updates must match the target's full logical shape."
+        )
+    rep = param_representation(target)
+    if type(rep) is torch.Tensor:
+        _reject_plain_float8_dtype(rep.dtype, "Broadcast merges")
         return
     raise ValueError(
-        f"{type(target).__name__} does not support broadcast additive merges; "
+        f"{type(rep).__name__} does not support broadcast additive merges; "
         "updates must match the target's full logical shape."
     )
 
 
-def validate_lora_merge(target: torch.Tensor) -> None:
-    """Validate LoRA merge support for ``target``."""
-    if isinstance(target, QuantizedWeight):
-        _validate_quantized_update_capability(target, kind="addmm")
+def validate_lora_merge(target: HostWeight) -> None:
+    """Validate LoRA merge support for a host weight or live tensor."""
+    if isinstance(target, FileBackedTensor):
+        _reject_plain_float8_dtype(target.dtype, "LoRA merges")
         return
-    if type(target) is torch.Tensor or type(target) is nn.Parameter:
-        _reject_plain_float8(target, "LoRA merges")
+    if isinstance(target, QuantizedCheckpointTensor):
+        caps = target._active_capabilities
+        if caps is None:
+            _reject_plain_float8_dtype(target.dtype, "LoRA merges")
+            return
+        if not caps.addmm_update:
+            raise ValueError(
+                f"{target.resolved_active_type.__name__} does not support in-place LoRA weight updates."
+            )
         return
-    raise ValueError(f"{type(target).__name__} does not support LoRA merge.")
+    rep = param_representation(target)
+    if isinstance(rep, QuantizedWeight):
+        _validate_quantized_update_capability(rep, kind="addmm")
+        return
+    if type(rep) is torch.Tensor:
+        _reject_plain_float8_dtype(rep.dtype, "LoRA merges")
+        return
+    raise ValueError(f"{type(rep).__name__} does not support LoRA merge.")
 
 
 def merge_lora_(
@@ -860,30 +795,45 @@ def merge_lora_(
     rounding_seed: int | None = None,
 ) -> None:
     """Write ``beta * target + alpha * (b @ a)`` in place."""
-    if isinstance(target, QuantizedWeight):
-        cast(Any, _validate_quantized_update_capability(target, kind="addmm")).addmm_(
+    rep = param_representation(target)
+    if isinstance(rep, QuantizedWeight):
+        cast(Any, _validate_quantized_update_capability(rep, kind="addmm")).addmm_(
             b, a, beta=beta, alpha=alpha, rounding_seed=rounding_seed
         )
         return
-    if type(target) is torch.Tensor or type(target) is nn.Parameter:
-        if target.shape == (b.shape[0], a.shape[1]):
-            target.addmm_(b, a, beta=beta, alpha=alpha)
+    if type(rep) is torch.Tensor:
+        if rep.shape == (b.shape[0], a.shape[1]):
+            rep.addmm_(b, a, beta=beta, alpha=alpha)
         else:
-            with torch.autocast(device_type=target.device.type, enabled=False):
-                merge_dense_(target, b @ a, alpha, beta=beta)
+            with torch.autocast(device_type=rep.device.type, enabled=False):
+                merge_dense_(rep, b @ a, alpha, beta=beta)
         return
-    raise ValueError(f"{type(target).__name__} does not support LoRA merge.")
+    raise ValueError(f"{type(rep).__name__} does not support LoRA merge.")
 
 
-def validate_dense_merge(target: torch.Tensor) -> None:
-    """Validate dense merge support for ``target``."""
-    if isinstance(target, QuantizedWeight):
-        _validate_quantized_update_capability(target, kind="add")
+def validate_dense_merge(target: HostWeight) -> None:
+    """Validate dense merge support for a host weight or live tensor."""
+    if isinstance(target, FileBackedTensor):
+        _reject_plain_float8_dtype(target.dtype, "Dense merges")
         return
-    if type(target) is torch.Tensor or type(target) is nn.Parameter:
-        _reject_plain_float8(target, "Dense merges")
+    if isinstance(target, QuantizedCheckpointTensor):
+        caps = target._active_capabilities
+        if caps is None:
+            _reject_plain_float8_dtype(target.dtype, "Dense merges")
+            return
+        if not caps.add_update:
+            raise ValueError(
+                f"{target.resolved_active_type.__name__} does not support in-place dense weight updates."
+            )
         return
-    raise ValueError(f"{type(target).__name__} does not support dense parameter merge.")
+    rep = param_representation(target)
+    if isinstance(rep, QuantizedWeight):
+        _validate_quantized_update_capability(rep, kind="add")
+        return
+    if type(rep) is torch.Tensor:
+        _reject_plain_float8_dtype(rep.dtype, "Dense merges")
+        return
+    raise ValueError(f"{type(rep).__name__} does not support dense parameter merge.")
 
 
 def merge_dense_(
@@ -895,18 +845,19 @@ def merge_dense_(
     rounding_seed: int | None = None,
 ) -> None:
     """Write ``beta * target + alpha * update`` in place."""
-    if isinstance(target, QuantizedWeight):
-        cast(Any, _validate_quantized_update_capability(target, kind="add")).add_(
+    rep = param_representation(target)
+    if isinstance(rep, QuantizedWeight):
+        cast(Any, _validate_quantized_update_capability(rep, kind="add")).add_(
             update, alpha=alpha, beta=beta, rounding_seed=rounding_seed
         )
         return
-    if type(target) is torch.Tensor or type(target) is nn.Parameter:
+    if type(rep) is torch.Tensor:
         if beta == 1.0:
-            target.add_(update, alpha=alpha)
+            rep.add_(update, alpha=alpha)
         else:
-            target.copy_(target.mul(beta).add_(update, alpha=alpha))
+            rep.copy_(rep.mul(beta).add_(update, alpha=alpha))
         return
-    raise ValueError(f"{type(target).__name__} does not support dense parameter merge.")
+    raise ValueError(f"{type(rep).__name__} does not support dense parameter merge.")
 
 
 def _ensure_writable_cpu_tensor(tensor: torch.Tensor) -> torch.Tensor:
@@ -915,7 +866,7 @@ def _ensure_writable_cpu_tensor(tensor: torch.Tensor) -> torch.Tensor:
         if all(t.untyped_storage().resizable() for t in tensors.values()):
             return tensor
         cloned = {
-            name: t.clone(memory_format=torch.preserve_format) for name, t in tensors.items()
+            name: t.clone(memory_format=torch.contiguous_format) for name, t in tensors.items()
         }
         return type(tensor).from_storage(cloned, metadata)
     if type(tensor) is torch.Tensor:
@@ -955,7 +906,6 @@ __all__ = [
     "capture_host_value",
     "clone_cpu_param",
     "compute_dtype",
-    "contiguous_strides",
     "copy_to_gpu",
     "ensure_writable_cpu_param",
     "gpu_target_bytes",
@@ -965,7 +915,6 @@ __all__ = [
     "logical_shape",
     "make_cpu_param",
     "materialize_cpu_param",
-    "materialize_weight",
     "merge_dense_",
     "merge_lora_",
     "optional_tensor_id",
@@ -976,10 +925,7 @@ __all__ = [
     "requires_activation",
     "storage_sources",
     "target_layout",
-    "target_layout_for_tensor",
-    "tensor_compute_dtype",
     "tensor_id",
-    "tensor_logical_shape",
     "validate_broadcast_merge",
     "validate_cpu_activation",
     "validate_dense_merge",
