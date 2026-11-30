@@ -843,6 +843,71 @@ def test_dtensor_variable_row_trellis_corrupt_row_widths_and_truncated_bitstream
         ex.run(check_both_ranks)
 
 
+def test_dtensor_variable_row_trellis_shard0_reuses_one_row_widths_snapshot(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    if not DTENSOR_AVAILABLE:
+        pytest.skip("DTensor required")
+    from torch.distributed.device_mesh import DeviceMesh
+    from torch.distributed.tensor import Shard
+
+    rw = torch.tensor([4, 6, 8, 10] * 8, dtype=torch.uint8)
+    w = _make_trellis_weight(32, 128, block_size=16, group_size=64, row_widths=rw, seed=31)
+    ref = w.dequantize()
+    raw: dict[str, torch.Tensor] = {}
+    _, km = _save_quant_slots("rw_snap", w, raw)
+    ckpt = tmp_path / "rw_snap.safetensors"
+    _write_safetensors(ckpt, raw)
+    entry = _quant_entry_from_manifest(CheckpointManifest.open(ckpt), w, km)
+    rw_file = cast(FileTensor, entry.storage["row_widths"])
+    rw_reads: list[int] = []
+    orig_read_cpu = FileTensor.read_cpu
+
+    def counted_read_cpu(self: FileTensor, *args: Any, **kwargs: Any) -> torch.Tensor:
+        if self == rw_file:
+            rw_reads.append(self.nbytes)
+        return orig_read_cpu(self, *args, **kwargs)
+
+    monkeypatch.setattr(FileTensor, "read_cpu", counted_read_cpu)
+    with _spy_disk_reads(monkeypatch) as (buf_reads, dir_reads):
+        store = ModelStore.from_entries({"w": entry})
+        store.schema()
+    assert not buf_reads and not dir_reads and not rw_reads
+
+    def run_rank(rank: int) -> int:
+        mesh = DeviceMesh("cpu", [0, 1])
+        shell = nn.Module()
+        shell.w = _make_meta_dtensor_param(mesh, (32, 128), (16, 128), [Shard(0)])
+        shell.eval().requires_grad_(False)
+        off = store.bind(shell)
+        try:
+            host = resident_instance(off).params["w"]
+            assert host.is_file_backed
+            local = host.host_state.inner_state
+            local_widths = dict(zip(local.meta.storage_names, local.storage, strict=True))["row_widths"]
+            # Projection retains a CPU slice of the shared snapshot for leases, staging, and CPU use.
+            assert type(local_widths) is torch.Tensor
+            assert torch.equal(local_widths, rw[rank * 16 : (rank + 1) * 16])
+            assert any(src is local_widths for src in host.storage_tensors())
+            with activated_model(off, "cpu") as active:
+                local_weight = active.w.to_local()
+                assert local_weight.row_widths.data_ptr() == local_widths.data_ptr()
+                torch.testing.assert_close(
+                    local_weight.dequantize(), ref[rank * 16 : (rank + 1) * 16], rtol=0, atol=0
+                )
+            return local_widths.untyped_storage().data_ptr()
+        finally:
+            off.deactivate()
+
+    with ParallelExecutor(["cpu", "cpu"]) as ex:
+        first = ex.run(run_rank)
+        second = ex.run(run_rank)
+    # Both ranks and both binds slice one owned snapshot read once for the shared store.
+    assert len(set(first + second)) == 1
+    assert len(rw_reads) == 1
+
+
 def test_dtensor_nvfp4_swizzled_tail_block_shard0(tmp_path: Path) -> None:
     if not DTENSOR_AVAILABLE:
         pytest.skip("DTensor required")

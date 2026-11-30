@@ -106,8 +106,11 @@ handles every `piper_kernels.weights.QuantizedWeight` subclass uniformly via the
   and `GgufEntry` ([checkpoint.py](../src/piper_offload/checkpoint.py)) pass
   `FileTensor` storage slots into `ModelStore.from_entries()` and
   `Adapter.from_entries()` without reading or reconstructing quantized tensors
-  until activation or explicit CPU extraction (file-backed
-  `TrellisEntry.row_widths` are validated before GPU decode).
+  until activation or explicit CPU extraction. File-backed variable-row
+  `row_widths` are read and validated once per entry, when a `Shard(0)`
+  projection or activation first needs them (or at bind, for an entry whose
+  only file-backed field is `row_widths`); that CPU copy then serves
+  transfers, GPU decode, and CPU execution.
 
 ## Load a GGUF checkpoint
 
@@ -223,7 +226,7 @@ subclasses are rejected cleanly with `layout mismatch` during bind preflight.
 For handle-free `FileTensor` and `QuantizedEntry` sources, DTensor projection
 supports all-`Replicate` and contiguous `Shard(0)` placements (including
 variable-row `ConvRotTrellisTensor` `Shard(0)` by reading only the small
-`row_widths` vector at bind, plus contiguous `Shard(0)` dense deltas / LoRA `B`
+`row_widths` vector once per store at bind and slicing it for each rank, plus contiguous `Shard(0)` dense deltas / LoRA `B`
 and rank-1 `Shard(1)` LoRA `A` `FileTensor` localization), keeping file-backed
 resting shell parameters on `meta`; non-contiguous `FileTensor` `Shard(dim > 0)`
 placements (and `GgufEntry` / `TrellisEntry` DTensor projections) are rejected

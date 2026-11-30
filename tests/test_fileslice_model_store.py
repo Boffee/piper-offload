@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
-from collections.abc import Generator
+import threading
+import time
+from collections.abc import Generator, Iterable
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, cast
@@ -16,6 +18,7 @@ from torch import nn
 
 import piper_offload._pin_stores as pin_stores_module
 import piper_offload.file_tensor as file_tensor_module
+import piper_offload.pin_manager as pin_manager_module
 import piper_offload.trellis_adapter as trellis_adapter_module
 from piper_offload import (
     Adapter,
@@ -843,6 +846,256 @@ def test_trellis_entry_corrupt_file_row_widths_rejected_before_gpu_kernel(
     with pytest.raises(ValueError, match="must be in"):
         TrellisAdapter.copy_to_gpu(host_state, gpu_state, non_blocking=False)
     assert kernel_calls == 0
+
+
+@contextmanager
+def _count_file_reads(
+    monkeypatch: pytest.MonkeyPatch,
+    target: FileTensor,
+    *,
+    delay_s: float = 0.0,
+) -> Generator[list[int]]:
+    """Record whole-tensor CPU reads of ``target`` through :meth:`FileTensor.read_cpu`."""
+    reads: list[int] = []
+    orig_read_cpu = FileTensor.read_cpu
+
+    def counted(self: FileTensor, *args: Any, **kwargs: Any) -> torch.Tensor:
+        if self == target:
+            reads.append(self.nbytes)
+            if delay_s:
+                time.sleep(delay_s)
+        return orig_read_cpu(self, *args, **kwargs)
+
+    monkeypatch.setattr(FileTensor, "read_cpu", counted)
+    yield reads
+
+
+def _file_row_widths_trellis_entry(tmp_path: Path, tp: TrellisParameter) -> TrellisEntry:
+    assert tp.row_widths is not None
+    ckpt = tmp_path / "trellis_rw_snapshot.safetensors"
+    _write_safetensors(
+        ckpt,
+        {
+            "tp.bitstreams": tp.bitstreams,
+            "tp.block_scales": tp.block_scales,
+            "tp.scale": tp.scale,
+            "tp.row_widths": tp.row_widths,
+        },
+    )
+    return _trellis_entry_from_manifest(
+        CheckpointManifest.open(ckpt), "tp", tp, file_row_widths=True
+    )
+
+
+def test_trellis_entry_file_row_widths_one_snapshot_for_leases_staging_and_cpu(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    tp = _make_trellis_param(64, 64, variable=True, seed=13)
+    assert tp.row_widths is not None
+    entry = _file_row_widths_trellis_entry(tmp_path, tp)
+    rw_file = cast(FileTensor, entry.row_widths)
+    shell = nn.Module()
+    shell.w = nn.Parameter(torch.empty(64, 64, dtype=tp.dtype, device="meta"), requires_grad=False)
+
+    with _spy_disk_reads(monkeypatch) as (buf_reads, direct_reads):
+        store = ModelStore.from_entries({"w": entry})
+        store.schema()
+        off = store.bind(shell)
+    assert not buf_reads and not direct_reads
+    _assert_all_meta_params(shell)
+
+    host = resident_instance(off).params["w"]
+    with _count_file_reads(monkeypatch, rw_file) as rw_reads:
+        sources = host.storage_tensors()
+        snapshot = sources[3]
+        # Transfer leases see the owned snapshot, never the file-backed row_widths slot.
+        assert type(snapshot) is torch.Tensor and snapshot.device.type == "cpu"
+        assert torch.equal(snapshot, tp.row_widths)
+        assert not any(isinstance(src, FileTensor) and src == rw_file for src in sources)
+        assert host.storage_tensors()[3] is snapshot
+        assert host.is_file_backed
+
+        staged: list[torch.Tensor] = []
+
+        def record_decode(_target: Any, *_args: Any, row_widths: torch.Tensor, **_kwargs: Any) -> None:
+            staged.append(row_widths.clone())
+
+        monkeypatch.setattr(ConvRotInt8Tensor, "copy_from_trellis_", record_decode)
+        state = host.host_state
+        TrellisAdapter.copy_to_gpu(state, TrellisAdapter.alloc_gpu(state, torch.device("cpu")))
+        assert len(staged) == 1 and torch.equal(staged[0], tp.row_widths)
+
+        borrowed = cast(TrellisParameter, host.materialize_cpu_param())
+        assert borrowed.row_widths is not None
+        assert borrowed.row_widths.data_ptr() == snapshot.data_ptr()
+        owned = cast(TrellisParameter, host.materialize_cpu_param(clone=True))
+        assert owned.row_widths is not None
+        assert owned.row_widths.data_ptr() != snapshot.data_ptr()
+        assert torch.equal(owned.row_widths, tp.row_widths)
+
+        with activated_model(off, "cpu") as active:
+            installed = cast(TrellisParameter, active.w)
+            assert installed.row_widths is not None
+            assert installed.row_widths.data_ptr() == snapshot.data_ptr()
+        _assert_all_meta_params(shell)
+        assert len(rw_reads) == 1
+
+
+def test_trellis_entry_ram_packed_file_row_widths_rests_on_snapshot(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    tp = _make_trellis_param(64, 64, variable=True, seed=23)
+    file_entry = _file_row_widths_trellis_entry(tmp_path, tp)
+    rw_file = cast(FileTensor, file_entry.row_widths)
+    entry = TrellisEntry(
+        tp.bitstreams,
+        tp.block_scales,
+        tp.scale,
+        block_size=tp.block_size,
+        group_size=tp.group_size,
+        dtype=tp.dtype,
+        row_widths=rw_file,
+    )
+    shell = nn.Module()
+    shell.w = nn.Parameter(torch.empty(64, 64, dtype=tp.dtype, device="meta"), requires_grad=False)
+    with _count_file_reads(monkeypatch, rw_file) as rw_reads:
+        store = ModelStore.from_entries({"w": entry})
+        store.schema()
+        assert not rw_reads
+        # Only row_widths lives in the file: the resting wrapper uses its owned snapshot.
+        off = store.bind(shell)
+        host = resident_instance(off).params["w"]
+        assert not host.is_file_backed
+        snapshot = host.storage_tensors()[3]
+        assert type(snapshot) is torch.Tensor and torch.equal(snapshot, tp.row_widths)
+        resting = cast(TrellisParameter, shell.w)
+        assert resting.row_widths is not None and resting.row_widths.data_ptr() == snapshot.data_ptr()
+        with activated_model(off, "cpu") as active:
+            installed = cast(TrellisParameter, active.w)
+            assert installed.row_widths is not None
+            assert installed.row_widths.data_ptr() == snapshot.data_ptr()
+    assert len(rw_reads) == 1
+
+
+@pytest.mark.parametrize(
+    "device",
+    ["cpu", pytest.param("cuda", marks=CUDA)],
+)
+def test_trellis_entry_corrupt_file_row_widths_fail_activation_without_caching(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    device: str,
+) -> None:
+    tp = _make_trellis_param(64, 64, variable=True, seed=29)
+    ckpt = tmp_path / "corrupt_rw_activation.safetensors"
+    _write_safetensors(
+        ckpt,
+        {
+            "bits": tp.bitstreams,
+            "bscales": tp.block_scales,
+            "scale": tp.scale,
+            "bad_rw": torch.ones((64,), dtype=torch.uint8),
+        },
+    )
+    st = CheckpointManifest.open(ckpt)
+    bad_rw = cast(FileTensor, st["bad_rw"])
+    entry = TrellisEntry(
+        cast(FileTensor, st["bits"]),
+        cast(FileTensor, st["bscales"]),
+        cast(FileTensor, st["scale"]),
+        block_size=tp.block_size,
+        group_size=tp.group_size,
+        dtype=tp.dtype,
+        row_widths=bad_rw,
+    )
+    shell = nn.Module()
+    shell.w = nn.Parameter(torch.empty(64, 64, dtype=tp.dtype, device="meta"), requires_grad=False)
+    off = ModelStore.from_entries({"w": entry}).bind(shell)
+    monkeypatch.setattr(ConvRotInt8Tensor, "copy_from_trellis_", lambda *_args, **_kwargs: None)
+    with _count_file_reads(monkeypatch, bad_rw) as rw_reads:
+        for attempt in (1, 2):
+            with pytest.raises(ValueError, match="must be in"):
+                off.activate(device)
+            # A rejected snapshot is not cached, so the next activation rereads and rejects it.
+            assert len(rw_reads) == attempt
+            _assert_all_meta_params(shell)
+    off.deactivate()
+
+
+def test_trellis_entry_file_row_widths_concurrent_first_use_reads_once(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    tp = _make_trellis_param(64, 64, variable=True, seed=17)
+    entry = _file_row_widths_trellis_entry(tmp_path, tp)
+    state, _sig, _dtype = TrellisAdapter.capture_entry(entry)
+    workers = 4
+    barrier = threading.Barrier(workers)
+    results: list[torch.Tensor] = []
+    errors: list[BaseException] = []
+    lock = threading.Lock()
+
+    def first_use() -> None:
+        try:
+            barrier.wait(timeout=10)
+            widths = TrellisAdapter.storage_tensors(state)[3]
+            assert isinstance(widths, torch.Tensor)
+            with lock:
+                results.append(widths)
+        except BaseException as exc:
+            with lock:
+                errors.append(exc)
+
+    with _count_file_reads(monkeypatch, cast(FileTensor, entry.row_widths), delay_s=0.05) as rw_reads:
+        threads = [threading.Thread(target=first_use) for _ in range(workers)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=10)
+        assert not any(thread.is_alive() for thread in threads)
+    assert not errors
+    assert len(rw_reads) == 1
+    assert len(results) == workers and all(widths is results[0] for widths in results)
+
+
+@CUDA
+def test_trellis_entry_file_row_widths_cuda_lease_uses_snapshot(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    tp = _make_trellis_param(64, 64, variable=True, seed=19)
+    entry = _file_row_widths_trellis_entry(tmp_path, tp)
+    rw_file = cast(FileTensor, entry.row_widths)
+    shell = nn.Module()
+    shell.w = nn.Parameter(torch.empty(64, 64, dtype=tp.dtype, device="meta"), requires_grad=False)
+    off = ModelStore.from_entries({"w": entry}).bind(shell)
+    leased: list[pin_manager_module.HostSource] = []
+
+    class RecordingPinManager(pin_manager_module.PinManager):
+        def acquire(
+            self, tensors: Iterable[pin_manager_module.HostSource], *, pin: bool = True
+        ) -> pin_manager_module.PinLease:
+            sources = list(tensors)
+            leased.extend(sources)
+            return super().acquire(sources, pin=pin)
+
+    manager = RecordingPinManager()
+    monkeypatch.setattr(pin_manager_module, "host_pin_manager", manager)
+    monkeypatch.setattr(ConvRotInt8Tensor, "copy_from_trellis_", lambda *_args, **_kwargs: None)
+    try:
+        with _count_file_reads(monkeypatch, rw_file) as rw_reads:
+            for _ in range(2):
+                with activated_model(off, "cuda"):
+                    pass
+    finally:
+        manager.clear()
+    snapshot = TrellisAdapter.storage_tensors(resident_instance(off).params["w"].host_state)[3]
+    assert leased
+    assert not any(isinstance(src, FileTensor) and src == rw_file for src in leased)
+    assert any(src is snapshot for src in leased)
+    assert len(rw_reads) == 1
 
 
 # ---------------------------------------------------------------------------

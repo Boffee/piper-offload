@@ -23,8 +23,10 @@ All notable changes to Piper Offload are documented here. Versions follow the po
   via `HostParam` availability checks, projects handle-free `FileTensor` and
   `QuantizedEntry` weights onto all-`Replicate` and contiguous `Shard(0)`
   `DTensor` shells without reading weight payloads at bind (including
-  variable-row `ConvRotTrellisTensor` `Shard(0)` via `row_widths`), validates
-  file-backed `TrellisEntry.row_widths` before GPU decoding, and supports
+  variable-row `ConvRotTrellisTensor` `Shard(0)` via `row_widths`), reads and
+  validates file-backed variable-row `row_widths` once per entry (at bind when
+  no other field is file-backed) and reuses that copy for projection,
+  transfers, decoding, and CPU use, and supports
   session-owned CPU materialization with full rollback to resting `meta` on
   deactivation or mid-install read errors. `Adapter.from_entries()` stages
   file-backed LoRA, dense delta, and value updates for CUDA activation

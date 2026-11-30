@@ -224,9 +224,12 @@ of pinned Tier 2a storage without a lease, while synchronous
 
 For captured model backing, pass the sources returned by
 `HostParam.storage_tensors()` and `HostBuffer.storage_tensors()`. Enumeration
-does not copy, pin, or read disk; it returns plain tensors and handle-free
+does not copy or pin; it returns plain tensors and handle-free
 `FileTensor` descriptors, delegates DTensor to its local shard, and returns
-nothing for meta parameters.
+nothing for meta parameters. It reads disk only to resolve small metadata an
+adapter must validate on the host: the first enumeration of a variable-row
+trellis entry reads and validates its file-backed `row_widths` once, and then
+returns that CPU copy so leases, staging, and CPU execution share it.
 For plain CPU tensor allocation sizes use `tensor.untyped_storage()`: a tensor's
 `data_ptr()` and `nbytes` describe only its view. Deduplicate storages when
 counting them.

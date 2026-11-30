@@ -23,12 +23,13 @@ concrete subclass and validated per target through
 
 import math
 from abc import ABC, abstractmethod
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, ClassVar, NoReturn, cast
 
 import torch
 from torch import nn
 
+from ._host_snapshots import HostSnapshots
 from .file_tensor import FileTensor
 from .pin_manager import HostSource
 from .tensor_adapters import (
@@ -85,13 +86,19 @@ class StructuredHost[MetaT]:
     views such as ``Shard(1)`` or swizzled tile-grid slices), RAM-owned CPU
     rests behind :class:`_ProjectedStructuredShard` (and file-backed storage
     rests on frozen ``meta``) until CUDA activation allocates contiguous buffers
-    matching each slot's target shape.
+    matching each slot's target shape. ``snapshots`` holds owned CPU copies of
+    file-backed slots that an adapter must inspect on the host (such as
+    variable-row trellis ``row_widths`` during shard projection), read at most
+    once per host state.
     """
 
     storage: tuple[StructuredSlot | None, ...]
     meta: MetaT
     logical_shape: tuple[int, ...]
     target_shapes: tuple[tuple[int, ...] | None, ...] | None = None
+    snapshots: HostSnapshots = field(
+        default_factory=HostSnapshots, init=False, repr=False, compare=False
+    )
 
 
 def _slot_numel(slot: StructuredSlot) -> int:

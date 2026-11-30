@@ -415,7 +415,11 @@ class HostParam:
         Returns plain tensors and handle-free :class:`FileTensor` sources,
         including tensor-valued metadata. Views and shared allocations are
         preserved; consumers own storage deduplication. Meta parameters have no
-        physical backing and return an empty tuple.
+        physical backing and return an empty tuple. An adapter may resolve
+        small file-backed metadata to a validated CPU snapshot on first call
+        (see :meth:`TensorAdapter.storage_tensors`), so this method and
+        :attr:`is_file_backed` can read that field once and raise its
+        validation error.
         """
         if self.is_meta:
             return ()

@@ -23,6 +23,7 @@ from ._convrot_int8_source import (
     convrot_int8_target_bytes,
     stage_packed_tensors,
 )
+from ._host_snapshots import HostSnapshots
 from .entries import TrellisEntry
 from .file_tensor import FileTensor
 from .pin_manager import HostSource
@@ -48,7 +49,13 @@ def _require_trellis_parameter(tensor: torch.Tensor) -> TrellisParameter:
 
 @dataclass(slots=True, frozen=True)
 class _TrellisHost:
-    """Host state for a trellis-coded source over CPU tensors or :class:`FileTensor`s."""
+    """Host state for a trellis-coded source over CPU tensors or :class:`FileTensor`s.
+
+    A file-backed ``row_widths`` is not transfer backing. The first caller that
+    needs it reads and validates an owned CPU snapshot (see
+    :func:`_resolved_row_widths`); that same tensor then serves pin leases,
+    decode staging, and CPU execution for every binding of this state.
+    """
 
     bitstreams: HostSource
     block_scales: HostSource
@@ -59,42 +66,43 @@ class _TrellisHost:
     logical_shape: tuple[int, int]
     act_per_tensor_scale: HostSource | None = None
     row_widths: HostSource | None = None
-    _validated_row_widths: torch.Tensor | None = field(
-        default=None, init=False, repr=False, compare=False
+    _snapshots: HostSnapshots = field(
+        default_factory=HostSnapshots, init=False, repr=False, compare=False
     )
 
 
-def _ensure_validated_row_widths(state: _TrellisHost) -> torch.Tensor | None:
-    """Read and validate file-backed ``row_widths`` once before first GPU decode."""
+def _resolved_row_widths(state: _TrellisHost) -> torch.Tensor | None:
+    """Return CPU ``row_widths``, reading and validating a file-backed field once per state."""
     widths = state.row_widths
     if widths is None or isinstance(widths, torch.Tensor):
         return widths
-    if state._validated_row_widths is not None:
-        return state._validated_row_widths
-    with torch.inference_mode(False):
-        validated = widths.read_cpu(max_bytes=widths.nbytes)
+    source = widths
+
+    def read() -> torch.Tensor:
+        snapshot = source.read_cpu(max_bytes=source.nbytes)
         validate_row_widths_cpu(
-            validated,
+            snapshot,
             rows=state.logical_shape[0],
             blocks=state.block_scales.shape[1],
             block_size=state.block_size,
             bitstream_bytes=state.bitstreams.nbytes,
         )
-    object.__setattr__(state, "_validated_row_widths", validated)
-    return validated
+        return snapshot
+
+    return state._snapshots.get_or_read("row_widths", read)
 
 
-def _trellis_storage_tensors(state: _TrellisHost) -> tuple[HostSource, ...]:
+def _trellis_packed_sources(state: _TrellisHost) -> tuple[HostSource, ...]:
+    """Packed decode inputs and the optional activation scale, excluding ``row_widths``."""
     tensors: tuple[HostSource, ...] = (state.bitstreams, state.block_scales, state.scale)
-    if state.row_widths is not None:
-        tensors = (*tensors, state.row_widths)
     if state.act_per_tensor_scale is not None:
         tensors = (*tensors, state.act_per_tensor_scale)
     return tensors
 
 
 def _trellis_is_file_backed(state: _TrellisHost) -> bool:
-    return any(isinstance(part, FileTensor) for part in _trellis_storage_tensors(state))
+    """Whether packed backing stays in a file; ``row_widths`` always resolves to owned CPU memory."""
+    return any(isinstance(part, FileTensor) for part in _trellis_packed_sources(state))
 
 
 def _capture_host_source(source: HostSource) -> HostSource:
@@ -231,7 +239,20 @@ class TrellisAdapter(ConvRotInt8SourceAdapter):
 
     @staticmethod
     def storage_tensors(state: _TrellisHost) -> tuple[HostSource, ...]:
-        return _trellis_storage_tensors(state)
+        """Transfer sources in :meth:`TrellisParameter.storage_tensors` order.
+
+        A file-backed ``row_widths`` is replaced by its owned validated CPU
+        snapshot, reading it on first enumeration, so pin leases cover the
+        tensor that staging and CPU execution use. Capture, ``schema()``, and
+        bind do not enumerate storage.
+        """
+        widths = _resolved_row_widths(state)
+        tensors: tuple[HostSource, ...] = (state.bitstreams, state.block_scales, state.scale)
+        if widths is not None:
+            tensors = (*tensors, widths)
+        if state.act_per_tensor_scale is not None:
+            tensors = (*tensors, state.act_per_tensor_scale)
+        return tensors
 
     @staticmethod
     def cpu_param(state: _TrellisHost) -> nn.Parameter:
@@ -250,7 +271,7 @@ class TrellisAdapter(ConvRotInt8SourceAdapter):
             group_size=state.group_size,
             dtype=state.dtype,
             act_per_tensor_scale=cast(torch.Tensor | None, state.act_per_tensor_scale),
-            row_widths=cast(torch.Tensor | None, state.row_widths),
+            row_widths=_resolved_row_widths(state),
         )
 
     @staticmethod
@@ -259,7 +280,11 @@ class TrellisAdapter(ConvRotInt8SourceAdapter):
         *,
         clone: bool = False,
     ) -> nn.Parameter:
-        """Materialize file-backed trellis fields on CPU and wrap in a :class:`TrellisParameter`."""
+        """Materialize file-backed trellis fields on CPU and wrap in a :class:`TrellisParameter`.
+
+        ``row_widths`` reuses the state's validated snapshot (cloned when ``clone``).
+        """
+        widths = _resolved_row_widths(state)
         with torch.inference_mode(False):
             return TrellisParameter(
                 _materialize_host_source(state.bitstreams, clone=clone),
@@ -273,11 +298,7 @@ class TrellisAdapter(ConvRotInt8SourceAdapter):
                     if state.act_per_tensor_scale is None
                     else _materialize_host_source(state.act_per_tensor_scale, clone=clone)
                 ),
-                row_widths=(
-                    None
-                    if state.row_widths is None
-                    else _materialize_host_source(state.row_widths, clone=clone)
-                ),
+                row_widths=None if widths is None else _materialize_host_source(widths, clone=clone),
             )
 
     @staticmethod
@@ -306,9 +327,9 @@ class TrellisAdapter(ConvRotInt8SourceAdapter):
             src.block_scales,
             src.scale,
         )
-        validated_widths = _ensure_validated_row_widths(src)
-        if validated_widths is not None:
-            host_tensors = (*host_tensors, validated_widths)
+        widths = _resolved_row_widths(src)
+        if widths is not None:
+            host_tensors = (*host_tensors, widths)
         target = cast(Any, dst.target)
         staged = stage_packed_tensors(
             host_tensors,
@@ -321,7 +342,7 @@ class TrellisAdapter(ConvRotInt8SourceAdapter):
                 src.act_per_tensor_scale,
                 non_blocking=non_blocking,
             )
-        if src.row_widths is None:
+        if widths is None:
             target.copy_from_trellis_(*staged)
         else:
             target.copy_from_trellis_(*staged[:3], row_widths=staged[3])
@@ -336,7 +357,10 @@ class TrellisAdapter(ConvRotInt8SourceAdapter):
 
     @staticmethod
     def cache_bytes(state: _TrellisHost) -> int:
-        return sum(tensor.nbytes for tensor in _trellis_storage_tensors(state))
+        widths = state.row_widths
+        return sum(t.nbytes for t in _trellis_packed_sources(state)) + (
+            0 if widths is None else widths.nbytes
+        )
 
     @staticmethod
     def gpu_target_bytes(state: _TrellisHost) -> int:

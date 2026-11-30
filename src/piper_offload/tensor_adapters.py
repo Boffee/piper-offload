@@ -183,6 +183,12 @@ class TensorAdapter[HostStateT, GpuStateT](Protocol):
         Do not copy, dequantize, reconstruct wrappers, or move data. Composing
         adapters delegate to their local representation.
 
+        One exception: an adapter may replace a small file-backed metadata
+        field that it must validate on the host, such as variable-row trellis
+        ``row_widths``, with an owned validated CPU snapshot. The first
+        enumeration reads it, at most once per host state, and can raise its
+        validation error. Capture and :meth:`cache_bytes` must not enumerate.
+
         Preserve views and empty tensors. Entries may share allocations;
         callers must deduplicate underlying storage when accounting for or
         registering memory. Tuple order has no cross-adapter meaning.

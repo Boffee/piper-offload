@@ -256,6 +256,42 @@ def _project_nvfp4(
     )
 
 
+def _variable_row_widths_cpu(
+    state: StructuredHost[_PiperQuantizedMeta],
+    row_widths: StructuredSlot,
+    *,
+    rows: int,
+    blocks_per_row: int,
+    block_size: int,
+    bitstreams_numel: int,
+) -> torch.Tensor:
+    """Return validated CPU ``row_widths``; a file-backed slot is read once per host state.
+
+    Every shard projected from ``state`` slices the same owned snapshot, so pin
+    leases, staging, and CPU execution of each shard reuse it without rereading.
+    """
+
+    def validated(widths: torch.Tensor) -> torch.Tensor:
+        # Bounds-check every row width for ``block_size``; the returned range is unused.
+        trellis_row_shard_byte_range(
+            widths, blocks_per_row=blocks_per_row, start=0, length=rows, block_size=block_size
+        )
+        total_bytes = int(widths.sum(dtype=torch.int64).item()) * blocks_per_row
+        if total_bytes > bitstreams_numel:
+            raise ValueError(
+                "ConvRot Trellis variable-row bitstreams is shorter than row_widths requires: "
+                f"need {total_bytes} bytes, got {bitstreams_numel}."
+            )
+        return widths
+
+    if isinstance(row_widths, torch.Tensor):
+        return validated(row_widths)
+    source = row_widths
+    return state.snapshots.get_or_read(
+        "row_widths", lambda: validated(source.read_cpu(max_bytes=source.nbytes))
+    )
+
+
 def _project_trellis_variable_row(
     state: StructuredHost[_PiperQuantizedMeta],
     storage_map: Mapping[str, StructuredSlot | None],
@@ -288,21 +324,20 @@ def _project_trellis_variable_row(
         raise NotImplementedError(
             "Variable-row ConvRotTrellisTensor Shard(1) on FileTensor entries is not yet supported."
         )
-    row_widths_cpu = row_widths if isinstance(row_widths, torch.Tensor) else row_widths.read_cpu()
-    bitstreams_numel = _slot_numel(bitstreams)
+    row_widths_cpu = _variable_row_widths_cpu(
+        state,
+        row_widths,
+        rows=global_rows,
+        blocks_per_row=blocks_per_row,
+        block_size=block_size,
+        bitstreams_numel=_slot_numel(bitstreams),
+    )
     byte_range = trellis_row_shard_byte_range(
         row_widths_cpu,
         blocks_per_row=blocks_per_row,
         start=row_offset,
         length=local_rows,
-        block_size=block_size,
     )
-    total_bytes = int(row_widths_cpu.sum(dtype=torch.int64).item()) * blocks_per_row
-    if total_bytes > bitstreams_numel:
-        raise ValueError(
-            "ConvRot Trellis variable-row bitstreams is shorter than row_widths requires: "
-            f"need {total_bytes} bytes, got {bitstreams_numel}."
-        )
     if not col_sharded:
         return _pack_projected_slots(
             state,
@@ -322,11 +357,7 @@ def _project_trellis_variable_row(
                     offsets=(row_offset, 0),
                     local_shape=(local_rows, 1),
                 ),
-                "row_widths": _slice_slot(
-                    row_widths,
-                    offsets=(row_offset,),
-                    local_shape=(local_rows,),
-                ),
+                "row_widths": row_widths_cpu.narrow(0, row_offset, local_rows),
             },
         )
 
