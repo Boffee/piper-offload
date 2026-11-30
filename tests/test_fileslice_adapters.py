@@ -16,10 +16,12 @@ from piper_kernels.weights.convrot.int8 import ConvRotInt8Tensor
 from torch import nn
 
 import piper_offload._pin_stores as pin_stores_module
+import piper_offload.adapter as adapter_module
 import piper_offload.file_tensor as file_tensor_module
 from piper_offload import (
     Adapter,
     AdapterEntry,
+    AdapterSpec,
     CheckpointManifest,
     FileSlice,
     FileTensor,
@@ -1200,3 +1202,80 @@ def test_file_adapter_dtensor_replicate_and_sharded_guard(tmp_path: Path) -> Non
 
     with SequentialExecutor("cuda:0") as ex:
         ex.run(check_rank)
+
+
+def test_adapter_spec_builds_handle_free_entries_reading_only_alpha(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fix = _build_disk_fixture(tmp_path)
+    am = fix.adapter_manifest
+    spec = AdapterSpec(
+        key="file-adapter",
+        factory=lambda: {
+            "base.lora_A.weight": am["l1.a"],
+            "base.lora_B.weight": am["l1.b"],
+            "base.alpha": am["l1.alpha"],
+            "base.delta.weight": am["l1.dense"],
+            "opt.weight": am["opt.dense"],
+            "ram.lora_A.weight": fix.lora2_a.float(),
+            "ram.lora_B.weight": fix.lora2_b.float(),
+        },
+        dtype=torch.bfloat16,
+        scale_parameter_values=True,
+    )
+
+    with _spy_disk_reads(monkeypatch) as (buffered_reads, direct_reads):
+        adapter = spec.build_store()
+
+    assert buffered_reads == [fix.alpha1.nbytes]
+    assert direct_reads == []
+    assert spec.value(adapter) is adapter
+    assert tuple(adapter.targets) == ("base.weight", "ram.weight", "opt.weight")
+    delta = adapter.targets["base.weight"]
+    assert isinstance(delta, ParameterDelta) and delta.lora is not None and delta.dense is not None
+    assert delta.lora.scaling == pytest.approx(float(fix.alpha1) / fix.lora1_a.shape[0])
+    assert delta.lora.a.is_file_backed and delta.lora.b.is_file_backed and delta.dense.is_file_backed
+    ram = adapter.targets["ram.weight"]
+    assert isinstance(ram, ParameterDelta) and ram.lora is not None
+    assert ram.lora.a.compute_dtype is torch.bfloat16 and not ram.lora.a.is_file_backed
+    value = adapter.targets["opt.weight"]
+    assert isinstance(value, ParameterValue)
+    assert value.backing.is_file_backed and value.scale_with_strength
+
+
+def test_from_state_dict_delegates_to_from_entries_validation(monkeypatch: pytest.MonkeyPatch) -> None:
+    a = torch.randn(2, 4)
+    b = torch.randn(3, 2)
+    dense = torch.randn(3, 4)
+    value = torch.randn(5)
+    state = {
+        "x.lora_A.weight": a,
+        "x.lora_B.weight": b,
+        "x.alpha": torch.tensor(4.0),
+        "y.delta.weight": dense,
+        "z.weight": value,
+    }
+    from_state = Adapter.from_state_dict(state, dtype=torch.float16, scale_parameter_values=True)
+    from_entries = Adapter.from_entries(state, dtype=torch.float16, scale_parameter_values=True)
+    assert tuple(from_state.targets) == tuple(from_entries.targets) == ("x.weight", "y.weight", "z.weight")
+    assert from_state.cache_bytes == from_entries.cache_bytes
+    lora = cast(ParameterDelta, from_state.targets["x.weight"]).lora
+    assert lora is not None and lora.scaling == 2.0
+    assert lora.a.compute_dtype is torch.float16
+    assert cast(ParameterValue, from_state.targets["z.weight"]).scale_with_strength
+
+    # Every target, including its in-memory alpha, validates before any target is captured.
+    captured: list[object] = []
+    monkeypatch.setattr(adapter_module, "_capture_target", lambda *args, **kwargs: captured.append(args))
+    valid = {"x.lora_A.weight": a, "x.lora_B.weight": b}
+    for bad_alpha, match in (
+        (torch.tensor(2.0, requires_grad=True), "frozen"),
+        (torch.tensor(True), "real scalar"),
+        (torch.tensor(float("inf")), "finite"),
+    ):
+        with pytest.raises(ValueError, match=match):
+            Adapter.from_state_dict(
+                {**valid, "y.lora_A.weight": a, "y.lora_B.weight": b, "y.alpha": bad_alpha}
+            )
+    assert captured == []

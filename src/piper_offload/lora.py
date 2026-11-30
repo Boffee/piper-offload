@@ -41,7 +41,7 @@ def _validate_factor_entry(
     source: object,
     *,
     dtype: torch.dtype | None,
-) -> tuple[int, ...]:
+) -> _FactorSource:
     """Validate one LoRA A/B entry (plain tensor or :class:`FileTensor`) without disk I/O."""
     if isinstance(source, FileTensor):
         if not source.dtype.is_floating_point:
@@ -53,7 +53,7 @@ def _validate_factor_entry(
                 f"Cannot cast FileTensor {name} from {source.dtype} to {dtype} "
                 "without reading file data."
             )
-        return source.shape
+        return source
     if isinstance(source, torch.Tensor):
         if type(source) is not torch.Tensor:
             raise ValueError(
@@ -69,10 +69,30 @@ def _validate_factor_entry(
             raise ValueError(
                 f"LoRA factors must be floating-point; got {name}.dtype={source.dtype}."
             )
-        return tuple(source.shape)
+        return source
     raise TypeError(
         f"{name} must be a plain torch.Tensor or FileTensor; got {type(source).__name__}."
     )
+
+
+def _validate_factor_pair(
+    a: object,
+    b: object,
+    *,
+    dtype: torch.dtype | None,
+) -> tuple[_FactorSource, _FactorSource]:
+    """Validate one A/B entry pair and its shared rank without disk I/O."""
+    a_source = _validate_factor_entry("LoRA A", a, dtype=dtype)
+    b_source = _validate_factor_entry("LoRA B", b, dtype=dtype)
+    shape_a = tuple(a_source.shape)
+    shape_b = tuple(b_source.shape)
+    if len(shape_a) != 2 or len(shape_b) != 2 or shape_a[0] != shape_b[1]:
+        raise ValueError(
+            f"LoRA factor shape mismatch: A.shape={shape_a}, "
+            f"B.shape={shape_b}. Expected A=(rank, in_dim), "
+            "B=(out_dim, rank) with A.shape[0] == B.shape[1]."
+        )
+    return a_source, b_source
 
 
 def _validate_factor_hosts(a: HostParam, b: HostParam) -> None:
@@ -132,15 +152,20 @@ def _validate_factor_scaling(scaling: float) -> None:
         raise ValueError(f"LoRA scaling must be finite; got {scaling}.")
 
 
-def _capture_factor_tensor(
-    source: torch.Tensor,
+def _capture_plain_entry(
+    source: _FactorSource,
     *,
     dtype: torch.dtype | None,
 ) -> HostParam:
+    """Capture a validated plain tensor or :class:`FileTensor` additive-update entry.
+
+    ``dtype`` casts an in-memory tensor; a ``FileTensor`` is captured
+    handle-free and must already match it.
+    """
+    if isinstance(source, FileTensor):
+        return HostParam.from_entry(source)
     tensor = source if dtype is None or source.dtype is dtype else source.to(dtype=dtype)
-    return HostParam(
-        nn.Parameter(tensor, requires_grad=False),
-    )
+    return HostParam(nn.Parameter(tensor, requires_grad=False))
 
 
 @dataclass(slots=True, frozen=True)
@@ -192,28 +217,15 @@ class LoRAFactor:
             raise ValueError(f"LoRA dtype must be floating-point; got {dtype}.")
         if alpha is not None:
             _validate_factor_scaling(alpha)
-        shape_a = _validate_factor_entry("LoRA A", a, dtype=dtype)
-        shape_b = _validate_factor_entry("LoRA B", b, dtype=dtype)
-        if len(shape_a) != 2 or len(shape_b) != 2 or shape_a[0] != shape_b[1]:
-            raise ValueError(
-                f"LoRA factor shape mismatch: A.shape={shape_a}, "
-                f"B.shape={shape_b}. Expected A=(rank, in_dim), "
-                "B=(out_dim, rank) with A.shape[0] == B.shape[1]."
-            )
-        rank = shape_a[0]
+        a, b = _validate_factor_pair(a, b, dtype=dtype)
+        rank = int(a.shape[0])
         if alpha is not None and rank == 0:
             raise ValueError("A rank-0 LoRA factor has no rank for its alpha to scale.")
-        a_host = (
-            HostParam.from_entry(a)
-            if isinstance(a, FileTensor)
-            else _capture_factor_tensor(a, dtype=dtype)
+        return cls(
+            _capture_plain_entry(a, dtype=dtype),
+            _capture_plain_entry(b, dtype=dtype),
+            1.0 if alpha is None else alpha / rank,
         )
-        b_host = (
-            HostParam.from_entry(b)
-            if isinstance(b, FileTensor)
-            else _capture_factor_tensor(b, dtype=dtype)
-        )
-        return cls(a_host, b_host, 1.0 if alpha is None else alpha / rank)
 
     @classmethod
     def from_tensors(

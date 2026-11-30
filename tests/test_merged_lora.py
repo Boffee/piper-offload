@@ -320,14 +320,14 @@ class TestLoRAConstruction:
         with pytest.raises(ValueError, match="physical values"):
             Adapter.from_state_dict(sd)
 
-    def test_rejects_non_tensor_factor_with_value_error(self) -> None:
+    def test_rejects_non_tensor_factor_with_type_error(self) -> None:
         sd: dict[str, torch.Tensor] = {
             "target.lora_A.weight": torch.randn(1, 3),
             "target.lora_B.weight": torch.randn(2, 1),
         }
         sd["target.lora_A.weight"] = object()  # type: ignore[assignment]
 
-        with pytest.raises(ValueError, match="must be a torch.Tensor"):
+        with pytest.raises(TypeError, match="LoRA A must be a plain torch.Tensor or FileTensor"):
             Adapter.from_state_dict(sd)
 
     def test_rejects_empty_factor_target_name(self) -> None:

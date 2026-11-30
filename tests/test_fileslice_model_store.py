@@ -23,7 +23,10 @@ from piper_offload import (
     EntrySchema,
     FileTensor,
     GgufEntry,
+    ModelCache,
+    ModelSpec,
     ModelStore,
+    ModelStoreSpec,
     OffloadConfig,
     QuantizedEntry,
     TrellisEntry,
@@ -33,6 +36,7 @@ from piper_offload import (
     transfer_,
 )
 from piper_offload.host_buffer import HostBuffer
+from piper_offload.model_store import ModelEntry
 from piper_offload.structured_adapter import _is_canonical_slot
 from piper_offload.tensor_adapters import contiguous_strides
 from piper_offload.trellis_adapter import TrellisAdapter
@@ -1113,3 +1117,85 @@ def test_from_entries_resolves_aliases_before_parameter_capture_mutation() -> No
     cuda_store = ModelStore.from_entries({"c.weight": cuda_param, "d.weight": cuda_param})
     assert cuda_store._entries is not None
     assert cuda_store._entries["c.weight"] is cuda_store._entries["d.weight"]
+
+
+def _write_linear_checkpoint(tmp_path: Path) -> tuple[CheckpointManifest, torch.Tensor, torch.Tensor]:
+    torch.manual_seed(5)
+    weight = torch.randn(4, 8)
+    bias = torch.randn(4)
+    path = tmp_path / "linear.safetensors"
+    _write_safetensors(path, {"weight": weight, "bias": bias})
+    return CheckpointManifest.open(path), weight, bias
+
+
+def _manifest_entries(manifest: CheckpointManifest) -> dict[str, ModelEntry]:
+    return {name: manifest[name] for name in manifest}
+
+
+def test_model_store_spec_builds_from_module_or_entries(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    manifest, weight, _bias = _write_linear_checkpoint(tmp_path)
+
+    entry_spec = ModelStoreSpec(key="entries", factory=lambda: _manifest_entries(manifest))
+    with _spy_disk_reads(monkeypatch) as (buffered_reads, direct_reads):
+        entry_store = entry_spec.build_store()
+    assert buffered_reads == [] and direct_reads == []
+    assert entry_spec.value(entry_store) is entry_store
+    assert entry_store.entry_names == {"weight", "bias"}
+    assert entry_store.cache_bytes == weight.nbytes + _bias.nbytes
+    assert {name: schema.representation for name, schema in entry_store.schema().items()} == {
+        "weight": "tensor",
+        "bias": "tensor",
+    }
+
+    module_spec = ModelStoreSpec(key="module", factory=lambda: nn.Linear(8, 4).requires_grad_(False))
+    assert module_spec.build_store().param_names == {"weight", "bias"}
+
+    bad_spec = ModelStoreSpec(key="bad", factory=lambda: cast(Any, [weight]))
+    with pytest.raises(TypeError, match="requires a mapping"):
+        bad_spec.build_store()
+
+
+def test_model_spec_entries_bind_factory_shell_without_reading_weights(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    manifest, weight, bias = _write_linear_checkpoint(tmp_path)
+    shells: list[nn.Module] = []
+
+    def make_shell() -> nn.Linear:
+        shell = nn.Linear(8, 4, device="meta").eval().requires_grad_(False)
+        shells.append(shell)
+        return shell
+
+    spec = ModelSpec(key="linear", factory=make_shell, entries=lambda: _manifest_entries(manifest))
+    with _spy_disk_reads(monkeypatch) as (buffered_reads, direct_reads):
+        offloader = spec.build_store()
+    assert buffered_reads == [] and direct_reads == []
+    assert len(shells) == 1 and offloader.value is shells[0]
+    assert offloader.param_names == {"weight", "bias"}
+    assert offloader.cache_bytes == weight.nbytes + bias.nbytes
+    _assert_all_meta_params(shells[0])
+
+    cache = ModelCache()
+    x = torch.randn(2, 8)
+    try:
+        with cache.use(spec, device="cpu") as model, torch.inference_mode():
+            torch.testing.assert_close(model(x), F.linear(x, weight, bias), rtol=0, atol=0)
+        assert model is shells[1]
+        _assert_all_meta_params(model)
+    finally:
+        cache.clear()
+
+
+def test_model_spec_entries_rejects_mismatched_shell_before_install(tmp_path: Path) -> None:
+    manifest, _weight, _bias = _write_linear_checkpoint(tmp_path)
+    shell = nn.Linear(4, 8, device="meta").eval().requires_grad_(False)
+    spec = ModelSpec(key="linear", factory=lambda: shell, entries=lambda: _manifest_entries(manifest))
+    with pytest.raises(ValueError, match="layout mismatch"):
+        spec.build_store()
+    assert shell.weight.is_meta and tuple(shell.weight.shape) == (8, 4)
+    # Preflight rejection leaves the shell unowned, so a matching store can still bind it.
+    ModelStore.from_entries({"weight": torch.zeros(8, 4), "bias": torch.zeros(8)}).bind(shell)

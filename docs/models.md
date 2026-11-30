@@ -205,10 +205,30 @@ finally:
 ```
 
 Use `ModelStoreSpec` when caching one reusable `ModelStore` under a `ModelCache`
-or `ResourceCache` byte budget. Because an escaped `ModelOffloader` binding keeps
+or `ResourceCache` byte budget. Its factory returns either a frozen module
+(captured with `ModelStore.from_module()`) or a flat entry mapping (captured
+with `ModelStore.from_entries()`). Because an escaped `ModelOffloader` binding keeps
 host backing alive even if the store is later evicted, keep `with cache.lease(spec)
 as store:` open around the bound shells' use and cleanup when enforcing a cache
 budget.
+
+To cache one checkpoint-backed runtime without a separate store, give
+`ModelSpec` an `entries` factory. Its `factory` then returns the frozen shell,
+and the first use binds `ModelStore.from_entries(entries())` onto it under
+`config` without reading weight payloads:
+
+```python
+from piper_offload import CheckpointManifest, ModelCache, ModelSpec
+
+manifest = CheckpointManifest.open("model.safetensors")
+spec = ModelSpec(
+    key="checkpoint-model",
+    factory=lambda: build_model_on_meta().eval().requires_grad_(False),
+    entries=lambda: {name: manifest[name] for name in manifest},
+)
+with ModelCache().use(spec, device="cuda") as model:
+    ...
+```
 
 One unsharded `ModelStore` can also bind directly onto tensor-parallel `meta`
 shells produced by `torch.distributed.tensor.parallel.parallelize_module` under

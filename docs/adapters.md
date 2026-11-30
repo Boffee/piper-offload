@@ -88,8 +88,8 @@ intrinsic scale. Keeping alpha separate also preserves handle-free `FileTensor`
 and non-resizable factor storage that eager host-side arithmetic would replace.
 
 Within one adapter, a complete value must be the only input for its target.
-`Adapter.from_state_dict()` checks all targets for missing factor pairs and
-conflicting values before capturing tensors.
+Adapter construction checks all targets for missing factor pairs and
+conflicting values, then validates every entry, before capturing tensors.
 
 Unknown targets raise by default. Set `AdapterSpec(allow_partial_targets=True)`
 when one checkpoint intentionally spans separately loaded or optional model
@@ -115,12 +115,14 @@ For activation-scoped adapters and permanent `merge_adapter()`, use one target n
 tied parameter across all active adapters. The update reaches every alias;
 targeting multiple names for that shared parameter raises.
 
-`Adapter.from_state_dict()` and `Adapter.from_entries()` use the same parsing
-and options outside the cache (`from_entries()` validates pairings, shapes, and
-`.alpha` bounds upfront and reads only small `.alpha` scalars up to 16 bytes
-while keeping factors, deltas, and values disk-backed; `dtype=` requires an
-exact match on `FileTensor` inputs and structured values rather than reading or
-decoding to cast). For parameter names that themselves end in reserved suffixes, construct
+Outside the cache, construct adapters with `Adapter.from_entries()`;
+`Adapter.from_state_dict()` is the same constructor for in-memory state dicts,
+and `AdapterSpec` factories may return either. Validation of pairings, shapes,
+and `.alpha` bounds happens upfront; construction reads only small `.alpha`
+scalars up to 16 bytes and keeps factors, deltas, and values disk-backed.
+`dtype=` casts in-memory tensors but requires an exact match on `FileTensor`
+inputs and structured values rather than reading or decoding to cast. For
+parameter names that themselves end in reserved suffixes, construct
 `Adapter(targets=...)` with explicit `ParameterDelta` or `ParameterValue`
 objects (`LoRAFactor.from_entries()`, `ParameterDelta.from_entries()`,
 `ParameterValue.from_entry()`). Their contracts live in

@@ -7,6 +7,13 @@ All notable changes to Piper Offload are documented here. Versions follow the po
 
 ### Added
 
+- Added entry-backed resource specs: `ModelSpec(entries=...)` binds
+  `ModelStore.from_entries(entries())` onto the shell returned by `factory`
+  under `config`, so a `ModelCache` can cache a `CheckpointManifest`-backed
+  runtime without a custom spec or reading weight payloads at build.
+  `ModelStoreSpec` factories may return a flat entry mapping as well as a
+  module, and `AdapterSpec` factories may return `AdapterEntry` mappings
+  (built with `Adapter.from_entries()`). Existing specs are unchanged.
 - Added handle-free store and adapter ingestion (`ModelStore.from_entries()`,
   `ModelStore.entry_names`, `ModelStore.schema()`, `EntrySchema`,
   `Adapter.from_entries()`, `AdapterEntry`, `LoRAFactor.from_entries()`,
@@ -276,6 +283,14 @@ All notable changes to Piper Offload are documented here. Versions follow the po
   `DenseMergeValidationTensorAdapter.validate_dense_merge` to target-only
   `(target, *, rounding_seed=None) -> None` preflight signatures (removing
   redundant factor staging during validation).
+- Breaking: `Adapter.from_state_dict()` is now the same constructor as
+  `Adapter.from_entries()`. It validates every target before capturing any,
+  applies the entry checks to in-memory `.alpha` scalars (rejecting
+  gradient-tracking, tensor-subclass, and boolean alphas, and raising
+  `ValueError` for meta, complex, and non-finite ones), accepts the same
+  handle-free entries, and raises `TypeError` instead of `ValueError` for
+  factor, delta, or value inputs of an unsupported type.
+  `ModelEntry` and `AdapterEntry` are now the same type alias.
 
 ### Fixed
 
