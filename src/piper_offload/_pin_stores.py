@@ -1,4 +1,4 @@
-"""Internal in-place and file-slab stores backing :class:`~piper_offload.pin_manager.PinManager`."""
+"""Internal Tier 2a/2b file-slab store backing :class:`~piper_offload.pin_manager.PinManager`."""
 
 from __future__ import annotations
 
@@ -6,26 +6,22 @@ import contextlib
 import io
 import logging
 import mmap
-import threading
 from collections import deque
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from enum import Enum
-from typing import Literal
 
 import torch
 
 from . import _transfer_priority as transfer_priority
 from . import file_tensor as _file_tensor
 from ._direct_io import DirectFileReader, DirectReadRequest
-from ._host_region import _retain_storage
-from ._host_registration import HostRegistrationBackend, HostRegistrationRefusedError
+from ._host_registration import HostRegistrationBackend
 from .file_tensor import FileRef, FileSlice, FileTensor
 from .host_arena import ArenaAllocation, HostSlabArena
 
 type HostSource = torch.Tensor | FileTensor
 type FileKey = tuple[FileRef, int, int]
-type EntryKey = int | FileKey
 
 logger = logging.getLogger(__name__)
 
@@ -111,27 +107,6 @@ class Tier(Enum):
 
 
 @dataclass(eq=False)
-class _InPlaceEntry:
-    """In-place CUDA/HIP host registration for a non-file CPU storage."""
-
-    pointer: int
-    size: int
-    charged_bytes: int
-    storage: torch.UntypedStorage
-    leases: int = 0
-    pin_leases: int = 0
-    drop_on_idle: bool = False
-
-    @property
-    def key(self) -> int:
-        return self.pointer
-
-    @property
-    def registered(self) -> int:
-        return self.pointer
-
-
-@dataclass(eq=False)
 class _FileEntry:
     """Cached checkpoint span in either Tier 2a (pinned) or Tier 2b (private pageable)."""
 
@@ -158,88 +133,8 @@ class _PreparedFileCopy:
     size: int
     source: FileSlice
     alloc: ArenaAllocation
-    tensors: list[HostSource]
+    tensors: list[FileTensor]
     error: str | None = None
-
-
-class _InPlacePool:
-    """Registry and CUDA/HIP registration operations for non-file host storages."""
-
-    def __init__(self, lock: threading.Lock) -> None:
-        self._lock = lock
-        self.entries: dict[int, _InPlaceEntry] = {}
-        self.pinned_bytes = 0
-        self.registration_failures = 0
-        self.unregistration_failures = 0
-
-    def validate_size(self, pointer: int, size: int) -> None:
-        entry = self.entries.get(pointer)
-        if entry is not None and entry.size != size:
-            raise ValueError("Overlapping host storage ranges must use views of one storage")
-
-    def register_with_retry(
-        self,
-        backend: HostRegistrationBackend,
-        pointer: int,
-        size: int,
-        *,
-        on_capacity_retry: Callable[[int], bool],
-    ) -> Literal["ok", "refused", "capacity"]:
-        target = max(mmap.PAGESIZE, _page_rounded(size))
-        while True:
-            try:
-                registered = backend.register(pointer, size)
-            except HostRegistrationRefusedError:
-                with self._lock:
-                    self.registration_failures += 1
-                return "refused"
-            except Exception:
-                with self._lock:
-                    self.registration_failures += 1
-                raise
-            if registered:
-                return "ok"
-            with self._lock:
-                self.registration_failures += 1
-            if not on_capacity_retry(target):
-                return "capacity"
-
-    def commit_entry_locked(
-        self, pointer: int, size: int, storage: torch.UntypedStorage
-    ) -> _InPlaceEntry:
-        charged = _page_rounded(size)
-        entry = _InPlaceEntry(
-            pointer=pointer,
-            size=size,
-            charged_bytes=charged,
-            storage=storage,
-        )
-        self.entries[pointer] = entry
-        self.pinned_bytes += charged
-        return entry
-
-    def detach_locked(self, entry: _InPlaceEntry) -> bool:
-        if self.entries.get(entry.pointer) is not entry:
-            return False
-        del self.entries[entry.pointer]
-        self.pinned_bytes -= entry.charged_bytes
-        return True
-
-    def unregister_detached(
-        self, backend: HostRegistrationBackend, entry: _InPlaceEntry
-    ) -> bool:
-        try:
-            backend.unregister(entry.pointer)
-        except Exception as error:
-            with self._lock:
-                self.unregistration_failures += 1
-            _retain_storage(entry.storage)
-            logger.warning(
-                "Host unregistration failed; retaining storage without further retries: %s",
-                str(error),
-            )
-            return False
-        return True
 
 
 class _FileCache:

@@ -157,6 +157,13 @@ All notable changes to Piper Offload are documented here. Versions follow the po
 
 ### Changed
 
+- Breaking: Removed in-place host-pointer registration from `PinManager`. `PinManager`'s Tier 2a/2b slab arenas now pin and cache
+  `FileTensor` checkpoint spans exclusively, while plain CPU `torch.Tensor`
+  inputs remain pageable on `PinLease` (`registered_bytes == 0`) and stream to
+  CUDA through the sticky `PinnedBounceRing` via `transfer_()`. Callers that
+  want Tier 2a pinned host caching across repeated transfers should load
+  checkpoints via `CheckpointManifest.open()` and `ModelStore.from_entries()` /
+  `Adapter.from_entries()`.
 - Breaking: Removed `MappedCheckpoint`, `TensorSlice`, `file_slice()`, the
   internal `_mapped_file` provenance registry, and legacy `io.BufferedReader`
   backing on `FileSlice` and `DirectFileReader`. `FileSlice` now requires a
@@ -176,28 +183,24 @@ All notable changes to Piper Offload are documented here. Versions follow the po
   `PinManager(..., max_private_bytes=...)` (`PinManager.max_private_bytes` and
   `PinStats.max_private_bytes` / `PinStats.private_copy_bytes`), sticky
   fixed-geometry bounce-ring staging inside `PinManager.transfer()` /
-  `transfer_()` for overflow, uncached checkpoint, and pageable CUDA transfers
-  (`PinStats.bounce_bytes`, tracked separately from `max_pinned_bytes` /
-  `PinStats.pinned_bytes`, disabled when `bounce_slots == 0` or
-  `max_pinned_bytes == 0`, and detached/closed off-lock on `clear()` or
-  `max_pinned_bytes = 0`), configurable via `PinManager(..., slab_bytes=...,
-  bounce_slots=..., bounce_slot_bytes=..., min_bounce_bytes=...)`, and pure-LRU
-  entry lifetimes paired with explicit `PinManager.forget(tensors)` invalidation
-  (and `PinManager` GC finalizer cleanup for non-global instances). In-place
-  registrations charge whole OS pages rounded up per storage, reject exact
-  same-pointer size mismatches (distinct overlapping raw storages are
-  unsupported), and detach/retain failed unregistrations safely in process
-  memory without retry loops (matching Tier 2a slabs and `PinnedBounceRing`).
-  Callers that free or reuse custom in-place host buffers independently of
-  `clear()` must likewise call `host_pin_manager.forget(tensors)`.
-  Default budgets changed from 50% physical RAM to 70% pinned / 10% private
-  overflow on Linux (bounded by cgroups) and 45% pinned / 30% private overflow
-  on Windows. Migrate callers from `max_offered_bytes` to `max_private_bytes`
-  (pass `0` to disable overflow retention or `None` for an unbounded overflow
-  pool), read `stats.private_copy_bytes` and `stats.bounce_bytes` instead of
-  `stats.offered_bytes`, pass `bounce_slots=0` to disable bounce staging
-  without disabling `max_pinned_bytes`, and call `forget(tensors)` before
-  freeing custom in-place host buffers.
+  `transfer_()` for overflow, uncached checkpoint, and pageable CPU CUDA
+  transfers (`PinStats.bounce_bytes`, tracked separately from
+  `max_pinned_bytes` / `PinStats.pinned_bytes`, disabled when
+  `bounce_slots == 0` or `max_pinned_bytes == 0`, and detached/closed off-lock
+  on `clear()` or `max_pinned_bytes = 0`), configurable via `PinManager(...,
+  slab_bytes=..., bounce_slots=..., bounce_slot_bytes=...,
+  min_bounce_bytes=...)`, and pure-LRU entry lifetimes paired with explicit
+  `PinManager.forget(tensors)` invalidation (and `PinManager` GC finalizer
+  cleanup for non-global instances). Failed slab or bounce-ring unregistrations
+  detach and retain their backing mappings safely in process memory without
+  retry loops. Default budgets changed from 50% physical RAM to 70% pinned /
+  10% private overflow on Linux (bounded by cgroups) and 45% pinned / 30%
+  private overflow on Windows. Migrate callers from `max_offered_bytes` to
+  `max_private_bytes` (pass `0` to disable overflow retention or `None` for an
+  unbounded overflow pool), read `stats.private_copy_bytes` and
+  `stats.bounce_bytes` instead of `stats.offered_bytes`, and pass
+  `bounce_slots=0` to disable bounce staging without disabling
+  `max_pinned_bytes`.
 - Decoupled `piper_relay` and `piper_parallel` host staging and shared
   collective buffers from `host_pin_manager` (`PinManager`): those buffers now
   register directly with CUDA/HIP on first accelerator use outside

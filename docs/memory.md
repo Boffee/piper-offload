@@ -8,7 +8,7 @@ decisions controlled by independent budgets.
 | What is retained | Control | What it accounts for |
 |---|---|---|
 | Models and adapters | [Cache budget and eviction](models.md#releasing-and-inspecting-resources) | Logical backing bytes in cached stores |
-| Tier 2a pinned memory & CUDA/HIP registrations | `host_pin_manager.max_pinned_bytes` | In-place registered OS pages (page-rounded per storage) and Tier 2a pinned checkpoint slabs (with sticky `PinnedBounceRing` reported separately in `stats.bounce_bytes`) |
+| Tier 2a pinned memory & CUDA/HIP registrations | `host_pin_manager.max_pinned_bytes` | Tier 2a pinned checkpoint slabs (with sticky `PinnedBounceRing` reported separately in `stats.bounce_bytes`) |
 | Tier 2b private overflow memory | `host_pin_manager.max_private_bytes` | Tier 2b private pageable overflow slabs holding evicted checkpoint copies |
 
 These are not limits on total process RSS. Total managed Tier 2a + Tier 2b
@@ -77,33 +77,32 @@ print(host_pin_manager.stats)
 
 | Measurement | Meaning |
 |---|---|
-| `pinned_bytes` | In-place registered OS pages (page-rounded) + `copy_bytes` |
+| `pinned_bytes` | Reserved Tier 2a pinned slab arena bytes (equals `copy_bytes`) |
 | `copy_bytes` | Reserved Tier 2a pinned slab arena bytes for checkpoint copies |
 | `bounce_bytes` | Reserved sticky `PinnedBounceRing` bytes for pipelined CUDA transfers (tracked separately from `max_pinned_bytes`) |
 | `private_copy_bytes` | Reserved Tier 2b private pageable slab arena bytes |
 | `max_pinned_bytes` / `max_private_bytes` | Configured Tier 2a pin ceiling / independent Tier 2b private ceiling |
-| `registrations` / `idle_registrations` | Current pinned registrations / those available for eviction |
+| `registrations` / `idle_registrations` | Current pinned Tier 2a entries / those available for eviction |
 | `active_leases` | Open pin leases, including pageable and Tier 2b leases |
 | `registration_failures` / `unregistration_failures` | Runtime registration and cleanup failure counts |
 
 These statistics describe `host_pin_manager` arenas and registrations, not
 total RSS or OS file-cache residency.
 
-When a lease closes, its registrations stay in an idle LRU for reuse, and
+When a lease closes, its Tier 2a entries stay in an idle LRU for reuse, and
 Tier 2a slabs remain pre-pinned across evictions and refills to avoid repeated
 `cudaHostRegister` / `cudaHostUnregister` calls. Entries stay cached in the LRU
 until evicted by budget pressure, invalidated explicitly with
 `host_pin_manager.forget(tensors)` or `clear()`, or released when a non-global
 `PinManager` instance is garbage-collected.
 
-`host_pin_manager.clear()` unregisters idle in-place registrations, releases all
-idle Tier 2a and Tier 2b copies, trims empty slabs, and closes the bounce ring,
-while keeping active leases valid. `host_pin_manager.forget(tensors)` releases
-idle entries for specific tensors or `FileTensor` descriptors immediately and
-marks active entries to drop once their remaining leases close. Any bytes
-remaining in `stats` after `clear()` belong to active leases; failed
-unregistrations detach from budget accounting and retain their storage or mapping
-safely in process memory without retries.
+`host_pin_manager.clear()` releases all idle Tier 2a and Tier 2b copies, trims
+empty slabs, and closes the bounce ring, while keeping active leases valid.
+`host_pin_manager.forget(tensors)` releases idle cached entries for specific
+`FileTensor` descriptors immediately and marks active entries to drop once
+their remaining leases close. Any bytes remaining in `stats` after `clear()`
+belong to active leases; failed unregistrations detach from budget accounting
+and retain their backing mapping safely in process memory without retries.
 
 ## Preserve checkpoint backing
 
@@ -181,8 +180,10 @@ files stay untouched, and reads reuse a bounded streaming handle cache (up to
    uncached `FileSlice -> CUDA` transfer reads straight from disk through the
    bounce ring to the GPU without leaving extra bytes in host RAM.
 
-Storage without file provenance registers in place so non-file CPU tensors
-preserve in-place semantics. (`piper_relay` and `piper_parallel` staging and
+Plain CPU `torch.Tensor` inputs are never pinned in place by `host_pin_manager`;
+they stay pageable on leases (`registered_bytes == 0`) and stream to CUDA
+through the sticky `PinnedBounceRing` when eligible (falling back to PyTorch's
+pageable copy otherwise). (`piper_relay` and `piper_parallel` staging and
 shared host buffers register directly with CUDA/HIP on first accelerator use
 outside `host_pin_manager` budgets and unregister on teardown or slot discard,
 falling back to synchronous pageable copies if registration is unavailable or
@@ -191,18 +192,19 @@ refused.)
 ## Custom transfers
 
 Custom asynchronous transfers need a lease that lasts until their host reads
-finish. Use `transfer_()` so Tier 2a, Tier 2b, and uncached `FileSlice`
-sources use the optimal data path:
+finish. Use `transfer_()` so Tier 2a, Tier 2b, uncached `FileTensor`, and
+pageable CPU sources use the optimal data path:
 
 ```python
 import torch
-from piper_offload import host_pin_manager, transfer_
+from piper_offload import CheckpointManifest, host_pin_manager, transfer_
 
-source = torch.randn(1024, 1024)
-target = torch.empty_like(source, device="cuda")
+manifest = CheckpointManifest.open("model.safetensors")
+source = manifest["weight"]
+target = torch.empty(source.shape, dtype=source.dtype, device="cuda")
 stream = torch.cuda.Stream()
 
-# Request pinning for storage you will transfer repeatedly.
+# Request Tier 2a pinning for FileTensor spans you will transfer repeatedly.
 with host_pin_manager.acquire([source]) as lease:
     with torch.cuda.stream(stream):
         transfer_(target, source, non_blocking=True)
@@ -212,13 +214,13 @@ with host_pin_manager.acquire([source]) as lease:
 
 The lease's `registered_bytes` and `pageable_bytes` count unique requested
 storage bytes without page rounding. Use `pin=False` for one-time transfers;
-it holds existing registrations or Tier 2b copies, requests no new registrations,
-and lets `transfer_()` stream uncached checkpoints through the bounce ring when
-enabled. The manager does not synchronize GPU streams during asynchronous
-transfers, so retaining and closing the lease at the right time is the caller's
-job. `transfer_()` rejects asynchronous reads of registered storage without a
-lease, while synchronous (`non_blocking=False`) transfers complete before
-returning.
+it holds existing Tier 2a registrations or Tier 2b copies, requests no new
+registrations, and lets `transfer_()` stream uncached checkpoints and plain CPU
+tensors through the bounce ring when enabled. The manager does not synchronize
+GPU streams during asynchronous transfers, so retaining and closing the lease
+at the right time is the caller's job. `transfer_()` rejects asynchronous reads
+of pinned Tier 2a storage without a lease, while synchronous
+(`non_blocking=False`) transfers complete before returning.
 
 For captured model backing, pass the sources returned by
 `HostParam.storage_tensors()` and `HostBuffer.storage_tensors()`. Enumeration
@@ -231,31 +233,26 @@ counting them.
 
 ### Registration and failure behavior
 
-In-place registrations cover whole storages and charge whole OS pages rounded
-up per storage (`HostSlabArena` Tier 2a/2b spans are likewise page-aligned).
-Views share their storage's registration. Use views of one storage for aliases:
-distinct overlapping raw storages are unsupported, and exact same-pointer
-size mismatches are rejected. Do not resize storage, free or reuse in-place
-buffers without calling `host_pin_manager.forget(tensors)`, or register or
-unregister storage independently while the manager caches it.
+`HostSlabArena` Tier 2a and Tier 2b spans are page-aligned and keyed by
+`(FileRef, offset, length)`. Multiple `FileTensor` views over the same byte
+range share one cached copy. Plain CPU `torch.Tensor` inputs are accounted in
+`lease.pageable_bytes` without calling `cudaHostRegister` on caller pointers.
 
-A storage left pageable stays pageable until all its active leases close, even
-if capacity becomes available. Calling `host_pin_manager.forget(tensors)` drops
-entries for those tensors and releases them as soon as remaining leases close
-(cached checkpoint entries keep only `FileSlice` / `FileTensor` provenance and
-are reclaimed by LRU or `clear()`). Using `vram_budget_bytes=0` frees each
-offloaded unit's GPU target slot on unit exit without closing the session's host
-pin lease; host pin leases close when the model deactivates.
+A `FileTensor` left pageable stays pageable until all its active leases close,
+even if capacity becomes available. Calling `host_pin_manager.forget(tensors)`
+drops cached entries for those `FileTensor`s and releases them as soon as
+remaining leases close. Using `vram_budget_bytes=0` frees each offloaded unit's
+GPU target slot on unit exit without closing the session's host pin lease; host
+pin leases close when the model deactivates.
 
-A runtime capacity failure evicts unrelated idle registrations and retries the
-current registration. If capacity remains unavailable, the rest of that
-acquisition stays pageable. An invalid-value refusal
-affects only that range; later requests still run. Allocation or Direct I/O read
-failures also leave affected storage pageable. Unexpected runtime errors,
-including foreign registrations, propagate as `HostRegistrationError`; errors
-from prior GPU work are not hidden. Failed unregistration of an in-place range,
-Tier 2a slab, `PinnedBounceRing`, or relay/parallel staging buffer detaches the
-entry or mapping from active ownership and retains the storage or backing mapping
-safely in process memory without further retries.
+A runtime capacity failure evicts unrelated idle Tier 2a entries and retries the
+current allocation. If capacity remains unavailable, the rest of that
+acquisition stays pageable. An invalid-value refusal affects only that slab
+attempt; later requests still run. Allocation or Direct I/O read failures also
+leave affected `FileTensor`s pageable. Unexpected runtime errors propagate as
+`HostRegistrationError`; errors from prior GPU work are not hidden. Failed
+unregistration of a Tier 2a slab, `PinnedBounceRing`, or relay/parallel staging
+buffer detaches the mapping from active ownership and retains the backing
+mapping safely in process memory without further retries.
 
 [Back to the README](../README.md)

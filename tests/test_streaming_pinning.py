@@ -24,6 +24,7 @@ from piper_offload import (
     merge_adapter,
     ParameterValue,
     PinManager,
+    QuantizedEntry,
     ScaledLoRAFactor,
 )
 from piper_offload._host_registration import RuntimeHostRegistration
@@ -68,14 +69,42 @@ def pins(monkeypatch: pytest.MonkeyPatch):
     assert manager.stats.pinned_bytes == 0
 
 
+def _make_file_offloader(
+    tmp_path: Path,
+    model: _BlockModel,
+    *,
+    name: str = "blocks.safetensors",
+    block_compile: BlockCompileConfig | None = None,
+) -> tuple[ModelOffloader, _BlockModel]:
+    ckpt_path = tmp_path / name
+    _write_safetensors(ckpt_path, {k: v.detach().cpu() for k, v in model.state_dict().items()})
+    manifest = CheckpointManifest.open(ckpt_path)
+    store = ModelStore.from_entries({k: manifest[k] for k in manifest})
+    shell = _BlockModel(
+        num_blocks=len(model.blocks),
+        width=model.blocks[0].proj.in_features,
+    ).to("meta").requires_grad_(False)
+    offloader = store.bind(
+        shell,
+        config=OffloadConfig(
+            offload_paths=("blocks",),
+            block_compile=block_compile,
+        ),
+    )
+    return offloader, shell
+
+
 @CUDA
 @pytest.mark.parametrize("compiled", [False, True], ids=["eager", "compiled"])
-def test_reactivation_reuses_pins_and_preserves_results(compiled: bool, pins) -> None:
+def test_reactivation_reuses_pins_and_preserves_results(
+    tmp_path: Path, compiled: bool, pins
+) -> None:
     manager, backend = pins
     model = _BlockModel(num_blocks=3, width=64)
     value = torch.randn(2, 64)
     expected = model(value)
-    offloader = _make_offloader(
+    offloader, shell = _make_file_offloader(
+        tmp_path,
         model,
         block_compile=BlockCompileConfig(fullgraph=True) if compiled else None,
     )
@@ -83,9 +112,10 @@ def test_reactivation_reuses_pins_and_preserves_results(compiled: bool, pins) ->
         for _ in range(2):
             with activated_model(offloader, "cuda"), torch.inference_mode():
                 assert manager.stats.active_leases == 1
+                assert manager.stats.registrations == 3
                 assert manager.stats.idle_registrations == 0
-                assert len(backend.registrations) == 3
-                actual = model(value.cuda()).cpu()
+                assert len(backend.registrations) == 1
+                actual = shell(value.cuda()).cpu()
             assert manager.stats.active_leases == 0
             assert manager.stats.idle_registrations == 3
             assert not backend.unregistrations
@@ -97,9 +127,9 @@ def test_reactivation_reuses_pins_and_preserves_results(compiled: bool, pins) ->
 
 
 @CUDA
-def test_working_set_release_also_returns_pins_to_idle_lru(pins) -> None:
+def test_working_set_release_also_returns_pins_to_idle_lru(tmp_path: Path, pins) -> None:
     manager, backend = pins
-    offloader = _make_offloader(_BlockModel())
+    offloader, _shell = _make_file_offloader(tmp_path, _BlockModel())
     engine = residency_engine(offloader)
     with activated_model(offloader, "cuda"):
         engine.release()
@@ -113,48 +143,69 @@ def test_working_set_release_also_returns_pins_to_idle_lru(pins) -> None:
         assert not backend.unregistrations
 
 
+def _page_rounded(nbytes: int) -> int:
+    return -(-nbytes // mmap.PAGESIZE) * mmap.PAGESIZE
+
+
 @CUDA
-@pytest.mark.parametrize("budget", [0, 5 * mmap.PAGESIZE])
-def test_budget_fallback_keeps_streamed_results_correct(budget: int, pins) -> None:
-    manager, backend = pins
-    manager.max_pinned_bytes = budget
+@pytest.mark.parametrize("pin_blocks", [0, 2])
+def test_budget_fallback_keeps_streamed_results_correct(
+    tmp_path: Path, pin_blocks: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
     model = _BlockModel(num_blocks=3, width=64)
+    block_bytes = _page_rounded(model.blocks[0].proj.weight.nbytes)
+    budget = pin_blocks * block_bytes
+    backend = RecordingBackend()
+    manager = PinManager(budget, max_private_bytes=0, slab_bytes=block_bytes, backend=backend)
+    monkeypatch.setattr(pin_module, "host_pin_manager", manager)
+    monkeypatch.setattr(merge_module, "host_pin_manager", manager)
     value = torch.randn(2, 64)
     expected = model(value)
-    offloader = _make_offloader(model)
-    with activated_model(offloader, "cuda"), torch.inference_mode():
-        lease = residency_engine(offloader)._pin_lease
-        assert lease is not None
-        assert lease.pageable_bytes > 0
-        assert (lease.registered_bytes > 0) == (budget > 0)
-        assert manager.stats.pinned_bytes <= budget
-        actual = model(value.cuda()).cpu()
-    torch.testing.assert_close(actual, expected)
-    if budget == 0:
-        assert not backend.registrations
+    offloader, shell = _make_file_offloader(tmp_path, model)
+    try:
+        with activated_model(offloader, "cuda"), torch.inference_mode():
+            lease = residency_engine(offloader)._pin_lease
+            assert lease is not None
+            assert lease.pageable_bytes > 0
+            assert (lease.registered_bytes > 0) == (budget > 0)
+            assert manager.stats.pinned_bytes <= budget
+            actual = shell(value.cuda()).cpu()
+        torch.testing.assert_close(actual, expected)
+        if budget == 0:
+            assert not backend.registrations
+    finally:
+        manager.clear()
 
 
 @CUDA
-def test_another_component_evicts_only_released_registrations(pins) -> None:
-    manager, backend = pins
-    first = _make_offloader(_BlockModel(num_blocks=2, width=64))
-    second = _make_offloader(_BlockModel(num_blocks=2, width=64))
+def test_another_component_evicts_only_released_registrations(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    first_model = _BlockModel(num_blocks=2, width=64)
+    slab = 2 * _page_rounded(first_model.blocks[0].proj.weight.nbytes)
+    backend = RecordingBackend()
+    manager = PinManager(slab, max_private_bytes=0, slab_bytes=slab, backend=backend)
+    monkeypatch.setattr(pin_module, "host_pin_manager", manager)
+    monkeypatch.setattr(merge_module, "host_pin_manager", manager)
+    first, _ = _make_file_offloader(tmp_path, first_model, name="first.safetensors")
+    second, _ = _make_file_offloader(tmp_path, _BlockModel(num_blocks=2, width=64), name="second.safetensors")
     try:
         first.activate("cuda")
-        manager.max_pinned_bytes = manager.stats.pinned_bytes
+        assert manager.stats.registrations == 2
         second.activate("cuda")
         assert not backend.unregistrations
         lease = residency_engine(second)._pin_lease
-        assert lease is not None and lease.pageable_bytes > 0
+        assert lease is not None and lease.pageable_bytes > 0 and lease.registered_bytes == 0
         second.deactivate()
         first.deactivate()
         second.activate("cuda")
-        assert backend.unregistrations
         lease = residency_engine(second)._pin_lease
-        assert lease is not None and lease.registered_bytes > 0
+        assert lease is not None and lease.registered_bytes > 0 and lease.pageable_bytes == 0
+        assert manager.stats.registrations == 2
     finally:
         second.deactivate()
         first.deactivate()
+        manager.clear()
 
 
 @pytest.mark.parametrize(
@@ -251,11 +302,29 @@ def test_transfer_sources_include_parameter_transform_backing() -> None:
 
 @CUDA
 @pytest.mark.parametrize("kind", _QUANT_KINDS)
-def test_quantized_replacements_pin_payload_and_metadata_without_conversion(kind: str, pins) -> None:
+def test_quantized_replacements_pin_payload_and_metadata_without_conversion(
+    tmp_path: Path, kind: str, pins
+) -> None:
     manager, backend = pins
     source = _make_quantized(kind)
     expected = _to_dense(source).cpu()
-    backing = ParameterValue.from_tensor(source).backing
+    mem_backing = ParameterValue.from_tensor(source).backing
+    host_state = mem_backing.host_state
+    raw_tensors = {
+        name: slot
+        for name, slot in zip(host_state.meta.storage_names, host_state.storage, strict=True)
+        if isinstance(slot, torch.Tensor)
+    }
+    ckpt_path = tmp_path / f"{kind}.safetensors"
+    _write_safetensors(ckpt_path, raw_tensors)
+    manifest = CheckpointManifest.open(ckpt_path)
+    q_entry = QuantizedEntry(
+        host_state.meta.wrapper_type,
+        storage={name: manifest[name] for name in raw_tensors},
+        metadata=dict(host_state.meta.metadata),
+    )
+    backing = ParameterValue.from_entry(q_entry).backing
+
     class _Unit(nn.Module):
         def __init__(self) -> None:
             super().__init__()
@@ -275,12 +344,11 @@ def test_quantized_replacements_pin_payload_and_metadata_without_conversion(kind
     offloader = _make_offloader(model)
     engine = residency_engine(offloader)
     tensors = backing.storage_tensors()
-    pointers = {tensor.untyped_storage().data_ptr() for tensor in tensors if tensor.numel()}
+    non_empty_file_tensors = [t for t in tensors if t.nbytes > 0]
     seen: list[tuple[torch.Tensor, type, torch.Tensor]] = []
 
     def inspect_hook(_mod: nn.Module, _args: tuple[object, ...], _out: object) -> None:
         rep = param_representation(block.weight)
-        adapter = select_adapter(rep)
         seen.append((_to_dense(rep).cpu(), type(select_adapter(rep)), block.buffer.cpu()))
 
     handle = block.register_forward_hook(inspect_hook)
@@ -289,9 +357,8 @@ def test_quantized_replacements_pin_payload_and_metadata_without_conversion(kind
             torch.device("cuda"),
             unit_overrides=[{"weight": ParameterOverride(source=backing)}],
         )
-        assert pointers <= {pointer for pointer, _size in backend.registrations}
-        assert manager.stats.registrations == len(pointers) + 1  # tied buffer shares one registration
-        assert all(tensor.is_pinned() for tensor in tensors if tensor.numel())
+        assert manager.stats.registrations == len(non_empty_file_tensors)
+        assert len(backend.registrations) == 1
         with torch.inference_mode():
             block(torch.empty(1, device="cuda"))
         actual, adapter_type, buf = seen[0]
@@ -302,15 +369,17 @@ def test_quantized_replacements_pin_payload_and_metadata_without_conversion(kind
         handle.remove()
         engine.deactivate()
     assert block.weight.is_meta
-    assert pointers == {tensor.untyped_storage().data_ptr() for tensor in tensors if tensor.numel()}
     assert not backend.unregistrations
 
 
 @CUDA
 @pytest.mark.parametrize("compiled", [False, True], ids=["eager", "compiled"])
-def test_partial_activation_failure_releases_host_lease(compiled: bool, pins, monkeypatch) -> None:
+def test_partial_activation_failure_releases_host_lease(
+    tmp_path: Path, compiled: bool, pins, monkeypatch
+) -> None:
     manager, backend = pins
-    offloader = _make_offloader(
+    offloader, _shell = _make_file_offloader(
+        tmp_path,
         _BlockModel(),
         block_compile=BlockCompileConfig(fullgraph=True) if compiled else None,
     )
@@ -381,10 +450,10 @@ def test_failed_runtime_quiescence_does_not_release_host_lease(
 
 
 @CUDA
-def test_prefetch_update_failure_waits_before_releasing_pins(pins) -> None:
+def test_prefetch_update_failure_waits_before_releasing_pins(tmp_path: Path, pins) -> None:
     manager, backend = pins
     model = _BlockModel()
-    offloader = _make_offloader(model)
+    offloader, shell = _make_file_offloader(tmp_path, model, name="prefetch_fail.safetensors")
     engine = residency_engine(offloader)
 
     def fail_update(_parameter):
@@ -400,15 +469,19 @@ def test_prefetch_update_failure_waits_before_releasing_pins(pins) -> None:
     stream = engine._copy_stream
     assert stream is not None
     try:
+        assert manager.stats.pinned_bytes > 0
+        assert len(backend.registrations) == 1
         with torch.inference_mode():
-            model.blocks[0](torch.randn(2, 8, device="cuda"))
+            shell.blocks[0](torch.randn(2, 8, device="cuda"))
         manager.max_pinned_bytes = 0
         assert not backend.unregistrations
+        assert manager.stats.pinned_bytes > 0
         with pytest.raises(RuntimeError, match="injected update failure"):
             engine.deactivate()
         assert stream.query()
         assert manager.stats.active_leases == 0
         assert manager.stats.pinned_bytes == 0
+        assert len(backend.unregistrations) == 1
     finally:
         engine.deactivate()
 
@@ -421,24 +494,43 @@ def _resident_engine(model: nn.Module, mode: str):
     )
 
 
+def _resident_file_engine(tmp_path: Path, model: _BlockModel, mode: str):
+    ckpt_path = tmp_path / f"resident_{mode}.safetensors"
+    _write_safetensors(ckpt_path, {k: v.detach().cpu() for k, v in model.state_dict().items()})
+    manifest = CheckpointManifest.open(ckpt_path)
+    store = ModelStore.from_entries({k: manifest[k] for k in manifest})
+    shell = _BlockModel(
+        num_blocks=len(model.blocks),
+        width=model.blocks[0].proj.in_features,
+    ).to("meta").requires_grad_(False)
+    config = (
+        OffloadConfig()
+        if mode == "host"
+        else OffloadConfig(offload_paths=("blocks",), vram_budget_bytes=1024 * 1024 * 1024)
+    )
+    return residency_engine(store.bind(shell, config=config)), shell
+
+
 @CUDA
 @pytest.mark.parametrize("mode", ["all-resident", "host"])
 @pytest.mark.parametrize("budget", [0, 64 * 1024**2])
-def test_resident_and_host_uploads_lease_without_pinning(mode, budget, pins, monkeypatch) -> None:
+def test_resident_and_host_uploads_lease_without_pinning(
+    tmp_path: Path, mode, budget, pins, monkeypatch
+) -> None:
     manager, backend = pins
     manager.max_pinned_bytes = budget
     model = _BlockModel()
     inputs = torch.randn(2, 8)
     expected = model(inputs)
-    engine = _resident_engine(model, mode)
+    engine, shell = _resident_file_engine(tmp_path, model, mode)
     original_stage = CudaTargetLease.stage
     staged: list[torch.cuda.Stream] = []
 
     def checked_stage(lease, plan, stream, **kwargs):
-        # The upload runs under a lease that registers nothing.
+        # The upload runs under a pageable lease that registers no Tier 2a slabs.
         assert manager.stats.active_leases == 1
+        assert manager.stats.registrations == 0
         assert backend.registrations == []
-        assert not any(tensor.is_pinned() for tensor in plan.storage_tensors())
         original_stage(lease, plan, stream, **kwargs)
         staged.append(stream)
 
@@ -449,8 +541,9 @@ def test_resident_and_host_uploads_lease_without_pinning(mode, budget, pins, mon
             engine.activate(torch.device("cuda"))
             assert staged and all(stream.query() for stream in staged)
             assert manager.stats.active_leases == 0
+            assert manager.stats.registrations == 0
             assert backend.registrations == []
-            torch.testing.assert_close(model(inputs.cuda()).cpu(), expected)
+            torch.testing.assert_close(shell(inputs.cuda()).cpu(), expected)
             engine.release()
             assert backend.registrations == []
             assert manager.stats.active_leases == 0
@@ -595,15 +688,18 @@ def test_file_tensor_checkpoint_streams_from_owned_copies(compiled, pins, tmp_pa
             torch.compiler.reset()
 
 
-def _sample_lora_adapter() -> Adapter:
+def _sample_lora_adapter(tmp_path: Path) -> Adapter:
     state = {}
     for index in range(2):
         state[f"blocks.{index}.proj.lora_A.weight"] = torch.randn(2, 8)
         state[f"blocks.{index}.proj.lora_B.weight"] = torch.randn(8, 2)
-    return Adapter.from_state_dict(state)
+    path = tmp_path / "lora.safetensors"
+    _write_safetensors(path, state)
+    manifest = CheckpointManifest.open(path)
+    return Adapter.from_entries({name: manifest[name] for name in manifest})
 
 
-def _factor_tensors(adapter: Adapter) -> list[torch.Tensor]:
+def _factor_tensors(adapter: Adapter):
     return [
         tensor
         for target in adapter.targets.values()
@@ -613,16 +709,19 @@ def _factor_tensors(adapter: Adapter) -> list[torch.Tensor]:
 
 
 @CUDA
-def test_permanent_merge_on_a_cuda_model_leases_pinned_factors(pins) -> None:
+def test_permanent_merge_on_a_cuda_model_leases_pinned_factors(tmp_path: Path, pins) -> None:
     manager, backend = pins
-    adapter = _sample_lora_adapter()
-    with manager.acquire(_factor_tensors(adapter)):
+    adapter = _sample_lora_adapter(tmp_path)
+    factors = _factor_tensors(adapter)
+    with manager.acquire(factors):
         pass
+    assert manager.stats.registrations == len(factors)
     registered = len(backend.registrations)
+    assert registered > 0
     model = _BlockModel()
     expected = {}
     for name, target in adapter.targets.items():
-        a, b = (host.make_cpu_param().data for host in (target.lora.a, target.lora.b))
+        a, b = (host.materialize_cpu_param().data for host in (target.lora.a, target.lora.b))
         expected[name] = model.get_parameter(name).detach() + 0.5 * (b @ a)
     model.cuda()
     assert merge_adapter(model, [(adapter, 0.5)]) == 2
@@ -633,17 +732,18 @@ def test_permanent_merge_on_a_cuda_model_leases_pinned_factors(pins) -> None:
 
 
 @CUDA
-def test_permanent_merge_leases_sources_during_apply(pins, monkeypatch) -> None:
+def test_permanent_merge_leases_sources_during_apply(tmp_path: Path, pins, monkeypatch) -> None:
     from piper_offload import transfer_
 
     manager, _backend = pins
-    adapter = _sample_lora_adapter()
+    adapter = _sample_lora_adapter(tmp_path)
     factors = _factor_tensors(adapter)
     with manager.acquire(factors):
         pass
+    assert manager.stats.registrations == len(factors)
     original_validate = LoRATransform.validate_parameter
     original_apply = LoRATransform.apply_parameter
-    staged = []
+    staged: list[int] = []
     leases_seen: list[tuple[str, int]] = []
 
     def tracking_validate(update, param) -> None:
@@ -654,8 +754,12 @@ def test_permanent_merge_leases_sources_during_apply(pins, monkeypatch) -> None:
         leases_seen.append(("apply", manager.stats.active_leases))
         original_apply(update, param)
         for tensor in update.storage_tensors():
-            transfer_(torch.empty_like(tensor, device="cuda"), tensor, non_blocking=True)
-            staged.append(tensor.data_ptr())
+            transfer_(
+                torch.empty(tensor.shape, dtype=tensor.dtype, device="cuda"),
+                tensor,
+                non_blocking=True,
+            )
+            staged.append(id(tensor))
 
     monkeypatch.setattr(LoRATransform, "validate_parameter", tracking_validate)
     monkeypatch.setattr(LoRATransform, "apply_parameter", staging_apply)
@@ -663,7 +767,7 @@ def test_permanent_merge_leases_sources_during_apply(pins, monkeypatch) -> None:
     assert merge_adapter(model, [(adapter, 0.5)]) == 2
     assert ("validate", 0) in leases_seen
     assert any(phase == "apply" and active > 0 for phase, active in leases_seen)
-    assert sorted(staged) == sorted(tensor.data_ptr() for tensor in factors)
+    assert sorted(staged) == sorted(id(tensor) for tensor in factors)
     assert manager.stats.active_leases == 0
 
 

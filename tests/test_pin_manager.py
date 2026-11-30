@@ -10,7 +10,6 @@ import threading
 import time
 import weakref
 from collections import deque
-from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
@@ -24,7 +23,6 @@ import piper_offload._host_memory_linux as linux_memory
 import piper_offload._host_memory_windows as windows_memory
 import piper_offload._host_region as host_region_mod
 import piper_offload._host_registration as registration_module
-import piper_offload._pin_stores as pin_stores_mod
 import piper_offload.file_tensor as file_tensor_module
 import piper_offload.pin_manager as pin_module
 from piper_offload import CheckpointManifest, PinManager, host_pin_manager
@@ -49,6 +47,37 @@ def _tensors(*ranges: tuple[int, int]) -> list[torch.Tensor]:
     size = max(start + length for start, length in ranges)
     buffer = mmap.mmap(-1, size)
     return [torch.frombuffer(buffer, dtype=torch.uint8, offset=start, count=length) for start, length in ranges]
+
+
+def _checkpoint(tmp_path: Path, nbytes: int, name: str = "model") -> FileTensor:
+    """A handle-free ``FileTensor`` over a safetensors checkpoint whose bytes follow a checkable pattern."""
+    path = tmp_path / f"{name}.safetensors"
+    header = b'{"w": {"dtype": "U8", "shape": [%d], "data_offsets": [0, %d]}}' % (nbytes, nbytes)
+    header += b" " * (-(8 + len(header)) % 8)
+    payload = (bytes(range(256)) * (nbytes // 256 + 1))[:nbytes]
+    path.write_bytes(len(header).to_bytes(8, "little") + header + payload)
+    entry = CheckpointManifest.open(path)["w"]
+    assert isinstance(entry, FileTensor)
+    return entry
+
+
+def _src_cpu(source: HostSource) -> torch.Tensor:
+    return source.read_cpu() if isinstance(source, FileTensor) else source
+
+
+def _transferred(manager: PinManager, tensor: HostSource) -> torch.Tensor:
+    """What a synchronous transfer of ``tensor`` delivers."""
+    destination = torch.zeros(tensor.shape, dtype=tensor.dtype)
+    manager.transfer(destination, tensor, non_blocking=False)
+    return destination
+
+
+def _cleanup_retained_regions(before_keys: set[int]) -> None:
+    with host_region_mod._RETAINED_LOCK:
+        for key in set(host_region_mod._RETAINED_REGIONS) - before_keys:
+            retained = host_region_mod._RETAINED_REGIONS.pop(key, None)
+            if retained is not None:
+                retained.close()
 
 
 class FakeBackend:
@@ -220,25 +249,74 @@ def test_unknown_physical_ram_disables_default_admission(monkeypatch) -> None:
     assert host_memory.default_private_budget() == 0
 
 
-def test_zero_budget_disables_registration_without_initializing_runtime(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_zero_budget_disables_registration_without_initializing_runtime(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     def unexpected_runtime():
         raise AssertionError("zero budget must not initialize CUDA/HIP")
 
     monkeypatch.setattr(registration_module, "_load_runtime", unexpected_runtime)
-    manager = PinManager(0)
-    tensor = torch.ones(8)
-    with manager.acquire([tensor]) as lease:
+    manager = PinManager(0, slab_bytes=PAGE)
+    file_tensor = _checkpoint(tmp_path, PAGE, "zero_budget")
+    plain_tensor = torch.ones(8)
+    with manager.acquire([file_tensor, plain_tensor]) as lease:
         assert lease.registered_bytes == 0
-        assert lease.pageable_bytes == tensor.nbytes
+        assert lease.pageable_bytes == file_tensor.nbytes + plain_tensor.nbytes
     assert manager.stats.pinned_bytes == 0
 
 
-def test_aliases_share_whole_allocation_and_reference_counts(manager: PinManager, backend: FakeBackend) -> None:
+def test_plain_cpu_tensor_stays_pageable_and_streams_through_bounce_ring(
+    backend: FakeBackend,
+) -> None:
+    manager = PinManager(4 * PAGE, slab_bytes=PAGE, backend=backend)
     (tensor,) = _tensors((0, 2 * PAGE))
     view = tensor[64:128:2]
+    with manager.acquire([tensor, view, tensor], pin=True) as lease:
+        assert lease.registered_bytes == 0
+        assert lease.pageable_bytes == tensor.nbytes
+        assert backend.register_calls == []
+        assert manager.stats.active_leases == 1
+        assert manager.stats.pinned_bytes == 0
+    assert manager.stats.active_leases == 0
+    manager.forget([tensor])
+    assert backend.unregister_calls == []
+    manager.clear()
+
+
+@CUDA
+def test_plain_cpu_tensor_cuda_transfer_uses_bounce_ring() -> None:
+    manager = PinManager(
+        4 * 1024 * 1024,
+        bounce_slots=2,
+        bounce_slot_bytes=64 * 1024,
+        min_bounce_bytes=64 * 1024,
+    )
+    src = torch.arange(128 * 1024, dtype=torch.uint8) % 251
+    dst = torch.zeros_like(src, device="cuda")
+    stream = torch.cuda.Stream()
+    try:
+        with manager.acquire([src], pin=True) as lease:
+            assert (lease.registered_bytes, lease.pageable_bytes) == (0, src.nbytes)
+            with torch.cuda.stream(stream):
+                manager.transfer(dst, src, non_blocking=True)
+            stream.synchronize()
+        assert manager.stats.pinned_bytes == 0
+        assert manager.stats.bounce_bytes == 128 * 1024
+        torch.testing.assert_close(dst.cpu(), src)
+    finally:
+        manager.clear()
+
+
+def test_aliases_share_whole_allocation_and_reference_counts(
+    backend: FakeBackend, tmp_path: Path
+) -> None:
+    manager = PinManager(4 * PAGE, max_private_bytes=8 * PAGE, slab_bytes=2 * PAGE, backend=backend)
+    tensor = _checkpoint(tmp_path, 2 * PAGE)
+    view = FileTensor(tensor.slice, torch.int16, (tensor.nbytes // 2,))
     first = manager.acquire([tensor, view, tensor])
     second = manager.acquire([view])
-    assert backend.register_calls == [(tensor.data_ptr(), tensor.nbytes)]
+    assert len(backend.register_calls) == 1
+    assert backend.register_calls[0][1] == 2 * PAGE
     assert first.registered_bytes == second.registered_bytes == tensor.nbytes
     assert first.pageable_bytes == 0
     assert manager.stats.active_leases == 2
@@ -252,37 +330,45 @@ def test_aliases_share_whole_allocation_and_reference_counts(manager: PinManager
     with manager.acquire([tensor]):
         assert len(backend.register_calls) == 1
     manager.clear()
-    assert backend.unregister_calls == [tensor.data_ptr()]
+    assert backend.unregister_calls == [backend.register_calls[0][0]]
 
 
-def test_lru_evicts_only_idle_registrations(backend: FakeBackend) -> None:
-    manager = PinManager(2 * PAGE, backend=backend)
-    a, b, c = _tensors((0, PAGE), (2 * PAGE, PAGE), (4 * PAGE, PAGE))
+def test_lru_evicts_only_idle_registrations(backend: FakeBackend, tmp_path: Path) -> None:
+    manager = PinManager(2 * PAGE, max_private_bytes=0, slab_bytes=PAGE, backend=backend)
+    a = _checkpoint(tmp_path, PAGE, "lru_a")
+    b = _checkpoint(tmp_path, PAGE, "lru_b")
+    c = _checkpoint(tmp_path, PAGE, "lru_c")
     for tensor in (a, b, a):
         with manager.acquire([tensor]):
             pass
     with manager.acquire([c]):
-        assert backend.unregister_calls == [b.data_ptr()]
+        assert _file_range_key(a) in manager._file_cache.entries
+        assert _file_range_key(b) not in manager._file_cache.entries
+        assert _file_range_key(c) in manager._file_cache.entries
         assert manager.stats.pinned_bytes == 2 * PAGE
     manager.clear()
 
 
-def test_an_acquisition_holds_existing_registrations_before_reserving(backend: FakeBackend) -> None:
-    manager = PinManager(PAGE, backend=backend)
-    cached, new = _tensors((0, PAGE), (2 * PAGE, PAGE))
+def test_an_acquisition_holds_existing_registrations_before_reserving(
+    backend: FakeBackend, tmp_path: Path
+) -> None:
+    manager = PinManager(PAGE, max_private_bytes=0, slab_bytes=PAGE, backend=backend)
+    cached = _checkpoint(tmp_path, PAGE, "hold_cached")
+    new = _checkpoint(tmp_path, PAGE, "hold_new")
     with manager.acquire([cached]):
         pass
     with manager.acquire([new, cached]) as lease:
         assert lease.registered_bytes == PAGE
         assert lease.pageable_bytes == PAGE
-        assert backend.register_calls == [(cached.data_ptr(), PAGE)]
+        assert len(backend.register_calls) == 1
         assert backend.unregister_calls == []
     manager.clear()
 
 
-def test_oversized_request_preserves_idle_cache(backend: FakeBackend) -> None:
-    manager = PinManager(PAGE, backend=backend)
-    cached, oversized = _tensors((0, PAGE), (2 * PAGE, 2 * PAGE))
+def test_oversized_request_preserves_idle_cache(backend: FakeBackend, tmp_path: Path) -> None:
+    manager = PinManager(PAGE, max_private_bytes=0, slab_bytes=PAGE, backend=backend)
+    cached = _checkpoint(tmp_path, PAGE, "over_cached")
+    oversized = _checkpoint(tmp_path, 2 * PAGE, "over_big")
     with manager.acquire([cached]):
         pass
     with manager.acquire([oversized]) as lease:
@@ -292,51 +378,9 @@ def test_oversized_request_preserves_idle_cache(backend: FakeBackend) -> None:
     manager.clear()
 
 
-def test_in_place_page_rounded_accounting_and_eviction(backend: FakeBackend) -> None:
-    manager = PinManager(2 * PAGE, backend=backend)
-    a, b = _tensors((64, 128), (512, 256))
-    first = manager.acquire([a])
-    assert manager.stats.registrations == 1
-    assert manager.stats.pinned_bytes == PAGE
-    # Each distinct in-place storage charges _page_rounded(size) independently.
-    second = manager.acquire([b])
-    assert manager.stats.registrations == 2
-    assert manager.stats.pinned_bytes == 2 * PAGE
-    assert backend.register_calls == [(a.data_ptr(), a.nbytes), (b.data_ptr(), b.nbytes)]
-    first.close()
-    manager.clear()
-    assert manager.stats.pinned_bytes == PAGE
-    assert set(backend.registered) == {b.data_ptr()}
-    second.close()
-    manager.clear()
-    assert manager.stats.pinned_bytes == 0
-
-
-def test_page_accounting_matches_sum_of_page_rounded_through_release_and_eviction(
-    backend: FakeBackend,
-) -> None:
-    manager = PinManager(32 * PAGE, backend=backend)
-    tensors = _tensors(
-        (64, 128),
-        (512, 256),
-        (PAGE - 100, 400),
-        (2 * PAGE + 100, 3 * PAGE),
-        (8 * PAGE, PAGE),
-    )
-    leases = [manager.acquire([tensor]) for tensor in tensors]
-
-    def expected_bytes() -> int:
-        return sum(pin_stores_mod._page_rounded(size) for size in backend.registered.values())
-
-    assert manager.stats.pinned_bytes == expected_bytes()
-    for index in (2, 0, 3, 1, 4):
-        leases[index].close()
-        manager.clear()
-        assert manager.stats.pinned_bytes == expected_bytes()
-
-
-def test_budget_reduction_waits_for_active_leases(manager: PinManager, backend: FakeBackend) -> None:
-    (tensor,) = _tensors((0, 2 * PAGE))
+def test_budget_reduction_waits_for_active_leases(backend: FakeBackend, tmp_path: Path) -> None:
+    manager = PinManager(4 * PAGE, max_private_bytes=0, slab_bytes=2 * PAGE, backend=backend)
+    tensor = _checkpoint(tmp_path, 2 * PAGE, "shrink_active")
     lease = manager.acquire([tensor])
     manager.max_pinned_bytes = 0
     assert manager.stats.pinned_bytes == 2 * PAGE
@@ -345,19 +389,25 @@ def test_budget_reduction_waits_for_active_leases(manager: PinManager, backend: 
     assert manager.stats.pinned_bytes == 0
 
 
-def test_capacity_failure_stops_later_registration_attempts(manager: PinManager, backend: FakeBackend) -> None:
-    a, b, c = _tensors((0, PAGE), (2 * PAGE, PAGE), (4 * PAGE, PAGE))
-    backend.refuse.add(a.data_ptr())
+def test_capacity_failure_stops_later_registration_attempts(backend: FakeBackend, tmp_path: Path) -> None:
+    manager = PinManager(4 * PAGE, max_private_bytes=0, slab_bytes=PAGE, backend=backend)
+    a = _checkpoint(tmp_path, PAGE, "cap_a")
+    b = _checkpoint(tmp_path, PAGE, "cap_b")
+    c = _checkpoint(tmp_path, PAGE, "cap_c")
+    backend.capacity = 0
     with manager.acquire([a, b, c]) as lease:
         assert lease.registered_bytes == 0
         assert lease.pageable_bytes == 3 * PAGE
         assert manager.stats.registration_failures == 1
-        assert backend.register_calls == [(a.data_ptr(), PAGE)]
+        assert len(backend.register_calls) == 1
+    manager.clear()
 
 
-def test_unbounded_budget_evicts_idle_lru_and_retries(backend: FakeBackend) -> None:
-    manager = PinManager(None, backend=backend)
-    a, b, c = _tensors((0, PAGE), (2 * PAGE, PAGE), (4 * PAGE, PAGE))
+def test_unbounded_budget_evicts_idle_lru_and_retries(backend: FakeBackend, tmp_path: Path) -> None:
+    manager = PinManager(None, max_private_bytes=0, slab_bytes=PAGE, backend=backend)
+    a = _checkpoint(tmp_path, PAGE, "unb_a")
+    b = _checkpoint(tmp_path, PAGE, "unb_b")
+    c = _checkpoint(tmp_path, PAGE, "unb_c")
     backend.capacity = 2 * PAGE
     for tensor in (a, b):
         with manager.acquire([tensor]):
@@ -366,20 +416,21 @@ def test_unbounded_budget_evicts_idle_lru_and_retries(backend: FakeBackend) -> N
     with manager.acquire([c]) as lease:
         assert lease.registered_bytes == PAGE
         assert lease.pageable_bytes == 0
-        assert backend.unregister_calls == [a.data_ptr()]
-        assert set(backend.registered) == {b.data_ptr(), c.data_ptr()}
+        assert _file_range_key(a) not in manager._file_cache.entries
+        assert _file_range_key(b) in manager._file_cache.entries
+        assert _file_range_key(c) in manager._file_cache.entries
         assert manager.stats.max_pinned_bytes is None
         assert manager.stats.registration_failures == 1
     manager.clear()
 
 
-def test_eviction_for_a_runtime_retry_keeps_the_requested_idle_registration(backend: FakeBackend) -> None:
-    manager = PinManager(None, backend=backend)
-    requested, unrelated, new = _tensors(
-        (0, PAGE),
-        (2 * PAGE, PAGE),
-        (4 * PAGE, PAGE),
-    )
+def test_eviction_for_a_runtime_retry_keeps_the_requested_idle_registration(
+    backend: FakeBackend, tmp_path: Path
+) -> None:
+    manager = PinManager(None, max_private_bytes=0, slab_bytes=PAGE, backend=backend)
+    requested = _checkpoint(tmp_path, PAGE, "retry_req")
+    unrelated = _checkpoint(tmp_path, PAGE, "retry_unrel")
+    new = _checkpoint(tmp_path, PAGE, "retry_new")
     backend.capacity = 2 * PAGE
     for tensor in (requested, unrelated):
         with manager.acquire([tensor]):
@@ -387,14 +438,16 @@ def test_eviction_for_a_runtime_retry_keeps_the_requested_idle_registration(back
 
     with manager.acquire([requested, new]) as lease:
         assert lease.registered_bytes == 2 * PAGE
-        assert backend.unregister_calls == [unrelated.data_ptr()]
-        assert set(backend.registered) == {requested.data_ptr(), new.data_ptr()}
+        assert _file_range_key(unrelated) not in manager._file_cache.entries
+        assert _file_range_key(requested) in manager._file_cache.entries
+        assert _file_range_key(new) in manager._file_cache.entries
     manager.clear()
 
 
-def test_budget_can_switch_between_finite_and_opportunistic(backend: FakeBackend) -> None:
-    manager = PinManager(PAGE, backend=backend)
-    a, b = _tensors((0, PAGE), (2 * PAGE, PAGE))
+def test_budget_can_switch_between_finite_and_opportunistic(backend: FakeBackend, tmp_path: Path) -> None:
+    manager = PinManager(PAGE, max_private_bytes=0, slab_bytes=PAGE, backend=backend)
+    a = _checkpoint(tmp_path, PAGE, "sw_a")
+    b = _checkpoint(tmp_path, PAGE, "sw_b")
     with manager.acquire([a]):
         pass
 
@@ -408,12 +461,15 @@ def test_budget_can_switch_between_finite_and_opportunistic(backend: FakeBackend
     manager.clear()
 
 
-def test_pageable_storage_waits_for_all_active_leases_before_registration(backend: FakeBackend) -> None:
-    manager = PinManager(0, backend=backend)
-    (tensor,) = _tensors((0, PAGE))
+def test_pageable_storage_waits_for_all_active_leases_before_registration(
+    backend: FakeBackend, tmp_path: Path
+) -> None:
+    manager = PinManager(0, max_private_bytes=0, slab_bytes=PAGE, backend=backend)
+    tensor = _checkpoint(tmp_path, PAGE, "wait_pageable")
+    alias = FileTensor(tensor.slice, torch.int16, (tensor.nbytes // 2,))
     first = manager.acquire([tensor])
     manager.max_pinned_bytes = PAGE
-    second = manager.acquire([tensor[64:128]])
+    second = manager.acquire([alias])
     first.close()
     with manager.acquire([tensor]) as third:
         assert second.pageable_bytes == third.pageable_bytes == PAGE
@@ -425,53 +481,45 @@ def test_pageable_storage_waits_for_all_active_leases_before_registration(backen
     manager.clear()
 
 
-def test_active_pageable_ranges_reject_same_pointer_size_mismatches(backend: FakeBackend) -> None:
-    manager = PinManager(0, backend=backend)
-    a, same_start = _tensors((0, 2 * PAGE), (0, PAGE))
-    with manager.acquire([a]):
-        manager.max_pinned_bytes = 4 * PAGE
-        with pytest.raises(ValueError, match="Overlapping"):
-            manager.acquire([same_start])
-        assert backend.register_calls == []
-    with manager.acquire([same_start]) as lease:
-        assert lease.registered_bytes == same_start.nbytes
-    manager.clear()
+def test_unexpected_registration_error_rolls_back_new_registrations(
+    backend: FakeBackend, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    manager = PinManager(4 * PAGE, max_private_bytes=0, slab_bytes=PAGE, backend=backend)
+    a = _checkpoint(tmp_path, PAGE, "err_a")
+    b = _checkpoint(tmp_path, PAGE, "err_b")
+    orig_reg = backend.register
 
+    def fail_second(pointer: int, size: int) -> bool:
+        if len(backend.register_calls) >= 1:
+            raise HostRegistrationError("registration", 700)
+        return orig_reg(pointer, size)
 
-def test_unexpected_registration_error_rolls_back_new_registrations(manager: PinManager, backend: FakeBackend) -> None:
-    a, b = _tensors((0, PAGE), (2 * PAGE, PAGE))
-    backend.register_errors.add(b.data_ptr())
+    monkeypatch.setattr(backend, "register", fail_second)
     with pytest.raises(HostRegistrationError):
         manager.acquire([a, b])
     assert not backend.registered
     assert manager.stats.pinned_bytes == 0
     assert manager.stats.active_leases == 0
+    manager.clear()
 
 
-def test_validation_finishes_before_registration(manager: PinManager, backend: FakeBackend) -> None:
-    (tensor,) = _tensors((0, PAGE))
+def test_validation_finishes_before_registration(
+    backend: FakeBackend, tmp_path: Path
+) -> None:
+    manager = PinManager(4 * PAGE, slab_bytes=PAGE, backend=backend)
+    tensor = _checkpoint(tmp_path, PAGE, "val_ckpt")
+    a, same_start = _tensors((0, 2 * PAGE), (0, PAGE))
     with pytest.raises(ValueError, match="CPU"):
         manager.acquire([tensor, torch.empty(8, device="meta")])
+    assert backend.register_calls == []
+    with pytest.raises(ValueError, match="Overlapping"):
+        manager.acquire([tensor, a, same_start])
     assert backend.register_calls == []
     with pytest.raises(ValueError, match="strided"):
         manager.acquire([torch.empty(8).to_sparse()])
     with pytest.raises(TypeError, match="plain"):
         manager.acquire([object()])
-
-
-def test_same_pointer_different_size_ranges_are_rejected_before_mutation(
-    manager: PinManager,
-    backend: FakeBackend,
-) -> None:
-    a, same_start = _tensors((0, 2 * PAGE), (0, PAGE))
-    with pytest.raises(ValueError, match="Overlapping"):
-        manager.acquire([a, same_start])
-    assert backend.register_calls == []
-    with manager.acquire([a]):
-        with pytest.raises(ValueError, match="Overlapping"):
-            manager.acquire([same_start])
-        assert len(backend.register_calls) == 1
-        assert not backend.unregister_calls
+    manager.clear()
 
 
 def test_empty_views_do_not_register_their_backing(manager: PinManager, backend: FakeBackend) -> None:
@@ -481,27 +529,23 @@ def test_empty_views_do_not_register_their_backing(manager: PinManager, backend:
     assert backend.register_calls == []
 
 
-def test_forget_unregisters_before_storage_dies(manager: PinManager, backend: FakeBackend) -> None:
-    (tensor,) = _tensors((0, PAGE))
-    pointer = tensor.data_ptr()
-    tensor_ref = weakref.ref(tensor)
-    storage_ref = weakref.ref(tensor.untyped_storage())
+def test_forget_unregisters_idle_tier2a_copy(backend: FakeBackend, tmp_path: Path) -> None:
+    manager = PinManager(4 * PAGE, max_private_bytes=0, slab_bytes=PAGE, backend=backend)
+    tensor = _checkpoint(tmp_path, PAGE, "forget_idle")
     with manager.acquire([tensor]):
         pass
-    assert storage_ref() is not None
-    assert pointer in backend.registered
+    assert len(backend.registered) == 1
+    slab_ptr = next(iter(backend.registered))
     manager.forget([tensor])
-    del tensor
-    gc.collect()
-    assert tensor_ref() is None
-    assert backend.unregister_calls == [pointer]
-    assert storage_ref() is None
+    assert backend.unregister_calls == [slab_ptr]
     assert manager.stats.pinned_bytes == 0
+    assert manager.stats.registrations == 0
 
 
-def test_forget_waits_for_active_alias_lease(manager: PinManager, backend: FakeBackend) -> None:
-    (tensor,) = _tensors((0, PAGE))
-    alias = tensor[16:32].detach()
+def test_forget_waits_for_active_alias_lease(backend: FakeBackend, tmp_path: Path) -> None:
+    manager = PinManager(4 * PAGE, max_private_bytes=0, slab_bytes=PAGE, backend=backend)
+    tensor = _checkpoint(tmp_path, PAGE, "forget_alias")
+    alias = FileTensor(tensor.slice, torch.int16, (tensor.nbytes // 2,))
     with manager.acquire([tensor]):
         pass
     lease = manager.acquire([alias])
@@ -525,66 +569,34 @@ def test_forget_waits_for_active_alias_lease(manager: PinManager, backend: FakeB
     assert manager.stats.pinned_bytes == 0
 
 
-def _cleanup_retained_storages(before_keys: set[int]) -> None:
-    with host_region_mod._RETAINED_STORAGES_LOCK:
-        for key in set(host_region_mod._RETAINED_STORAGES) - before_keys:
-            host_region_mod._RETAINED_STORAGES.pop(key, None)
-
-
-def test_failed_unregistration_retains_storage_without_retry(
-    manager: PinManager, backend: FakeBackend,
+def test_failed_eviction_detaches_safely_and_does_not_block_or_retry(
+    backend: FakeBackend, tmp_path: Path
 ) -> None:
-    with host_region_mod._RETAINED_STORAGES_LOCK:
-        before_keys = set(host_region_mod._RETAINED_STORAGES)
-    (tensor,) = _tensors((0, PAGE))
-    storage_ref = weakref.ref(tensor.untyped_storage())
-    pointer = tensor.data_ptr()
-    try:
-        with manager.acquire([tensor]):
-            pass
-        backend.unregister_errors.add(pointer)
-        manager.forget([tensor])
-        del tensor
-        gc.collect()
-        assert storage_ref() is not None
-        assert manager.stats.unregistration_failures == 1
-        assert manager.stats.pinned_bytes == 0
-        assert manager.stats.registrations == 0
-        with host_region_mod._RETAINED_STORAGES_LOCK:
-            assert len(set(host_region_mod._RETAINED_STORAGES) - before_keys) == 1
-        # Clearing unregister errors and calling clear() does not retry or double-count.
-        backend.unregister_errors.clear()
-        manager.clear()
-        assert manager.stats.unregistration_failures == 1
-        assert manager.stats.pinned_bytes == 0
-    finally:
-        backend.unregister_errors.clear()
-        manager.clear()
-        _cleanup_retained_storages(before_keys)
-    gc.collect()
-    assert storage_ref() is None
-
-
-def test_failed_eviction_detaches_safely_and_does_not_block_or_retry(backend: FakeBackend) -> None:
-    with host_region_mod._RETAINED_STORAGES_LOCK:
-        before_keys = set(host_region_mod._RETAINED_STORAGES)
-    manager = PinManager(PAGE, backend=backend)
-    a, b = _tensors((0, PAGE), (2 * PAGE, PAGE))
+    with host_region_mod._RETAINED_LOCK:
+        before_keys = set(host_region_mod._RETAINED_REGIONS)
+    manager = PinManager(PAGE, max_private_bytes=0, slab_bytes=PAGE, backend=backend)
+    a = _checkpoint(tmp_path, PAGE, "fail_evict_a")
+    b = _checkpoint(tmp_path, PAGE, "fail_evict_b")
     try:
         with manager.acquire([a]):
             pass
-        backend.unregister_errors.add(a.data_ptr())
+        slab_ptr = next(iter(backend.registered))
+        backend.unregister_errors.add(slab_ptr)
+        manager.max_pinned_bytes = 0
+        assert manager.stats.unregistration_failures == 1
+        assert manager.stats.pinned_bytes == 0
+        with host_region_mod._RETAINED_LOCK:
+            assert len(set(host_region_mod._RETAINED_REGIONS) - before_keys) == 1
+        manager.max_pinned_bytes = PAGE
         with manager.acquire([b]) as lease:
             assert lease.registered_bytes == PAGE
             assert lease.pageable_bytes == 0
             assert manager.stats.unregistration_failures == 1
             assert manager.stats.pinned_bytes == PAGE
-        with host_region_mod._RETAINED_STORAGES_LOCK:
-            assert len(set(host_region_mod._RETAINED_STORAGES) - before_keys) == 1
     finally:
         backend.unregister_errors.clear()
         manager.clear()
-        _cleanup_retained_storages(before_keys)
+        _cleanup_retained_regions(before_keys)
 
 
 def test_lease_holds_pageable_storage_until_close(backend: FakeBackend) -> None:
@@ -601,18 +613,22 @@ def test_lease_holds_pageable_storage_until_close(backend: FakeBackend) -> None:
     assert manager.stats.active_leases == 0
 
 
-def test_a_dropped_lease_releases_its_registrations(manager: PinManager) -> None:
-    (tensor,) = _tensors((0, PAGE))
+def test_a_dropped_lease_releases_its_registrations(backend: FakeBackend, tmp_path: Path) -> None:
+    manager = PinManager(4 * PAGE, slab_bytes=PAGE, backend=backend)
+    tensor = _checkpoint(tmp_path, PAGE, "dropped_lease")
     lease = manager.acquire([tensor])
     del lease
     gc.collect()
     assert manager.stats.active_leases == 0
     assert manager.stats.idle_registrations == 1
+    manager.clear()
 
 
-def test_manager_gc_unregisters_idle_entries_and_closes_bounce_ring(backend: FakeBackend) -> None:
-    manager = PinManager(PAGE, bounce_slots=0, backend=backend)
-    (tensor,) = _tensors((0, PAGE))
+def test_manager_gc_unregisters_idle_entries_and_closes_bounce_ring(
+    backend: FakeBackend, tmp_path: Path
+) -> None:
+    manager = PinManager(PAGE, slab_bytes=PAGE, bounce_slots=0, backend=backend)
+    tensor = _checkpoint(tmp_path, PAGE, "gc_idle")
     manager_ref = weakref.ref(manager)
     with manager.acquire([tensor]):
         pass
@@ -646,8 +662,10 @@ def test_negative_budget_is_rejected(manager: PinManager) -> None:
     with pytest.raises(ValueError, match=">= 0"):
         manager.max_pinned_bytes = -1
 
-def test_concurrent_leases_share_one_registration(manager: PinManager, backend: FakeBackend) -> None:
-    (tensor,) = _tensors((0, PAGE))
+
+def test_concurrent_leases_share_one_registration(backend: FakeBackend, tmp_path: Path) -> None:
+    manager = PinManager(4 * PAGE, slab_bytes=PAGE, backend=backend)
+    tensor = _checkpoint(tmp_path, PAGE, "conc_share")
     barrier = threading.Barrier(5)
 
     def use_storage() -> None:
@@ -664,6 +682,7 @@ def test_concurrent_leases_share_one_registration(manager: PinManager, backend: 
         for future in futures:
             future.result()
     assert manager.stats.idle_registrations == 1
+    manager.clear()
 
 
 class FakeRuntime:
@@ -688,29 +707,25 @@ class FakeRuntime:
         return result
 
 
-@pytest.mark.parametrize("checkpoint", [False, True])
 def test_rejected_range_stays_pageable_without_evicting_or_skipping_other_storage(
-    checkpoint: bool, tmp_path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     runtime = FakeRuntime(0)
     register = runtime.register
-    attempts = []
+    attempts: list[tuple[int, int]] = []
 
-    def refuse_rejected(pointer: int, size: int, flags: int) -> int:
-        # Refuse only the target registration (pageable for anon, 2*PAGE/PAGE Tier 2a slab for checkpoint).
-        runtime.code = int(
-            pointer == rejected_ptr if not checkpoint else len(attempts) >= 1 and pointer != fresh.data_ptr()
-        )
+    def refuse_second_slab(pointer: int, size: int, flags: int) -> int:
+        # Refuse only the second Tier 2a slab registration with invalid-argument (code 1).
+        runtime.code = int(len(attempts) == 1)
         attempts.append((pointer, size))
         return register(pointer, size, flags)
 
-    monkeypatch.setattr(runtime, "register", refuse_rejected)
+    monkeypatch.setattr(runtime, "register", refuse_second_slab)
     monkeypatch.setattr(registration_module, "_load_runtime", lambda: runtime)
-    manager = PinManager(4 * PAGE, slab_bytes=PAGE)
-    cached, rejected, fresh = _tensors((0, PAGE), (2 * PAGE, PAGE), (4 * PAGE, PAGE))
-    rejected_ptr = rejected.data_ptr()
-    if checkpoint:
-        rejected = _checkpoint(tmp_path, PAGE)
+    manager = PinManager(4 * PAGE, max_private_bytes=0, slab_bytes=PAGE)
+    cached = _checkpoint(tmp_path, PAGE, "rej_cached")
+    rejected = _checkpoint(tmp_path, PAGE, "rej_refused")
+    fresh = _checkpoint(tmp_path, PAGE, "rej_fresh")
     try:
         with manager.acquire([cached]):
             pass
@@ -719,9 +734,9 @@ def test_rejected_range_stays_pageable_without_evicting_or_skipping_other_storag
             assert runtime.unregistered == []
             assert runtime.last_error == 0
             assert manager.stats.pinned_bytes == 2 * PAGE
-            assert manager.stats.copy_bytes == 0
+            assert manager.stats.copy_bytes == 2 * PAGE
             assert manager.stats.registration_failures == 1
-            torch.testing.assert_close(_transferred(manager, rejected), _src_cpu(rejected))
+            torch.testing.assert_close(_transferred(manager, rejected), rejected.read_cpu())
         count_before = len(attempts)
         with manager.acquire([cached, fresh]) as lease:
             assert lease.registered_bytes == 2 * PAGE
@@ -729,7 +744,7 @@ def test_rejected_range_stays_pageable_without_evicting_or_skipping_other_storag
     finally:
         runtime.code = 0
         manager.clear()
-    assert set(runtime.unregistered) == {cached.data_ptr(), fresh.data_ptr()}
+    assert len(runtime.unregistered) == 2
     assert manager.stats.pinned_bytes == 0
     assert manager.stats.active_leases == 0
 
@@ -768,12 +783,14 @@ def test_runtime_backend_without_device_does_not_initialize_cuda(monkeypatch: py
     assert not RuntimeHostRegistration().register(PAGE, PAGE)
 
 @pytest.mark.parametrize("code", [1, 700])
-def test_prior_runtime_error_is_reported_before_registering(code: int, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_prior_runtime_error_is_reported_before_registering(
+    code: int, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     runtime = FakeRuntime(0)
     runtime.last_error = code
     monkeypatch.setattr(registration_module, "_load_runtime", lambda: runtime)
-    manager = PinManager(PAGE)
-    (tensor,) = _tensors((0, PAGE))
+    manager = PinManager(PAGE, slab_bytes=PAGE)
+    tensor = _checkpoint(tmp_path, PAGE, "prior_err")
     with pytest.raises(HostRegistrationError, match="prior runtime work") as error:
         manager.acquire([tensor])
     assert error.value.code == code
@@ -845,64 +862,33 @@ def test_real_failed_registration_does_not_poison_later_torch_work() -> None:
 
 
 @CUDA
-def test_real_registration_copy_and_unregistration() -> None:
-    manager = PinManager(4 * PAGE)
-    (tensor,) = _tensors((64, 2 * PAGE))
-    tensor.fill_(17)
-    pointer = tensor.data_ptr()
+def test_real_registration_copy_and_unregistration(tmp_path: Path) -> None:
+    manager = PinManager(4 * PAGE, slab_bytes=2 * PAGE)
+    tensor = _checkpoint(tmp_path, 2 * PAGE, "real_reg")
+    expected = tensor.read_cpu()
+    target = torch.empty(tensor.shape, dtype=tensor.dtype, device="cuda")
     stream = torch.cuda.Stream()
     lease = manager.acquire([tensor])
     try:
         assert lease.registered_bytes == tensor.nbytes
-        assert tensor.is_pinned()
+        assert manager.stats.pinned_bytes == 2 * PAGE
         with torch.cuda.stream(stream):
-            target = tensor.to("cuda", non_blocking=True)
+            manager.transfer(target, tensor, non_blocking=True)
         stream.synchronize()
         lease.close()
-        assert tensor.data_ptr() == pointer
-        torch.testing.assert_close(target.cpu(), tensor)
+        torch.testing.assert_close(target.cpu(), expected)
     finally:
         lease.close()
         manager.clear()
-    assert not tensor.is_pinned()
+    assert manager.stats.pinned_bytes == 0
 
 
-@CUDA
-def test_real_fallback_can_copy_allocation_sharing_a_registered_page() -> None:
-    manager = PinManager(PAGE)
-    pinned, pageable = _tensors((64, 128), (512, 2 * PAGE))
-    pageable.fill_(23)
-    with manager.acquire([pinned, pageable]) as lease:
-        assert lease.registered_bytes == pinned.nbytes
-        assert lease.pageable_bytes == pageable.nbytes
-        stream = torch.cuda.Stream()
-        with torch.cuda.stream(stream):
-            target = pageable.to("cuda", non_blocking=True)
-        stream.synchronize()
-    manager.clear()
-    torch.testing.assert_close(target.cpu(), pageable)
-
-
-@CUDA
-def test_real_foreign_registration_is_never_unregistered() -> None:
-    backend = RuntimeHostRegistration()
-    (tensor,) = _tensors((0, PAGE))
-    pointer = tensor.data_ptr()
-    assert backend.register(pointer, tensor.nbytes)
-    manager = PinManager(PAGE)
-    try:
-        with pytest.raises(HostRegistrationError) as error:
-            manager.acquire([tensor])
-        assert error.value.code == 712
-        manager.clear()
-        assert tensor.is_pinned()
-    finally:
-        backend.unregister(pointer)
-
-
-def test_pageable_lease_registers_nothing_and_holds_its_storage(backend: FakeBackend) -> None:
-    manager = PinManager(4 * PAGE, backend=backend)
-    first, second = _tensors((0, PAGE), (PAGE, PAGE))
+def test_pageable_lease_registers_nothing_and_holds_its_storage(
+    backend: FakeBackend, tmp_path: Path
+) -> None:
+    manager = PinManager(4 * PAGE, slab_bytes=PAGE, backend=backend)
+    first = _checkpoint(tmp_path, PAGE, "pageable_a")
+    second = _checkpoint(tmp_path, PAGE, "pageable_b")
     with manager.acquire([first, second], pin=False) as lease:
         assert (lease.registered_bytes, lease.pageable_bytes) == (0, 2 * PAGE)
         assert backend.register_calls == []
@@ -913,10 +899,12 @@ def test_pageable_lease_registers_nothing_and_holds_its_storage(backend: FakeBac
 
 
 @pytest.mark.parametrize("pin", [False, True], ids=["pageable", "over-budget"])
-def test_pageable_acquisition_claims_storage_before_unlocking(backend, monkeypatch, request, pin) -> None:
-    manager = PinManager(0 if pin else 2 * PAGE, backend=backend)
+def test_pageable_acquisition_claims_storage_before_unlocking(
+    backend: FakeBackend, tmp_path: Path, monkeypatch, request, pin
+) -> None:
+    manager = PinManager(0 if pin else 2 * PAGE, max_private_bytes=0, slab_bytes=PAGE, backend=backend)
     request.addfinalizer(manager.clear)
-    (tensor,) = _tensors((0, PAGE))
+    tensor = _checkpoint(tmp_path, PAGE, "claim_before_unlock")
     unlocked = threading.Event()
     competing_acquire_done = threading.Event()
     lock = manager._lock
@@ -947,9 +935,13 @@ def test_pageable_acquisition_claims_storage_before_unlocking(backend, monkeypat
         assert later.registered_bytes == PAGE
 
 
-def test_pageable_lease_holds_existing_registrations_out_of_eviction(backend: FakeBackend) -> None:
-    manager = PinManager(2 * PAGE, backend=backend)
-    held, fresh, extra = _tensors((0, PAGE), (PAGE, PAGE), (2 * PAGE, PAGE))
+def test_pageable_lease_holds_existing_registrations_out_of_eviction(
+    backend: FakeBackend, tmp_path: Path
+) -> None:
+    manager = PinManager(2 * PAGE, max_private_bytes=0, slab_bytes=PAGE, backend=backend)
+    held = _checkpoint(tmp_path, PAGE, "hold_evict_a")
+    fresh = _checkpoint(tmp_path, PAGE, "hold_evict_b")
+    extra = _checkpoint(tmp_path, PAGE, "hold_evict_c")
     with manager.acquire([held]):
         pass
     assert manager.stats.registrations == 1
@@ -959,10 +951,10 @@ def test_pageable_lease_holds_existing_registrations_out_of_eviction(backend: Fa
             # The held entry is not idle, so only one more page fits the budget.
             assert (pinning.registered_bytes, pinning.pageable_bytes) == (PAGE, PAGE)
         assert backend.unregister_calls == []
-    with manager.acquire([extra]) as later:
+    with manager.acquire([fresh, extra]) as later:
         # Once the pageable lease closes, its entry is idle and evictable again.
-        assert later.registered_bytes == PAGE
-        assert len(backend.unregister_calls) == 1
+        assert (later.registered_bytes, later.pageable_bytes) == (2 * PAGE, 0)
+        assert _file_range_key(held) not in manager._file_cache.entries
     manager.clear()
 
 
@@ -997,46 +989,17 @@ def test_transfer_lease_holds_its_storage_until_synchronization_succeeds(backend
     assert synchronized == [device, device]
 
 
-def _checkpoint(tmp_path, nbytes: int, name: str = "model") -> FileTensor:
-    """A handle-free ``FileTensor`` over a safetensors checkpoint whose bytes follow a checkable pattern."""
-    path = tmp_path / f"{name}.safetensors"
-    header = b'{"w": {"dtype": "U8", "shape": [%d], "data_offsets": [0, %d]}}' % (nbytes, nbytes)
-    header += b" " * (-(8 + len(header)) % 8)
-    payload = (bytes(range(256)) * (nbytes // 256 + 1))[:nbytes]
-    path.write_bytes(len(header).to_bytes(8, "little") + header + payload)
-    entry = CheckpointManifest.open(path)["w"]
-    assert isinstance(entry, FileTensor)
-    return entry
-
-
-def _src_cpu(source: HostSource) -> torch.Tensor:
-    return source.read_cpu() if isinstance(source, FileTensor) else source
-
-
-def _src_key(source: HostSource) -> int | tuple[FileRef, int, int]:
-    return _file_range_key(source) if isinstance(source, FileTensor) else source.untyped_storage().data_ptr()
-
-
-def _transferred(manager: PinManager, tensor: HostSource) -> torch.Tensor:
-    """What a synchronous transfer of ``tensor`` delivers."""
-    destination = torch.zeros(tensor.shape, dtype=tensor.dtype)
-    manager.transfer(destination, tensor, non_blocking=False)
-    return destination
-
-
 def test_checkpoint_storage_pins_through_an_owned_copy(backend: FakeBackend, tmp_path) -> None:
     tensor = _checkpoint(tmp_path, 2 * PAGE - 100)
     expected_full = tensor.read_cpu()
     manager = PinManager(4 * PAGE, max_private_bytes=8 * PAGE, slab_bytes=2 * PAGE, backend=backend)
     (anonymous,) = _tensors((0, PAGE))
     with manager.acquire([tensor, anonymous]) as lease:
-        assert (lease.registered_bytes, lease.pageable_bytes) == (tensor.nbytes + PAGE, 0)
-        calls = dict(backend.register_calls)
-        assert calls.pop(anonymous.data_ptr()) == PAGE
-        # Checkpoint spans pack into a page-aligned Tier 2a slab.
-        ((copy_pointer, copy_size),) = calls.items()
+        assert (lease.registered_bytes, lease.pageable_bytes) == (tensor.nbytes, PAGE)
+        # Checkpoint spans pack into a page-aligned Tier 2a slab; plain CPU tensors stay pageable.
+        ((copy_pointer, copy_size),) = backend.register_calls
         assert copy_pointer % PAGE == 0 and copy_size == 2 * PAGE
-        assert manager.stats.pinned_bytes == 3 * PAGE and manager.stats.copy_bytes == 2 * PAGE
+        assert manager.stats.pinned_bytes == 2 * PAGE and manager.stats.copy_bytes == 2 * PAGE
         file_entry = manager._file_cache.entries[_file_range_key(tensor)]
         alloc = file_entry.alloc
         assert isinstance(alloc, ArenaAllocation)
@@ -1052,7 +1015,7 @@ def test_checkpoint_storage_pins_through_an_owned_copy(backend: FakeBackend, tmp
         torch.testing.assert_close(_transferred(manager, as_i16), expected_i16)
         torch.testing.assert_close(_transferred(manager, anonymous), anonymous)
     manager.clear()
-    assert set(backend.unregister_calls) == {copy_pointer, anonymous.data_ptr()}
+    assert backend.unregister_calls == [copy_pointer]
     assert alloc.released
     assert manager.stats.pinned_bytes == 0 and manager.stats.copy_bytes == 0
 
@@ -1231,8 +1194,9 @@ def test_a_buffered_allocation_warning_keeps_no_storage_alive(
 def test_same_key_waits_for_pending_fill_while_disjoint_acquires_proceed(
     backend: FakeBackend, tmp_path, monkeypatch,
 ) -> None:
-    tensor = _checkpoint(tmp_path, 2 * PAGE)
-    pinning, pageable = _tensors((0, PAGE), (2 * PAGE, PAGE))
+    tensor = _checkpoint(tmp_path, 2 * PAGE, "pending_main")
+    pinning = _checkpoint(tmp_path, PAGE, "disjoint_pin")
+    (pageable,) = _tensors((0, PAGE))
     manager = PinManager(8 * PAGE, slab_bytes=2 * PAGE, backend=backend)
     original = manager._reader.read_into
     leases: dict[str, PinLease] = {}
@@ -1251,55 +1215,34 @@ def test_same_key_waits_for_pending_fill_while_disjoint_acquires_proceed(
     def fill_while_others_acquire(requests):
         nonlocal fill_calls
         fill_calls += 1
-        same_key_waiter.start()
-        disjoint_pinner.start()
-        pager.start()
-        pager.join(2.0)
-        disjoint_pinner.join(2.0)
-        same_key_waiter.join(0.2)
-        during_fill.extend((pager.is_alive(), disjoint_pinner.is_alive(), same_key_waiter.is_alive()))
+        if fill_calls == 1:
+            same_key_waiter.start()
+            disjoint_pinner.start()
+            pager.start()
+            pager.join(2.0)
+            disjoint_pinner.join(2.0)
+            same_key_waiter.join(0.2)
+            during_fill.extend((pager.is_alive(), disjoint_pinner.is_alive(), same_key_waiter.is_alive()))
         original(requests)
 
     monkeypatch.setattr(manager._reader, "read_into", fill_while_others_acquire)
     with manager.acquire([tensor]) as lease:
         same_key_waiter.join(2.0)
         assert during_fill == [False, False, True]
-        assert fill_calls == 1
+        assert fill_calls == 2
         assert lease.registered_bytes == 2 * PAGE
         assert leases["same"].registered_bytes == 2 * PAGE
         assert leases["pinning"].registered_bytes == PAGE
-        assert backend.register_calls[-1] == (pinning.data_ptr(), PAGE)
     for other in leases.values():
         other.close()
-    manager.clear()
-
-
-def test_an_alias_of_pending_storage_is_rejected_during_the_fill(backend: FakeBackend, tmp_path, monkeypatch) -> None:
-    tensor = _checkpoint(tmp_path, 2 * PAGE)
-    anonymous, same_ptr_smaller = _tensors((0, 2 * PAGE), (0, PAGE))
-    manager = PinManager(8 * PAGE, slab_bytes=2 * PAGE, backend=backend)
-    original = manager._reader.read_into
-    rejected: list[bool] = []
-
-    def fill_while_an_alias_is_acquired(requests):
-        # The in-place storage is reserved/registered; a different-size range at
-        # the same base pointer is rejected during the unlocked fill window.
-        with pytest.raises(ValueError, match="Overlapping"):
-            manager.acquire([same_ptr_smaller], pin=False)
-        rejected.append(True)
-        original(requests)
-
-    monkeypatch.setattr(manager._reader, "read_into", fill_while_an_alias_is_acquired)
-    with manager.acquire([tensor, anonymous]) as lease:
-        assert rejected == [True] and lease.registered_bytes == 4 * PAGE
     manager.clear()
 
 
 def test_a_pinning_acquisition_of_registered_storage_does_not_wait_for_pending_fill(
     backend: FakeBackend, tmp_path, monkeypatch,
 ) -> None:
-    pending_tensor = _checkpoint(tmp_path, 2 * PAGE)
-    (cached,) = _tensors((0, PAGE))
+    pending_tensor = _checkpoint(tmp_path, 2 * PAGE, "pending_fast")
+    cached = _checkpoint(tmp_path, PAGE, "cached_fast")
     manager = PinManager(8 * PAGE, slab_bytes=2 * PAGE, backend=backend)
     with manager.acquire([cached]):
         pass
@@ -1331,8 +1274,8 @@ def test_a_pinning_acquisition_of_registered_storage_does_not_wait_for_pending_f
 def test_a_mixed_pinning_acquisition_waits_without_holding_cached_storage_early(
     backend: FakeBackend, tmp_path, monkeypatch,
 ) -> None:
-    pending_tensor = _checkpoint(tmp_path, 2 * PAGE)
-    (cached,) = _tensors((0, PAGE))
+    pending_tensor = _checkpoint(tmp_path, 2 * PAGE, "mixed_pending")
+    cached = _checkpoint(tmp_path, PAGE, "mixed_cached")
     manager = PinManager(8 * PAGE, slab_bytes=2 * PAGE, backend=backend)
     with manager.acquire([cached]):
         pass
@@ -1345,7 +1288,7 @@ def test_a_mixed_pinning_acquisition_waits_without_holding_cached_storage_early(
     def fill_while_mixed_waits(requests):
         mixed_thread.start()
         mixed_thread.join(0.2)
-        cached_reg = manager._in_place.entries[cached.data_ptr()]
+        cached_reg = manager._file_cache.entries[_file_range_key(cached)]
         observed.append((mixed_thread.is_alive(), cached_reg.leases))
         original(requests)
 
@@ -1359,22 +1302,6 @@ def test_a_mixed_pinning_acquisition_waits_without_holding_cached_storage_early(
         lease.close()
     manager.clear()
     assert manager.stats.active_leases == 0 and manager.stats.pinned_bytes == 0
-
-
-def test_registered_fast_path_rejects_different_size_alias(
-    manager: PinManager, backend: FakeBackend,
-) -> None:
-    cached, big, same_start_smaller = _tensors((0, PAGE), (PAGE, 2 * PAGE), (PAGE, PAGE))
-    with manager.acquire([cached, big]):
-        pass
-    assert len(backend.register_calls) == 2
-
-    with pytest.raises(ValueError, match="Overlapping"):
-        manager.acquire([cached, same_start_smaller])
-    assert manager._in_place.entries[cached.data_ptr()].leases == 0
-    assert cached.data_ptr() in manager._pinned_lru
-    assert manager._in_place.entries[big.data_ptr()].leases == 0
-    assert manager.stats.active_leases == 0
 
 
 def test_copy_registration_failure_frees_the_copy(backend: FakeBackend, tmp_path) -> None:
@@ -1400,24 +1327,6 @@ def test_capacity_refusal_stops_registering_the_rest_of_the_acquisition(backend:
     assert manager.stats.pinned_bytes == 0
 
 
-def test_runtime_capacity_goes_to_in_place_then_files_and_preserves_order_within_group(
-    backend: FakeBackend, tmp_path
-) -> None:
-    copy_a = _checkpoint(tmp_path, 2 * PAGE, "cap_copy_a")
-    copy_b = _checkpoint(tmp_path, 2 * PAGE, "cap_copy_b")
-    (anonymous,) = _tensors((0, 2 * PAGE))
-    backend.capacity = 2 * PAGE
-    manager = PinManager(8 * PAGE, slab_bytes=2 * PAGE, backend=backend)
-    # In-place misses run as a group first; file misses follow in request order.
-    with manager.acquire([copy_a, anonymous, copy_b]) as lease:
-        assert (lease.registered_bytes, lease.pageable_bytes) == (2 * PAGE, 4 * PAGE)
-        assert len(backend.register_calls) == 2 and manager.stats.registration_failures == 1
-        assert manager.stats.copy_bytes == 0
-        assert anonymous.data_ptr() in backend.registered
-    manager.clear()
-    assert manager.stats.pinned_bytes == 0
-
-
 def test_an_exhausted_runtime_is_found_before_the_rest_is_read(backend: FakeBackend, tmp_path, direct_reads) -> None:
     copies = [_checkpoint(tmp_path, 2 * PAGE, name) for name in ("first", "second", "third")]
     backend.capacity = PAGE
@@ -1427,20 +1336,6 @@ def test_an_exhausted_runtime_is_found_before_the_rest_is_read(backend: FakeBack
         assert direct_reads == []
         assert (lease.registered_bytes, lease.pageable_bytes) == (0, 6 * PAGE)
         assert manager.stats.pinned_bytes == 0
-    manager.clear()
-
-
-def test_budget_goes_to_in_place_then_first_file_requested(backend: FakeBackend, tmp_path) -> None:
-    copy_a = _checkpoint(tmp_path, 2 * PAGE, "b_copy_a")
-    copy_b = _checkpoint(tmp_path, 2 * PAGE, "b_copy_b")
-    (anonymous,) = _tensors((0, 2 * PAGE))
-    manager = PinManager(4 * PAGE, slab_bytes=2 * PAGE, backend=backend)
-    with manager.acquire([copy_a, anonymous, copy_b]) as lease:
-        assert (lease.registered_bytes, lease.pageable_bytes) == (4 * PAGE, 2 * PAGE)
-        assert len(backend.register_calls) == 2 and manager.stats.registration_failures == 0
-        assert manager.stats.copy_bytes == 2 * PAGE
-        assert _file_range_key(copy_a) in manager._file_cache.entries
-        assert _file_range_key(copy_b) not in manager._file_cache.entries
     manager.clear()
 
 
@@ -1499,14 +1394,6 @@ def test_an_acquisition_of_pending_storage_waits_until_it_registers(
     assert manager.stats.pinned_bytes == 0
 
 
-def _cleanup_retained_regions(before_keys: set[int]) -> None:
-    with host_region_mod._RETAINED_LOCK:
-        for key in set(host_region_mod._RETAINED_REGIONS) - before_keys:
-            retained = host_region_mod._RETAINED_REGIONS.pop(key, None)
-            if retained is not None:
-                retained.close()
-
-
 def test_failed_copy_unregistration_retains_slab_and_detaches(backend: FakeBackend, tmp_path) -> None:
     tensor = _checkpoint(tmp_path, 2 * PAGE)
     with host_region_mod._RETAINED_LOCK:
@@ -1553,15 +1440,18 @@ def test_asynchronous_transfer_of_pinned_storage_requires_a_lease(backend: FakeB
     tensor = _checkpoint(tmp_path, 2 * PAGE)
     expected = tensor.read_cpu()
     (anonymous,) = _tensors((0, PAGE))
+    anonymous.fill_(11)
     manager = PinManager(4 * PAGE, slab_bytes=2 * PAGE, backend=backend)
     with manager.acquire([tensor, anonymous]):
         pass
     destination = torch.zeros(2 * PAGE, dtype=torch.uint8, device="cuda")
-    # Idle registrations may be evicted at any moment, so an asynchronous read without a lease raises.
-    for source in (tensor, anonymous):
-        count = source.numel if isinstance(source, FileTensor) else source.numel()
-        with pytest.raises(RuntimeError, match="outside a lease"):
-            manager.transfer(destination[:count], source, non_blocking=True)
+    # Idle Tier 2a registrations may be evicted at any moment, so an asynchronous read without a lease raises.
+    with pytest.raises(RuntimeError, match="outside a lease"):
+        manager.transfer(destination, tensor, non_blocking=True)
+    # Plain CPU tensors are never pinned in place and transfer asynchronously without a pin lease.
+    manager.transfer(destination[:PAGE], anonymous, non_blocking=True)
+    torch.cuda.synchronize()
+    torch.testing.assert_close(destination[:PAGE].cpu(), anonymous)
     with manager.acquire([tensor], pin=False):
         manager.transfer(destination, tensor, non_blocking=True)
         torch.cuda.synchronize()
@@ -2127,20 +2017,21 @@ def _assert_close_entry_interrupt_retry(
 
 def test_interrupted_lease_close_retry_preserves_accounting(
     backend: FakeBackend,
+    tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    a, = _tensors((0, PAGE))
-    b, = _tensors((0, PAGE))
-    c, = _tensors((0, PAGE))
-    a_view = torch.empty(0, dtype=torch.uint8).set_(a.untyped_storage(), 0, (PAGE,), (1,))
-    local_manager = PinManager(2 * PAGE, backend=backend)
+    a = _checkpoint(tmp_path, PAGE, "int_close_a")
+    b = _checkpoint(tmp_path, PAGE, "int_close_b")
+    c = _checkpoint(tmp_path, PAGE, "int_close_c")
+    a_view = FileTensor(a.slice, torch.uint8, (PAGE,))
+    local_manager = PinManager(2 * PAGE, max_private_bytes=0, slab_bytes=PAGE, backend=backend)
     init_lease = local_manager.acquire([a])
     init_lease.close()
     lease = local_manager.acquire([a_view, b, c])
-    a_ptr = a_view.untyped_storage().data_ptr()
-    assert not local_manager._in_place.entries[a_ptr].drop_on_idle
+    a_key = _file_range_key(a)
+    assert not local_manager._file_cache.entries[a_key].drop_on_idle
     local_manager.forget([a_view])
-    assert local_manager._in_place.entries[a_ptr].drop_on_idle
+    assert local_manager._file_cache.entries[a_key].drop_on_idle
 
     orig_unregister = backend.unregister
     fail_once = True
@@ -2161,7 +2052,7 @@ def test_interrupted_lease_close_retry_preserves_accounting(
         assert lease.closed
         assert local_manager.stats.active_leases == 0
         assert local_manager.stats.registrations == 1
-        assert set(backend.registered) == {b.untyped_storage().data_ptr()}
+        assert _file_range_key(b) in local_manager._file_cache.entries
         local_manager.clear()
         assert local_manager.stats.registrations == 0
         assert backend.registered == {}
@@ -2170,38 +2061,7 @@ def test_interrupted_lease_close_retry_preserves_accounting(
     finally:
         fail_once = False
         monkeypatch.undo()
-        del a_view, b, c
-        gc.collect()
         local_manager.clear()
-
-
-def test_empty_view_into_idle_registered_storage_transfers_without_lease(
-    backend: FakeBackend,
-) -> None:
-    (base,) = _tensors((0, PAGE))
-    empty = base.narrow(0, PAGE, 0)
-    assert empty.numel() == 0
-    assert empty.untyped_storage().data_ptr() == base.untyped_storage().data_ptr()
-
-    manager = PinManager(2 * PAGE, backend=backend)
-    try:
-        # Leave the underlying storage registered with zero active leases.
-        with manager.acquire([base]):
-            pass
-        assert manager.stats.registrations == 1
-        assert manager.stats.active_leases == 0
-
-        copies: list[tuple[int, bool]] = []
-        fake_cuda_dst = SimpleNamespace(
-            device=torch.device("cuda", 0),
-            copy_=lambda src, *, non_blocking=False: copies.append((src.numel(), non_blocking)),
-        )
-        with manager.acquire([empty]) as lease:
-            assert (lease.registered_bytes, lease.pageable_bytes) == (0, 0)
-            manager.transfer(fake_cuda_dst, empty, non_blocking=True)  # type: ignore[arg-type]
-        assert copies == [(0, True)]
-    finally:
-        manager.clear()
 
 
 def test_leased_async_transfer_reuses_preresolved_view_without_manager_lock(
@@ -2517,7 +2377,7 @@ def test_open_lease_failure_rolls_back_created_and_promoted_cleanly(
         worker.join(5)
     assert worker_blocked == [True] and waiter_result == [2 * PAGE]
     manager.clear()
-    assert not manager._in_place.entries and not manager._file_cache.entries and not manager._in_flight
+    assert not manager._file_cache.entries and not manager._in_flight
     assert manager.stats.copy_bytes == 0 and manager.stats.private_copy_bytes == 0
     assert backend.registered == {}
 
@@ -2675,17 +2535,11 @@ def test_bounce_ring_clear_detaches_off_lock_and_drains_cleanly(
     assert backend.registered == {}
 
 
-@pytest.mark.parametrize("source_kind", ["in_place", "tier2a"])
 def test_sync_transfer_releases_manager_lock_during_copy(
-    backend: FakeBackend, tmp_path, source_kind: str,
+    backend: FakeBackend, tmp_path,
 ) -> None:
     manager = PinManager(8 * PAGE, slab_bytes=2 * PAGE, backend=backend)
-    if source_kind == "in_place":
-        (source_t,) = _tensors((0, 2 * PAGE))
-        source_t.copy_(torch.arange(2 * PAGE, dtype=torch.uint8) % 251)
-        source: HostSource = source_t
-    else:
-        source = _checkpoint(tmp_path, 2 * PAGE, "ckpt")
+    source = _checkpoint(tmp_path, 2 * PAGE, "ckpt")
 
     with manager.acquire([source]):
         pass
@@ -2722,17 +2576,19 @@ def test_sync_transfer_releases_manager_lock_during_copy(
 
 
 def test_bounce_ring_create_eviction_exception_cleans_state(
-    backend: FakeBackend, monkeypatch: pytest.MonkeyPatch,
+    backend: FakeBackend, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     backend.capacity = 192 * 1024
     manager = PinManager(
         256 * 1024,
+        max_private_bytes=0,
+        slab_bytes=192 * 1024,
         bounce_slots=2,
         bounce_slot_bytes=64 * 1024,
         min_bounce_bytes=64 * 1024,
         backend=backend,
     )
-    (idle_buf,) = _tensors((0, 192 * 1024))
+    idle_buf = _checkpoint(tmp_path, 192 * 1024, "bounce_evict_idle")
     with manager.acquire([idle_buf]):
         pass
 
@@ -2758,51 +2614,70 @@ def test_bounce_ring_create_eviction_exception_cleans_state(
 def test_rollback_acquire_preserves_registration_leased_by_another_thread(
     backend: FakeBackend, tmp_path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    (first_anon,) = _tensors((0, 2 * PAGE))
+    first_ckpt = _checkpoint(tmp_path, 2 * PAGE, "first_promo")
+    other_ckpt = _checkpoint(tmp_path, 2 * PAGE, "other_demote")
     second_ckpt = _checkpoint(tmp_path, 2 * PAGE, "second_ckpt")
-    manager = PinManager(8 * PAGE, slab_bytes=2 * PAGE, backend=backend)
-    first_ptr = first_anon.untyped_storage().data_ptr()
+    manager = PinManager(8 * PAGE, max_private_bytes=4 * PAGE, slab_bytes=2 * PAGE, backend=backend)
+    first_key = _file_range_key(first_ckpt)
+
+    # Demote first_ckpt to Tier 2b, then restore budget so acquire([first_ckpt, second_ckpt])
+    # promotes first_ckpt first and then fails while filling second_ckpt.
+    with manager.acquire([first_ckpt]):
+        pass
+    manager.max_pinned_bytes = 0
+    assert manager._file_cache.entries[first_key].tier is Tier.PRIVATE
+    manager.max_pinned_bytes = 8 * PAGE
+    with manager.acquire([other_ckpt]):
+        pass
 
     other_leases: list[PinLease] = []
     orig_read_into = manager._reader.read_into
 
-    def hijack_first_anon_during_fill(requests) -> None:
-        other_leases.append(manager.acquire([first_anon]))
+    def hijack_first_during_fill(requests) -> None:
+        other_leases.append(manager.acquire([first_ckpt]))
         orig_read_into(requests)
 
-    def fail_view(self: ArenaAllocation, tensor: torch.Tensor) -> torch.Tensor:
-        raise RuntimeError("injected view failure after hijack")
+    orig_view = ArenaAllocation.tensor_view
+    fail_view_calls = 0
 
-    monkeypatch.setattr(manager._reader, "read_into", hijack_first_anon_during_fill)
-    monkeypatch.setattr(ArenaAllocation, "tensor_view", fail_view)
+    def fail_second_view(self: ArenaAllocation, tensor: torch.Tensor) -> torch.Tensor:
+        nonlocal fail_view_calls
+        fail_view_calls += 1
+        if fail_view_calls >= 3:
+            raise RuntimeError("injected view failure after hijack")
+        return orig_view(self, tensor)
+
+    monkeypatch.setattr(manager._reader, "read_into", hijack_first_during_fill)
+    monkeypatch.setattr(ArenaAllocation, "tensor_view", fail_second_view)
     with pytest.raises(RuntimeError, match="injected view failure after hijack"):
-        manager.acquire([first_anon, second_ckpt])
+        manager.acquire([first_ckpt, second_ckpt])
 
     assert len(other_leases) == 1
-    assert first_ptr in manager._in_place.entries
-    assert not manager._in_place.entries[first_ptr].drop_on_idle
-    assert manager._in_place.entries[first_ptr].leases == 1
-    assert first_ptr in backend.registered
+    assert first_key in manager._file_cache.entries
+    entry = manager._file_cache.entries[first_key]
+    assert entry.tier is Tier.PINNED
+    assert not entry.drop_on_idle
+    assert entry.leases == 1
 
     other_leases[0].close()
-    assert first_ptr in manager._in_place.entries
-    assert not manager._in_place.entries[first_ptr].drop_on_idle
-    assert manager.stats.registrations == 1
+    assert first_key in manager._file_cache.entries
+    assert not entry.drop_on_idle
+    assert manager.stats.registrations >= 1
     manager.clear()
     assert backend.registered == {}
 
 
 def test_transient_transfer_enforces_lowered_budget_when_external_lease_closes(
-    backend: FakeBackend,
+    backend: FakeBackend, tmp_path: Path,
 ) -> None:
-    (src,) = _tensors((0, 2 * PAGE))
-    src.copy_(torch.arange(2 * PAGE, dtype=torch.uint8) % 251)
-    manager = PinManager(4 * PAGE, backend=backend)
+    src = _checkpoint(tmp_path, 2 * PAGE, "transient_src")
+    expected = src.read_cpu()
+    manager = PinManager(4 * PAGE, max_private_bytes=0, slab_bytes=2 * PAGE, backend=backend)
     ext_lease = manager.acquire([src])
     manager.max_pinned_bytes = 0
     assert manager.stats.pinned_bytes == 2 * PAGE
 
-    real_dst = torch.zeros_like(src)
+    real_dst = torch.zeros(src.shape, dtype=src.dtype)
     registered_during_copy: list[bool] = []
 
     class _ClosingDst:
@@ -2819,7 +2694,7 @@ def test_transient_transfer_enforces_lowered_budget_when_external_lease_closes(
     assert manager.stats.pinned_bytes == 0
     assert manager.stats.registrations == 0
     assert backend.registered == {}
-    torch.testing.assert_close(real_dst, src)
+    torch.testing.assert_close(real_dst, expected)
 
 
 def test_acquire_post_commit_error_closes_lease_without_double_rollback(
@@ -2848,7 +2723,6 @@ def test_acquire_post_commit_error_closes_lease_without_double_rollback(
     assert manager._leases == {}
     assert manager._leased_views == {}
     assert manager._pageable == {}
-    assert all(reg.leases == 0 for reg in manager._in_place.entries.values())
     assert all(priv.leases == 0 for priv in manager._file_cache.entries.values())
     manager.clear()
     assert backend.registered == {}
@@ -2857,25 +2731,25 @@ def test_acquire_post_commit_error_closes_lease_without_double_rollback(
 
 @pytest.mark.parametrize("new_budget", [0, 4 * PAGE])
 def test_lowered_budget_while_leased_evicts_and_retains_without_retry_on_close(
-    backend: FakeBackend, new_budget: int,
+    backend: FakeBackend, tmp_path: Path, new_budget: int,
 ) -> None:
-    with host_region_mod._RETAINED_STORAGES_LOCK:
-        before_keys = set(host_region_mod._RETAINED_STORAGES)
-    manager = PinManager(8 * PAGE, backend=backend)
-    (tensor,) = _tensors((0, 2 * PAGE))
-    ptr = tensor.untyped_storage().data_ptr()
+    with host_region_mod._RETAINED_LOCK:
+        before_keys = set(host_region_mod._RETAINED_REGIONS)
+    manager = PinManager(8 * PAGE, max_private_bytes=0, slab_bytes=2 * PAGE, backend=backend)
+    tensor = _checkpoint(tmp_path, 2 * PAGE, "lowered_retain")
     try:
         lease = manager.acquire([tensor])
-        backend.unregister_errors.add(ptr)
+        slab_ptr = next(iter(backend.registered))
+        backend.unregister_errors.add(slab_ptr)
         manager.max_pinned_bytes = new_budget
 
         assert len(backend.register_calls) == 1
         assert manager.stats.unregistration_failures == 0
         assert manager.stats.registrations == 1
         assert manager.stats.pinned_bytes == 2 * PAGE
-        assert ptr in backend.registered
+        assert slab_ptr in backend.registered
 
-        # Closing when budget is 0 attempts unregister once, retains storage without retry,
+        # Closing when budget is 0 attempts unregister once, retains slab without retry,
         # and drops the budget reservation; fitting entries stay cached.
         lease.close()
         if new_budget == 0:
@@ -2883,8 +2757,8 @@ def test_lowered_budget_while_leased_evicts_and_retains_without_retry_on_close(
             assert manager.stats.registrations == 0
             assert manager.stats.pinned_bytes == 0
             assert len(backend.unregister_calls) == 1
-            with host_region_mod._RETAINED_STORAGES_LOCK:
-                assert len(set(host_region_mod._RETAINED_STORAGES) - before_keys) == 1
+            with host_region_mod._RETAINED_LOCK:
+                assert len(set(host_region_mod._RETAINED_REGIONS) - before_keys) == 1
         else:
             assert manager.stats.unregistration_failures == 0
             assert manager.stats.registrations == 1
@@ -2893,7 +2767,7 @@ def test_lowered_budget_while_leased_evicts_and_retains_without_retry_on_close(
     finally:
         backend.unregister_errors.clear()
         manager.clear()
-        _cleanup_retained_storages(before_keys)
+        _cleanup_retained_regions(before_keys)
     assert manager.stats.registrations == 0
     assert manager.stats.pinned_bytes == 0
 
@@ -2923,34 +2797,25 @@ def test_try_alloc_tier2a_span_releases_allocation_on_base_exception(
 def test_clear_interrupt_releases_already_popped_tier2a_allocations(
     backend: FakeBackend, tmp_path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    ckpt = _checkpoint(tmp_path, 2 * PAGE, "clear_interrupt")
-    (anon,) = _tensors((0, 2 * PAGE))
+    first = _checkpoint(tmp_path, 2 * PAGE, "clear_interrupt_first")
+    second = _checkpoint(tmp_path, 2 * PAGE, "clear_interrupt_second")
     manager = PinManager(8 * PAGE, slab_bytes=2 * PAGE, backend=backend)
-    with manager.acquire([ckpt]):
+    with manager.acquire([first, second]):
         pass
-    with manager.acquire([anon]):
-        pass
-    alloc = manager._file_cache.entries[_file_range_key(ckpt)].alloc
-    assert isinstance(alloc, ArenaAllocation) and not alloc.released
+    alloc_first = manager._file_cache.entries[_file_range_key(first)].alloc
+    alloc_second = manager._file_cache.entries[_file_range_key(second)].alloc
+    assert not alloc_first.released and not alloc_second.released
 
-    orig_unregister = backend.unregister
-    interrupted = False
+    def interrupting_drain(_pending) -> None:
+        raise KeyboardInterrupt("injected clear interrupt")
 
-    def interrupting_unregister_once(pointer: int) -> None:
-        nonlocal interrupted
-        if not interrupted:
-            interrupted = True
-            raise KeyboardInterrupt("injected clear interrupt")
-        orig_unregister(pointer)
-
-    monkeypatch.setattr(backend, "unregister", interrupting_unregister_once)
+    monkeypatch.setattr(pin_module, "_drain_pending_staging", interrupting_drain)
     with pytest.raises(KeyboardInterrupt, match="injected clear interrupt"):
         manager.clear()
 
     monkeypatch.undo()
-    assert alloc.released
+    assert alloc_first.released and alloc_second.released
     assert manager.stats.copy_bytes == 0
-    manager.clear()
     assert manager.stats.pinned_bytes == 0
     assert backend.registered == {}
 
@@ -3005,80 +2870,16 @@ def test_eager_tier2b_promotion_streams_multi_tensor_batch_under_tight_private_b
     assert backend.registered == {}
 
 
-@pytest.mark.parametrize("pin_budget", [2 * PAGE, None])
-def test_acquire_processes_in_place_then_file_misses_separately(
-    backend: FakeBackend, tmp_path, pin_budget: int | None,
-) -> None:
-    ckpt_a = _checkpoint(tmp_path, PAGE, "prio_a")
-    ckpt_b = _checkpoint(tmp_path, PAGE, "prio_b")
-    (anon,) = _tensors((0, PAGE))
-    if pin_budget is None:
-        backend.capacity = 2 * PAGE
-    manager = PinManager(pin_budget, slab_bytes=PAGE, bounce_slots=0, backend=backend)
-    with manager.acquire([ckpt_a, anon, ckpt_b]) as lease:
-        assert (lease.registered_bytes, lease.pageable_bytes) == (2 * PAGE, PAGE)
-        assert manager.stats.copy_bytes == PAGE
-        assert anon.data_ptr() in backend.registered
-        assert _file_range_key(ckpt_a) in manager._file_cache.entries
-        assert _file_range_key(ckpt_b) not in manager._file_cache.entries
-    manager.clear()
-    assert backend.registered == {}
-
-
-def test_unfitting_checkpoint_does_not_starve_in_place(
-    backend: FakeBackend, tmp_path,
-) -> None:
-    ckpt_a = _checkpoint(tmp_path, PAGE, "unfit_a")
-    ckpt_b = _checkpoint(tmp_path, 4 * PAGE, "unfit_b")
-    (anon,) = _tensors((0, PAGE))
-    manager = PinManager(3 * PAGE, slab_bytes=PAGE, bounce_slots=0, backend=backend)
-    with manager.acquire([ckpt_a, ckpt_b, anon]) as lease:
-        assert (lease.registered_bytes, lease.pageable_bytes) == (2 * PAGE, 4 * PAGE)
-        assert manager.stats.copy_bytes == PAGE
-        assert anon.data_ptr() in backend.registered
-        assert _file_range_key(ckpt_a) in manager._file_cache.entries
-        assert _file_range_key(ckpt_b) not in manager._file_cache.entries
-    manager.clear()
-    assert backend.registered == {}
-
-
-def test_existing_slab_hole_does_not_strand_space_and_starve_anonymous(
-    backend: FakeBackend, tmp_path,
-) -> None:
-    keep = _checkpoint(tmp_path, 2 * PAGE, "hole_keep")
-    drop: FileTensor | None = _checkpoint(tmp_path, PAGE, "hole_drop")
-    ckpt_a = _checkpoint(tmp_path, 3 * PAGE, "hole_a")
-    ckpt_b = _checkpoint(tmp_path, PAGE, "hole_b")
-    (anon,) = _tensors((0, PAGE))
-
-    manager = PinManager(7 * PAGE, slab_bytes=3 * PAGE, bounce_slots=0, backend=backend)
-    with manager.acquire([keep, drop]):
-        pass
-    hold_keep = manager.acquire([keep])
-    manager.forget([drop])
-    assert manager.stats.pinned_bytes == 3 * PAGE
-    assert manager.stats.copy_bytes == 3 * PAGE
-    assert manager.stats.registrations == 1
-
-    with manager.acquire([ckpt_a, ckpt_b, anon]) as lease:
-        assert (lease.registered_bytes, lease.pageable_bytes) == (5 * PAGE, 0)
-        assert manager.stats.pinned_bytes == 7 * PAGE
-        assert manager.stats.copy_bytes == 6 * PAGE
-        assert anon.data_ptr() in backend.registered
-    hold_keep.close()
-    manager.clear()
-    assert backend.registered == {}
-
-
-def test_tier2a_recovers_full_budget_after_bounce_close_and_inplace_eviction(
+def test_tier2a_recovers_full_budget_after_bounce_close(
     backend: FakeBackend, tmp_path,
 ) -> None:
     ckpt_big = _checkpoint(tmp_path, 6 * PAGE, "recover_big")
-    (in_place,) = _tensors((0, 4 * PAGE))
-    manager = PinManager(6 * PAGE, slab_bytes=6 * PAGE, bounce_slots=2, bounce_slot_bytes=PAGE, backend=backend)
+    ckpt_small = _checkpoint(tmp_path, 4 * PAGE, "recover_small")
+    manager = PinManager(
+        6 * PAGE, max_private_bytes=0, slab_bytes=6 * PAGE, bounce_slots=2, bounce_slot_bytes=PAGE, backend=backend
+    )
 
-    # Hold in_place and enforce pin budget; internal arena max_bytes stays None (PinManager owns budgets).
-    with manager.acquire([in_place]):
+    with manager.acquire([ckpt_small]):
         manager.max_pinned_bytes = 6 * PAGE
         assert manager._tier2a.max_bytes is None
 
@@ -3168,52 +2969,14 @@ def test_independent_max_private_bytes_does_not_shrink_tier2a_headroom(
     assert backend.registered == {}
 
 
-def test_oversized_empty_tier2a_slab_trimmed_when_avail_2a_tightens(
-    backend: FakeBackend, tmp_path,
-) -> None:
-    ckpt_seed = _checkpoint(tmp_path, 4 * PAGE, "seed_4p")
-    ckpt_small = _checkpoint(tmp_path, 2 * PAGE, "small_2p")
-    (in_place,) = _tensors((0, 2 * PAGE))
-    (in_place_extra,) = _tensors((0, 2 * PAGE))
-
-    manager = PinManager(
-        6 * PAGE,
-        max_private_bytes=0,
-        slab_bytes=4 * PAGE,
-        bounce_slots=0,
-        backend=backend,
-    )
-    try:
-        with manager.acquire([ckpt_seed]):
-            pass
-        assert manager.stats.copy_bytes == 4 * PAGE
-
-        with manager.acquire([in_place]) as in_place_lease:
-            assert in_place_lease.registered_bytes == 2 * PAGE
-            # Evict the idle 4*PAGE Tier 2a entry; its 4*PAGE slab remains open and empty.
-            assert manager._evict_one_pinned_idle(protected=frozenset())
-            assert manager.stats.registrations == 1
-            assert manager.stats.copy_bytes == 4 * PAGE
-
-            # Acquire 2*PAGE in-place so avail_2a shrinks to 2*PAGE < 4*PAGE; the oversized
-            # empty 4*PAGE slab is trimmed and small_2p allocates a 2*PAGE slab.
-            with manager.acquire([in_place_extra]), manager.acquire([ckpt_small]) as ckpt_lease:
-                assert ckpt_lease.registered_bytes == 2 * PAGE
-                assert manager.stats.copy_bytes == 2 * PAGE
-                assert manager.stats.pinned_bytes == 6 * PAGE
-    finally:
-        manager.clear()
-    assert backend.registered == {}
-
-
 def test_concurrent_pin_budget_updates_do_not_permanently_cap_tier2a(
     backend: FakeBackend, tmp_path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     ckpt = _checkpoint(tmp_path, 2 * PAGE, "race_2a")
-    (in_place,) = _tensors((0, 2 * PAGE))
+    held = _checkpoint(tmp_path, 2 * PAGE, "race_2a_held")
     manager = PinManager(4 * PAGE, max_private_bytes=0, slab_bytes=2 * PAGE, backend=backend)
     try:
-        lease = manager.acquire([in_place])
+        lease = manager.acquire([held])
         manager.max_pinned_bytes = 0
         entered, release = threading.Event(), threading.Event()
         orig_evict = manager._evict_pinned_to_fit
@@ -3294,7 +3057,6 @@ def test_bounce_ring_refused_error_does_not_evict_idle_registrations(
     backend: FakeBackend, tmp_path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     idle_ckpt = _checkpoint(tmp_path, 64 * 1024, "bounce_refused_idle")
-    (idle_anon,) = _tensors((0, 64 * 1024))
     manager = PinManager(
         512 * 1024,
         slab_bytes=64 * 1024,
@@ -3303,10 +3065,10 @@ def test_bounce_ring_refused_error_does_not_evict_idle_registrations(
         backend=backend,
     )
     try:
-        with manager.acquire([idle_ckpt, idle_anon]):
+        with manager.acquire([idle_ckpt]):
             pass
         assert manager.stats.copy_bytes == 64 * 1024
-        assert manager.stats.registrations == 2
+        assert manager.stats.registrations == 1
 
         orig_reg = backend.register
 
@@ -3321,7 +3083,7 @@ def test_bounce_ring_refused_error_does_not_evict_idle_registrations(
 
         assert backend.unregister_calls == []
         assert manager.stats.copy_bytes == 64 * 1024
-        assert manager.stats.registrations == 2
+        assert manager.stats.registrations == 1
         assert manager.stats.registration_failures == 1
         assert manager.stats.bounce_bytes == 0
     finally:
@@ -4078,12 +3840,13 @@ def test_codex1_four_thread_same_key_in_flight_event_stress(
 
 
 def test_codex2_clear_does_not_deadlock_background_bounce_and_foreground_relay(
-    backend: FakeBackend,
+    backend: FakeBackend, tmp_path: Path,
 ) -> None:
     from piper_offload import _transfer_priority as transfer_priority
 
     manager = PinManager(
         8 * 64 * 1024,
+        slab_bytes=64 * 1024,
         bounce_slots=2,
         bounce_slot_bytes=64 * 1024,
         min_bounce_bytes=64 * 1024,
@@ -4091,7 +3854,7 @@ def test_codex2_clear_does_not_deadlock_background_bounce_and_foreground_relay(
     )
     ring = manager._get_or_create_bounce_ring()
     assert ring is not None
-    (relay_buf,) = _tensors((0, 64 * 1024))
+    relay_buf = _checkpoint(tmp_path, 64 * 1024, "fg_ckpt")
     dev = torch.device("cuda", 0)
     fg_entered = threading.Event()
     fg_release = threading.Event()
@@ -4279,190 +4042,3 @@ def test_concurrent_fast_acquire_during_tier2a_demotion_aborts_demote_cleanly(
         monkeypatch.undo()
         manager.clear()
     assert backend.registered == {}
-
-
-class _PausingUnregisterBackend(FakeBackend):
-    """Fake backend that rejects double-registration and can pause or interrupt unregisters."""
-
-    def __init__(
-        self, target_ptr: int, *, error_factory: Callable[[], BaseException] | None = None
-    ) -> None:
-        super().__init__()
-        self.target_ptr = target_ptr
-        self.pause_unregister = False
-        self._error_factory = error_factory
-        self.entered = threading.Event()
-        self.release = threading.Event()
-
-    def register(self, pointer: int, size: int) -> bool:
-        if pointer in self.registered:
-            raise HostRegistrationError("already registered", 700)
-        return super().register(pointer, size)
-
-    def unregister(self, pointer: int) -> None:
-        if pointer == self.target_ptr:
-            if self.pause_unregister:
-                self.pause_unregister = False
-                self.entered.set()
-                assert self.release.wait(5)
-            if self._error_factory is not None:
-                factory = self._error_factory
-                self._error_factory = None
-                raise factory()
-        super().unregister(pointer)
-
-
-def _run_paused_unregister_race(
-    manager: PinManager,
-    backend: _PausingUnregisterBackend,
-    tensor: torch.Tensor,
-    trigger_fn,
-    *,
-    expect_interrupt: bool = False,
-) -> tuple[list[tuple[int, int]], list[str]]:
-    backend.pause_unregister = True
-    caught: list[str] = []
-    errors: list[BaseException] = []
-    reacquired: list[tuple[int, int]] = []
-
-    def run_trigger() -> None:
-        try:
-            trigger_fn()
-        except KeyboardInterrupt as exc:
-            if expect_interrupt:
-                caught.append("KeyboardInterrupt")
-            else:
-                errors.append(exc)
-        except BaseException as exc:
-            errors.append(exc)
-
-    def run_reacquire() -> None:
-        try:
-            with manager.acquire([tensor]) as lease:
-                reacquired.append((lease.registered_bytes, lease.pageable_bytes))
-                torch.testing.assert_close(_transferred(manager, tensor), tensor)
-        except BaseException as exc:
-            errors.append(exc)
-
-    t_drop = threading.Thread(target=run_trigger)
-    t_drop.start()
-    assert backend.entered.wait(5)
-
-    t_acq = threading.Thread(target=run_reacquire)
-    t_acq.start()
-    time.sleep(0.03)
-    assert t_acq.is_alive()
-
-    backend.release.set()
-    t_drop.join(5)
-    t_acq.join(5)
-    assert not t_drop.is_alive() and not t_acq.is_alive()
-    assert not errors
-    return reacquired, caught
-
-
-@pytest.mark.parametrize("trigger", ["forget", "clear", "eviction"])
-def test_reacquire_waits_for_concurrent_unregister_in_forget_clear_and_eviction(trigger: str) -> None:
-    (tensor,) = _tensors((0, PAGE))
-    (filler,) = _tensors((0, PAGE))
-    (other,) = _tensors((0, PAGE))
-    tensor.fill_(7)
-    filler.fill_(8)
-    other.fill_(9)
-    target_ptr = tensor.untyped_storage().data_ptr()
-    backend = _PausingUnregisterBackend(target_ptr)
-    manager = PinManager(2 * PAGE, max_private_bytes=0, backend=backend)
-
-    def trigger_eviction() -> None:
-        with manager.acquire([other]) as lease:
-            assert lease.registered_bytes == PAGE
-
-    triggers = {
-        "forget": lambda: manager.forget([tensor]),
-        "clear": manager.clear,
-        "eviction": trigger_eviction,
-    }
-    try:
-        with manager.acquire([tensor]) as lease:
-            assert lease.registered_bytes == PAGE
-        if trigger == "eviction":
-            # Filler is newer in LRU, so acquiring other evicts tensor while leaving filler evictable.
-            with manager.acquire([filler]) as lease:
-                assert lease.registered_bytes == PAGE
-        assert target_ptr in backend.registered
-
-        reacquired, _ = _run_paused_unregister_race(manager, backend, tensor, triggers[trigger])
-        assert reacquired == [(PAGE, 0)]
-        assert target_ptr in backend.registered
-    finally:
-        backend.release.set()
-        manager.clear()
-    assert backend.registered == {}
-
-
-def test_interrupted_unregister_wakes_waiter_and_drains_before_reacquire() -> None:
-    (tensor,) = _tensors((0, PAGE))
-    tensor.fill_(5)
-    target_ptr = tensor.untyped_storage().data_ptr()
-    backend = _PausingUnregisterBackend(target_ptr, error_factory=KeyboardInterrupt)
-    manager = PinManager(2 * PAGE, max_private_bytes=0, backend=backend)
-    try:
-        with manager.acquire([tensor]) as lease:
-            assert lease.registered_bytes == PAGE
-
-        reacquired, caught = _run_paused_unregister_race(
-            manager, backend, tensor, manager.clear, expect_interrupt=True
-        )
-        assert caught == ["KeyboardInterrupt"]
-        assert reacquired == [(PAGE, 0)]
-        assert target_ptr in backend.registered
-        assert len(manager._cleanup.pending_unregisters) == 0
-    finally:
-        backend.release.set()
-        manager.clear()
-    assert backend.registered == {}
-
-
-def test_interrupted_unregister_retained_in_cleanup_state_and_finalized_on_gc() -> None:
-    def run_isolated(fail_on_gc: bool) -> tuple[weakref.ref[PinManager], FakeBackend, int, int]:
-        (tensor,) = _tensors((0, PAGE))
-        storage = tensor.untyped_storage()
-        target_ptr = storage.data_ptr()
-        storage_id = id(storage)
-        del storage
-        backend = _PausingUnregisterBackend(target_ptr, error_factory=KeyboardInterrupt)
-        if fail_on_gc:
-            backend.unregister_errors.add(target_ptr)
-        mgr = PinManager(2 * PAGE, max_private_bytes=0, backend=backend)
-        with mgr.acquire([tensor]) as lease:
-            assert lease.registered_bytes == PAGE
-        interrupted = False
-        try:
-            mgr.clear()
-        except KeyboardInterrupt:
-            interrupted = True
-        assert interrupted
-        assert len(mgr._cleanup.pending_unregisters) == 1
-        assert target_ptr in backend.registered
-        return weakref.ref(mgr), backend, target_ptr, storage_id
-
-    mgr_ref, ok_backend, ok_ptr, _ = run_isolated(fail_on_gc=False)
-    gc.collect()
-    assert mgr_ref() is None
-    assert ok_ptr not in ok_backend.registered
-    assert ok_backend.registered == {}
-
-    retained_id: int | None = None
-    try:
-        mgr2_ref, err_backend, err_ptr, retained_id = run_isolated(fail_on_gc=True)
-        gc.collect()
-        assert mgr2_ref() is None
-        assert err_ptr in err_backend.registered
-        with host_region_mod._RETAINED_STORAGES_LOCK:
-            retained = host_region_mod._RETAINED_STORAGES.get(retained_id)
-        assert retained is not None
-        assert retained.data_ptr() == err_ptr
-    finally:
-        if retained_id is not None:
-            with host_region_mod._RETAINED_STORAGES_LOCK:
-                host_region_mod._RETAINED_STORAGES.pop(retained_id, None)

@@ -938,13 +938,27 @@ def _assert_gpu_gathered_experts(
 
 
 @CUDA
-def test_cuda_non_default_stream_prefetch_overlap_and_d2d() -> None:
+def test_cuda_non_default_stream_prefetch_overlap_and_d2d(tmp_path: Path) -> None:
     device = torch.device("cuda")
     pin_mgr = PinManager(max_pinned_bytes=64 * 1024 * 1024, max_private_bytes=0)
     budget = VramBudget(16 * 1024 * 1024)
     schema = SlotSchema({"up": 512, "down": 256}, {"scale": (torch.float32, (16,))})
     experts = [
         _make_synthetic_expert(i, up_bytes=400 if i % 2 == 0 else 512, down_bytes=256, scale_len=16)
+        for i in range(6)
+    ]
+    ckpt_path = tmp_path / "moe_experts.safetensors"
+    _write_safetensors(
+        ckpt_path,
+        {
+            f"e{i}.{field}": tensor
+            for i, expert in enumerate(experts)
+            for field, tensor in expert.items()
+        },
+    )
+    manifest = CheckpointManifest.open(ckpt_path)
+    file_experts = [
+        {field: manifest[f"e{i}.{field}"] for field in ("up", "down", "scale")}
         for i in range(6)
     ]
     work_stream = torch.cuda.Stream(device=device)
@@ -957,7 +971,7 @@ def test_cuda_non_default_stream_prefetch_overlap_and_d2d() -> None:
             Uint8DualArena(3 * 1024, device=device, slot_bytes=768, alignment=256, budget=budget) as arena,
             ExpertSlabPool(arena, schema, max_slots=4, transfer_context=ctx, pin_manager=pin_mgr) as pool,
         ):
-            pool.register_group("moe", experts)
+            pool.register_group("moe", file_experts)
             # Prefetch [0], verify overlap + early break commits async pre-staged E1, then run overlap waves.
             assert pool.prefetch("moe", [0], bypass=False) == 1
             assert pin_mgr.stats.registrations > 0
