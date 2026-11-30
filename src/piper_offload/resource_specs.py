@@ -12,9 +12,10 @@ from typing import cast
 import torch
 from torch import nn
 
-from .adapter import Adapter, AdapterEntry
+from .adapter import Adapter
+from .host_param import StateDictValue
 from .model_offloader import ModelOffloader
-from .model_store import ModelEntry, ModelStore
+from .model_store import ModelStore
 from .offload_config import OffloadConfig, validate_offload_config
 from .protocols import ResourceStore
 
@@ -41,7 +42,7 @@ class ModelSpec[M: nn.Module]:
 
     key: str
     factory: Callable[[], M]
-    state_dict_factory: Callable[[], Mapping[str, ModelEntry]] | None = None
+    state_dict_factory: Callable[[], Mapping[str, StateDictValue]] | None = None
     estimated_cache_bytes: int = 0
     config: OffloadConfig = field(default_factory=OffloadConfig)
 
@@ -72,7 +73,7 @@ class ModelStoreSpec:
     """
 
     key: str
-    factory: Callable[[], nn.Module | Mapping[str, ModelEntry]]
+    factory: Callable[[], nn.Module | Mapping[str, StateDictValue]]
     estimated_cache_bytes: int = 0
 
     def build_store(self) -> ModelStore:
@@ -108,7 +109,7 @@ class AdapterSpec:
     """
 
     key: str
-    factory: Callable[[], Mapping[str, AdapterEntry]]
+    factory: Callable[[], Mapping[str, StateDictValue]]
     estimated_cache_bytes: int = 0
     dtype: torch.dtype | None = None
     allow_partial_targets: bool = False

@@ -15,34 +15,32 @@ from typing import Literal, Self
 import torch
 
 from .file_tensor import FileBackedTensor
-from .host_param import HostEntry
+from .host_param import StateDictValue
 from .lora import _validate_factor_pair
-from .parameter_delta import ParameterDelta, _validate_dense_entry
-from .parameter_value import ParameterValue, _validate_value_entry
+from .parameter_delta import ParameterDelta, _validate_dense_source
+from .parameter_value import ParameterValue, _validate_value_source
 from .tensor_adapter_registry import param_representation
 
 __all__ = [
     "Adapter",
-    "AdapterEntry",
     "AdapterTarget",
 ]
 
 type AdapterTarget = ParameterDelta | ParameterValue
-AdapterEntry = HostEntry
 
 type _InputPart = Literal["a", "b", "alpha", "dense", "value"]
-type _EntryInputs = dict[_InputPart, AdapterEntry]
-type _PlainEntry = torch.Tensor | FileBackedTensor
+type _TargetInputs = dict[_InputPart, StateDictValue]
+type _PlainSource = torch.Tensor | FileBackedTensor
 
 
 @dataclass(frozen=True, slots=True)
 class _DeltaInputs:
     """Validated additive inputs for one target, captured after every target validates."""
 
-    a: _PlainEntry | None
-    b: _PlainEntry | None
-    dense: _PlainEntry | None
-    alpha: _PlainEntry | None
+    a: _PlainSource | None
+    b: _PlainSource | None
+    dense: _PlainSource | None
+    alpha: _PlainSource | None
 
 
 # Reserved input suffix, target suffix, and role within that parameter.
@@ -121,7 +119,7 @@ class Adapter:
     @classmethod
     def from_state_dict(
         cls,
-        state_dict: Mapping[str, AdapterEntry],
+        state_dict: Mapping[str, StateDictValue],
         *,
         dtype: torch.dtype | None = None,
         allow_partial_targets: bool = False,
@@ -269,7 +267,7 @@ def _validate_part_structure[ValueT](groups: dict[str, dict[_InputPart, ValueT]]
             raise ValueError(f"Adapter target {name!r} cannot contain both a parameter delta and a value.")
 
 
-def _validate_alpha_entry(base: str, alpha: object) -> _PlainEntry:
+def _validate_alpha_source(base: str, alpha: object) -> _PlainSource:
     if isinstance(alpha, FileBackedTensor):
         if math.prod(alpha.shape) != 1:
             raise ValueError(
@@ -316,47 +314,47 @@ def _validate_alpha_entry(base: str, alpha: object) -> _PlainEntry:
 
 def _validate_target(
     name: str,
-    parts: _EntryInputs,
+    parts: _TargetInputs,
     *,
     dtype: torch.dtype | None,
-) -> AdapterEntry | _DeltaInputs:
+) -> StateDictValue | _DeltaInputs:
     """Validate one structurally checked target without reading payloads or ``.alpha``."""
     if "value" in parts:
         value = parts["value"]
-        _validate_value_entry(value, dtype=dtype)
+        _validate_value_source(value, dtype=dtype)
         return value
     a = b = alpha = dense = None
     if "a" in parts:
         # Pairing was checked by _validate_part_structure.
         a, b = _validate_factor_pair(parts["a"], parts["b"], dtype=dtype)
         if "alpha" in parts:
-            alpha = _validate_alpha_entry(name.removesuffix(".weight"), parts["alpha"])
+            alpha = _validate_alpha_source(name.removesuffix(".weight"), parts["alpha"])
             if a.shape[0] == 0:
                 raise ValueError("A rank-0 LoRA factor has no rank for its alpha to scale.")
     if "dense" in parts:
-        dense = _validate_dense_entry(parts["dense"], dtype=dtype)
+        dense = _validate_dense_source(parts["dense"], dtype=dtype)
     return _DeltaInputs(a=a, b=b, dense=dense, alpha=alpha)
 
 
-def _read_alpha_scalar(alpha: _PlainEntry) -> float:
+def _read_alpha_scalar(alpha: _PlainSource) -> float:
     if isinstance(alpha, FileBackedTensor):
         return float(alpha.read_cpu(max_bytes=16).item())
     return float(alpha.item())
 
 
 def _capture_target(
-    target: AdapterEntry | _DeltaInputs,
+    target: StateDictValue | _DeltaInputs,
     *,
     dtype: torch.dtype | None,
     scale_parameter_values: bool,
 ) -> AdapterTarget:
     if not isinstance(target, _DeltaInputs):
-        return ParameterValue.from_entry(
+        return ParameterValue.from_tensor(
             target,
             dtype=dtype,
             scale_with_strength=scale_parameter_values,
         )
-    return ParameterDelta.from_entries(
+    return ParameterDelta.from_tensors(
         a=target.a,
         b=target.b,
         dense=target.dense,

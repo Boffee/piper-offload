@@ -955,7 +955,7 @@ class TestConvRotTrellisDTensorProjection:
                     "dtype": v_w.dtype,
                 },
             )
-            host_state, _sig, _dtype = PiperQuantizedAdapter.capture_entry(q_entry)
+            host_state, _sig, _dtype = PiperQuantizedAdapter.capture_checkpoint_tensor(q_entry)
             host_bits = host_state.storage[0]
             assert isinstance(host_bits, FileBackedTensor)
 

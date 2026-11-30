@@ -826,7 +826,7 @@ def test_trellis_entry_corrupt_file_row_widths_rejected_before_gpu_kernel(
         metadata={"block_size": tp.block_size, "group_size": tp.group_size, "dtype": tp.dtype},
         active_type=ConvRotInt8Tensor,
     )
-    host_state, _sig, _dt = PiperQuantizedAdapter.capture_entry(entry)
+    host_state, _sig, _dt = PiperQuantizedAdapter.capture_checkpoint_tensor(entry)
     gpu_state = PiperQuantizedAdapter.alloc_gpu(host_state, torch.device("cuda:0"))
     kernel_calls = 0
 

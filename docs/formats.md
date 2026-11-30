@@ -104,7 +104,7 @@ handles every `piper_kernels.weights.QuantizedWeight` subclass uniformly via the
   device/copy, or transcode ops automatically offloads (and transcodes on GPU
   activation when `default_active_type` or `QuantizedCheckpointTensor.active_type` differs
   from the storage class) without registering a separate offload adapter.
-- **Handle-free structured entries ([entries.py](../src/piper_offload/entries.py)).**
+- **Quantized checkpoint tensors ([quantized_checkpoint_tensor.py](../src/piper_offload/quantized_checkpoint_tensor.py)).**
   `QuantizedCheckpointTensor(wrapper_type, storage, metadata, logical_shape=None, *, active_type=None)`
   passes `FileBackedTensor` or RAM storage slots into `ModelStore.from_state_dict()` and
   `Adapter.from_state_dict()` without reading or reconstructing quantized tensors

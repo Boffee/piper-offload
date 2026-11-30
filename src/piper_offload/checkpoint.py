@@ -24,8 +24,8 @@ from piper_kernels.weights import QuantizedWeight
 from piper_kernels.weights.gguf import GgufTensor
 
 from ._host_region import _validate_int
-from .entries import QuantizedCheckpointTensor
 from .file_tensor import FileBackedTensor, FileRef
+from .quantized_checkpoint_tensor import QuantizedCheckpointTensor
 
 _DTYPES: dict[str, torch.dtype] = {
     "BF16": torch.bfloat16,

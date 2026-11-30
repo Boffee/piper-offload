@@ -32,7 +32,7 @@ __all__ = [
 ]
 
 
-def _validate_factor_entry(
+def _validate_factor_source(
     name: str,
     source: object,
     *,
@@ -78,8 +78,8 @@ def _validate_factor_pair(
     dtype: torch.dtype | None,
 ) -> tuple[_FactorSource, _FactorSource]:
     """Validate one A/B entry pair and its shared rank without disk I/O."""
-    a_source = _validate_factor_entry("LoRA A", a, dtype=dtype)
-    b_source = _validate_factor_entry("LoRA B", b, dtype=dtype)
+    a_source = _validate_factor_source("LoRA A", a, dtype=dtype)
+    b_source = _validate_factor_source("LoRA B", b, dtype=dtype)
     shape_a = tuple(a_source.shape)
     shape_b = tuple(b_source.shape)
     if len(shape_a) != 2 or len(shape_b) != 2 or shape_a[0] != shape_b[1]:
@@ -148,7 +148,7 @@ def _validate_factor_scaling(scaling: float) -> None:
         raise ValueError(f"LoRA scaling must be finite; got {scaling}.")
 
 
-def _capture_plain_entry(
+def _capture_plain_source(
     source: _FactorSource,
     *,
     dtype: torch.dtype | None,
@@ -159,7 +159,7 @@ def _capture_plain_entry(
     handle-free and must already match it.
     """
     if isinstance(source, FileBackedTensor):
-        return HostParam.from_entry(source)
+        return HostParam.capture(source)
     tensor = source if dtype is None or source.dtype is dtype else source.to(dtype=dtype)
     return HostParam(nn.Parameter(tensor, requires_grad=False))
 
@@ -170,10 +170,9 @@ class LoRAFactor:
 
     ``a`` is the ``(rank, in_dim)`` down-projection and ``b`` the
     ``(out_dim, rank)`` up-projection, each held as a :class:`HostParam`.
-    :meth:`from_tensors` and :meth:`from_entries` validate the stored pair
-    before capture; direct construction enforces the same invariant. The match
-    against a concrete target shape is checked separately, where the target is
-    known.
+    :meth:`from_tensors` validates the pair before capture. Direct construction
+    enforces the same invariant. Matching against a concrete target shape
+    happens when the target is known.
 
     Merge targets accept a product that broadcasts to their logical shape
     when their tensor adapter supports it.
@@ -200,7 +199,7 @@ class LoRAFactor:
         _validate_factor_hosts(self.a, self.b)
 
     @classmethod
-    def from_entries(
+    def from_tensors(
         cls,
         a: torch.Tensor | FileBackedTensor,
         b: torch.Tensor | FileBackedTensor,
@@ -208,7 +207,10 @@ class LoRAFactor:
         dtype: torch.dtype | None = None,
         alpha: float | None = None,
     ) -> Self:
-        """Validate and capture one factor pair from tensors or :class:`FileBackedTensor`s."""
+        """Capture dense RAM or file-backed factors with intrinsic scaling of ``alpha / rank`` when supplied."""
+        for name, source in (("LoRA A", a), ("LoRA B", b)):
+            if not isinstance(source, (torch.Tensor, FileBackedTensor)):
+                raise ValueError(f"{name} must be a torch.Tensor or FileBackedTensor; got {type(source).__name__}.")
         if dtype is not None and not dtype.is_floating_point:
             raise ValueError(f"LoRA dtype must be floating-point; got {dtype}.")
         if alpha is not None:
@@ -218,25 +220,10 @@ class LoRAFactor:
         if alpha is not None and rank == 0:
             raise ValueError("A rank-0 LoRA factor has no rank for its alpha to scale.")
         return cls(
-            _capture_plain_entry(a, dtype=dtype),
-            _capture_plain_entry(b, dtype=dtype),
+            _capture_plain_source(a, dtype=dtype),
+            _capture_plain_source(b, dtype=dtype),
             1.0 if alpha is None else alpha / rank,
         )
-
-    @classmethod
-    def from_tensors(
-        cls,
-        a: torch.Tensor,
-        b: torch.Tensor,
-        *,
-        dtype: torch.dtype | None = None,
-        alpha: float | None = None,
-    ) -> Self:
-        """Validate and capture one factor pair, dividing ``alpha`` by the rank it just validated."""
-        for name, tensor in (("LoRA A", a), ("LoRA B", b)):
-            if not isinstance(tensor, torch.Tensor):
-                raise ValueError(f"{name} must be a torch.Tensor; got {type(tensor).__name__}.")
-        return cls.from_entries(a, b, dtype=dtype, alpha=alpha)
 
     @property
     def cache_bytes(self) -> int:
@@ -276,8 +263,8 @@ class ScaledLoRAFactor:
     @classmethod
     def from_tensors(
         cls,
-        a: torch.Tensor,
-        b: torch.Tensor,
+        a: torch.Tensor | FileBackedTensor,
+        b: torch.Tensor | FileBackedTensor,
         strength: float,
     ) -> Self:
         """Capture unbound adapter tensors and bind them to ``strength``.

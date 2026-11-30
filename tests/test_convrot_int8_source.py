@@ -32,7 +32,7 @@ def test_transcoded_sources_reject_permanent_updates() -> None:
     trellis = _make_trellis_weight(32, 64, block_size=16, group_size=64, seed=1)
     tensors, meta = trellis.as_storage()
     entry = QuantizedCheckpointTensor(type(trellis), tensors, meta, active_type=ConvRotInt8Tensor)
-    host = HostParam.from_entry(entry)
+    host = HostParam.capture(entry)
     with pytest.raises(ValueError, match="Permanent updates to transcoded ConvRotTrellisTensor"):
         PiperQuantizedAdapter.validate_permanent_update(host.host_state)
 

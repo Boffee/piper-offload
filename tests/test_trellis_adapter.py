@@ -118,7 +118,7 @@ class TestTrellisTranscodeSource:
         assert entry.resolved_active_type is ConvRotInt8Tensor
         assert entry.nbytes == ROWS * 2 * 148 + ROWS * 2 + ROWS * 4 + 4
 
-        host = HostParam.from_entry(entry)
+        host = HostParam.capture(entry)
         assert host.logical_shape == (ROWS, 2 * BLOCK_SIZE)
         assert host.compute_dtype is torch.bfloat16
         assert host.cache_bytes == entry.nbytes
@@ -149,12 +149,12 @@ class TestTrellisTranscodeSource:
         assert inst.params["a.weight"].gpu_target_bytes != inst.params["b.weight"].gpu_target_bytes
 
     def test_transcoded_target_layout_matches_across_rates_block_sizes_and_variable_rows(self) -> None:
-        uniform = HostParam.from_entry(_trellis_entry(5, num_bytes=148))
-        other_rate = HostParam.from_entry(_trellis_entry(5, num_bytes=116))
-        other_block_size = HostParam.from_entry(_trellis_entry(5, blocks=2, block_size=128, num_bytes=76))
-        variable = HostParam.from_entry(_variable_row_entry(5))
-        other_group_size = HostParam.from_entry(_trellis_entry(5, group_size=64))
-        with_act_scale = HostParam.from_entry(_trellis_entry(5, act_scale=0.1))
+        uniform = HostParam.capture(_trellis_entry(5, num_bytes=148))
+        other_rate = HostParam.capture(_trellis_entry(5, num_bytes=116))
+        other_block_size = HostParam.capture(_trellis_entry(5, blocks=2, block_size=128, num_bytes=76))
+        variable = HostParam.capture(_variable_row_entry(5))
+        other_group_size = HostParam.capture(_trellis_entry(5, group_size=64))
+        with_act_scale = HostParam.capture(_trellis_entry(5, act_scale=0.1))
 
         assert uniform.target_layout == other_rate.target_layout
         assert uniform.target_layout == other_block_size.target_layout
@@ -291,14 +291,14 @@ class TestTrellisActivation:
     def test_refill_reuses_the_target_and_carries_the_activation_scale(self) -> None:
         first = _trellis_entry(8, num_bytes=148, act_scale=0.05)
         second = _trellis_entry(9, num_bytes=116, act_scale=0.25)
-        backing = HostParam.from_entry(first)
+        backing = HostParam.capture(first)
         state = backing.allocate_gpu_storage(torch.device("cuda"))
         assert not hasattr(state, "staging")
         actual = param_representation(backing.make_gpu_param(state))
         backing.copy_to_gpu(state)
         qdata_pointer = actual.qdata.data_ptr()
 
-        HostParam.from_entry(second).copy_to_gpu(state)
+        HostParam.capture(second).copy_to_gpu(state)
         torch.cuda.synchronize()
 
         expected = _decode(second)
@@ -311,13 +311,13 @@ class TestTrellisActivation:
     def test_refill_reuses_target_across_different_block_sizes(self) -> None:
         first = _trellis_entry(30, blocks=1, block_size=256, num_bytes=148)
         second = _trellis_entry(31, blocks=2, block_size=128, num_bytes=76)
-        backing = HostParam.from_entry(first)
+        backing = HostParam.capture(first)
         state = backing.allocate_gpu_storage(torch.device("cuda"))
         actual = param_representation(backing.make_gpu_param(state))
         backing.copy_to_gpu(state)
         qdata_pointer = actual.qdata.data_ptr()
 
-        HostParam.from_entry(second).copy_to_gpu(state)
+        HostParam.capture(second).copy_to_gpu(state)
         torch.cuda.synchronize()
 
         expected = _decode(second)
@@ -328,7 +328,7 @@ class TestTrellisActivation:
     @CUDA
     def test_lora_merges_into_the_decoded_target(self) -> None:
         entry = _trellis_entry(10)
-        backing = HostParam.from_entry(entry)
+        backing = HostParam.capture(entry)
         a, b, strength = torch.randn(4, BLOCK_SIZE), torch.randn(ROWS, 4), 0.25
         transform = LoRATransform([ScaledLoRAFactor.from_tensors(a, b, strength)])
         transform.validate_host_param(backing)
@@ -378,14 +378,14 @@ class TestTrellisActivation:
         second = _variable_row_entry(
             13, blocks=2, widths=[116] * 32 + [148] * 32, act_scale=0.25
         )
-        backing = HostParam.from_entry(first)
+        backing = HostParam.capture(first)
         state = backing.allocate_gpu_storage(torch.device("cuda"))
         assert not hasattr(state, "staging")
         actual = param_representation(backing.make_gpu_param(state))
         backing.copy_to_gpu(state, non_blocking=True)
         qdata_pointer = actual.qdata.data_ptr()
 
-        HostParam.from_entry(second).copy_to_gpu(state, non_blocking=True)
+        HostParam.capture(second).copy_to_gpu(state, non_blocking=True)
         torch.cuda.synchronize()
 
         expected = _decode(second)
@@ -398,7 +398,7 @@ class TestTrellisActivation:
     def test_variable_row_two_bit_activation_and_refill_decode_into_convrot_int8(self) -> None:
         first = _variable_row_entry(22, blocks=2, widths=[68] * 32 + [132] * 32)
         second = _variable_row_entry(23, blocks=2, widths=[100] * 32 + [68] * 32)
-        backing = HostParam.from_entry(first)
+        backing = HostParam.capture(first)
         state = backing.allocate_gpu_storage(torch.device("cuda"))
         actual = param_representation(backing.make_gpu_param(state))
 
@@ -408,7 +408,7 @@ class TestTrellisActivation:
         assert torch.equal(actual.qdata, expected_first.qdata)
         assert torch.equal(actual.scale, expected_first.scale)
 
-        HostParam.from_entry(second).copy_to_gpu(state, non_blocking=True)
+        HostParam.capture(second).copy_to_gpu(state, non_blocking=True)
         torch.cuda.synchronize()
         expected_second = _decode(second)
         assert torch.equal(actual.qdata, expected_second.qdata)
@@ -628,7 +628,7 @@ class TestTrellisActivation:
             metadata={"block_size": BLOCK_SIZE, "group_size": GROUP_SIZE, "dtype": torch.bfloat16},
             active_type=ConvRotInt8Tensor,
         )
-        host = HostParam.from_entry(entry)
+        host = HostParam.capture(entry)
         gpu_state = host.allocate_gpu_storage(torch.device("cuda"))
         with pytest.raises(ValueError, match="variable-row widths"):
             PiperQuantizedAdapter.copy_to_gpu(host.host_state, gpu_state)

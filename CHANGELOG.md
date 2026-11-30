@@ -12,6 +12,16 @@ All notable changes to Piper Offload are documented here. Versions follow the po
   `CheckpointTensor` protocol for logical output-row splits. Use `from_state_dict`
   in place of `from_entries` on `ModelStore` and `Adapter`, and pass
   `state_dict_factory=...` in place of `entries=...` on `ModelSpec`.
+- Breaking: Use `piper_offload.StateDictValue` for model and adapter capture in place of
+  `ModelEntry`, `AdapterEntry`, or the internal `HostEntry`. Use
+  `LoRAFactor.from_tensors()`, `ParameterDelta.from_tensors()`, and
+  `ParameterValue.from_tensor()` for both in-memory and file-backed inputs.
+  These replace the separate `from_entries()` and `from_entry()` constructors.
+  The `piper_offload.entries` module moved to
+  `piper_offload.quantized_checkpoint_tensor`. The top-level
+  `piper_offload.QuantizedCheckpointTensor` import stays the same. Low-level
+  capture methods are now `HostParam.capture()` and
+  `PiperQuantizedAdapter.capture_checkpoint_tensor()`.
 - Collapsed the tensor-adapter hierarchy to a closed built-in set
   (`RegularAdapter`, `PiperQuantizedAdapter`, `DTensorAdapter`):
   - Removed public `register_adapter` and top-level `TensorAdapter` exports;
@@ -49,17 +59,17 @@ All notable changes to Piper Offload are documented here. Versions follow the po
 
 ### Added
 
-- Added entry-backed resource specs: `ModelSpec(state_dict_factory=...)` binds
+- Added state-dict factories for resource specs. `ModelSpec(state_dict_factory=...)` binds
   `ModelStore.from_state_dict(state_dict_factory())` onto the shell returned by `factory`
   under `config`, so a `ModelCache` can cache a `LazyStateDict`-backed
   runtime without a custom spec or reading weight payloads at build.
-  `ModelStoreSpec` factories may return a flat entry mapping as well as a
-  module, and `AdapterSpec` factories may return `AdapterEntry` mappings
+  `ModelStoreSpec` factories may return a flat state dict as well as a
+  module, and `AdapterSpec` factories may return `StateDictValue` mappings
   (built with `Adapter.from_state_dict()`). Existing specs are unchanged.
 - Added handle-free store and adapter ingestion (`ModelStore.from_state_dict()`,
   `ModelStore.entry_names`, `ModelStore.schema()`, `EntrySchema`,
-  `Adapter.from_state_dict()`, `AdapterEntry`, `LoRAFactor.from_entries()`,
-  `ParameterDelta.from_entries()`, `ParameterValue.from_entry()`,
+  `Adapter.from_state_dict()`, `StateDictValue`, `LoRAFactor.from_tensors()`,
+  `ParameterDelta.from_tensors()`, `ParameterValue.from_tensor()`,
   `QuantizedCheckpointTensor`, and `HostParam`-driven activation planning):
   `ModelStore.from_state_dict()` and `Adapter.from_state_dict()` construct reusable
   stores and adapters directly from `FileBackedTensor`, `QuantizedCheckpointTensor`, and frozen
@@ -337,7 +347,6 @@ All notable changes to Piper Offload are documented here. Versions follow the po
   gradient-tracking, tensor-subclass, and boolean alphas, and raising
   `ValueError` for meta, complex, and non-finite ones), and raises `TypeError` instead of `ValueError` for
   factor, delta, or value inputs of an unsupported type.
-  `ModelEntry` and `AdapterEntry` are now the same type alias.
 
 ### Fixed
 

@@ -96,11 +96,9 @@ def _slice_with_cpu_slots(
     return new_storage, dict(plan.metadata)
 
 
-def _validate_entry_tensor_field(
+def _validate_storage_slot(
     value: object,
     name: str,
-    *,
-    require_contiguous: bool = True,
 ) -> FileBackedTensor | torch.Tensor:
     if isinstance(value, FileBackedTensor):
         return value
@@ -113,7 +111,7 @@ def _validate_entry_tensor_field(
             raise ValueError(f"{name} must reside on CPU or be a FileBackedTensor, got {value.device}.")
         if value.layout is not torch.strided:
             raise ValueError(f"{name} must use strided layout, got {value.layout}.")
-        if require_contiguous and not value.is_contiguous():
+        if not value.is_contiguous():
             raise ValueError(f"{name} must be contiguous.")
         return value
     raise TypeError(f"{name} must be a FileBackedTensor or plain torch.Tensor, got {type(value).__name__}.")
@@ -126,7 +124,7 @@ def _check_max_bytes(values: tuple[FileBackedTensor | torch.Tensor | None, ...],
     total_file_bytes = sum(val.nbytes for val in values if isinstance(val, FileBackedTensor))
     if total_file_bytes > max_bytes:
         raise ValueError(
-            f"Reading file-backed entry requires {total_file_bytes} bytes, exceeding max_bytes={max_bytes}."
+            f"Reading file-backed weight requires {total_file_bytes} bytes, exceeding max_bytes={max_bytes}."
         )
 
 
@@ -178,11 +176,7 @@ def _validate_quantized_storage(storage: object) -> dict[str, FileBackedTensor |
     for key, value in storage.items():
         if not isinstance(key, str) or not key:
             raise ValueError(f"QuantizedCheckpointTensor.storage keys must be non-empty strings, got {key!r}.")
-        validated[key] = _validate_entry_tensor_field(
-            value,
-            f"QuantizedCheckpointTensor.storage[{key!r}]",
-            require_contiguous=True,
-        )
+        validated[key] = _validate_storage_slot(value, f"QuantizedCheckpointTensor.storage[{key!r}]")
     return validated
 
 

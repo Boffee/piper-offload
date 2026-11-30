@@ -1,10 +1,13 @@
 # Applying adapters
 
 An `Adapter` is reusable host state containing LoRA factors, full-rank additive
-deltas, complete parameter values, or a combination. Pass a state dict of frozen PyTorch
-tensors, `FileBackedTensor` descriptors, or `QuantizedCheckpointTensor` descriptors
-to `Adapter.from_state_dict()`. Apply it for one model use through
-`ModelCache`, or permanently with `merge_adapter()`.
+deltas, complete parameter values, or a combination. `Adapter.from_state_dict()`
+accepts the same `Mapping[str, StateDictValue]` as `ModelStore.from_state_dict()`.
+LoRA factors and dense deltas accept frozen plain PyTorch tensors or
+`FileBackedTensor` descriptors. Replacement values also accept supported
+structured tensors and `QuantizedCheckpointTensor` descriptors. Apply an
+adapter for one model use through `ModelCache`, or permanently with
+`merge_adapter()`.
 
 This guide covers targeting and application. See [models](models.md) for cache
 lifetime, [formats](formats.md) for quantized capabilities, and the
@@ -121,8 +124,8 @@ deltas, and values on disk.
 inputs and structured values rather than reading or decoding to cast. For
 parameter names that themselves end in reserved suffixes, construct
 `Adapter(targets=...)` with explicit `ParameterDelta` or `ParameterValue`
-objects (`LoRAFactor.from_entries()`, `ParameterDelta.from_entries()`,
-`ParameterValue.from_entry()`). Their contracts live in
+objects (`LoRAFactor.from_tensors()`, `ParameterDelta.from_tensors()`,
+`ParameterValue.from_tensor()`). Their contracts live in
 [adapter.py](../src/piper_offload/adapter.py),
 [parameter_delta.py](../src/piper_offload/parameter_delta.py), and
 [parameter_value.py](../src/piper_offload/parameter_value.py).

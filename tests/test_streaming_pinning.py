@@ -323,7 +323,7 @@ def test_quantized_replacements_pin_payload_and_metadata_without_conversion(
         storage={name: state_dict[name] for name in raw_tensors},
         metadata=dict(host_state.meta.metadata),
     )
-    backing = ParameterValue.from_entry(q_entry).backing
+    backing = ParameterValue.from_tensor(q_entry).backing
 
     class _Unit(nn.Module):
         def __init__(self) -> None:

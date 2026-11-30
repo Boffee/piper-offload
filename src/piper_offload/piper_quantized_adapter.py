@@ -32,9 +32,9 @@ from piper_kernels.weights.sharding import shard_quantized_weight, trellis_row_s
 from torch import nn
 
 from ._nvfp4_projection import _narrow_axes, project_nvfp4_storage
-from .entries import QuantizedCheckpointTensor, apply_row_slice_plan, weight_capabilities
 from .file_tensor import FileBackedTensor, narrow_file_tensor_contiguous
 from .pin_manager import HostSource
+from .quantized_checkpoint_tensor import QuantizedCheckpointTensor, apply_row_slice_plan, weight_capabilities
 from .tensor_adapters import (
     RegularAdapter,
     TensorAdapter,
@@ -1058,30 +1058,30 @@ class PiperQuantizedAdapter(TensorAdapter[StructuredHost, StructuredGpu | torch.
         )
 
     @classmethod
-    def capture_entry(
+    def capture_checkpoint_tensor(
         cls,
-        entry: QuantizedCheckpointTensor,
+        source: QuantizedCheckpointTensor,
     ) -> tuple[StructuredHost, tuple[object, object], torch.dtype]:
         """Capture a :class:`QuantizedCheckpointTensor` into host state without reading file slots."""
-        if not isinstance(entry, QuantizedCheckpointTensor):
-            raise TypeError(f"Expected QuantizedCheckpointTensor, got {type(entry).__name__}.")
+        if not isinstance(source, QuantizedCheckpointTensor):
+            raise TypeError(f"Expected QuantizedCheckpointTensor, got {type(source).__name__}.")
         storage: tuple[StructuredSlot | None, ...] = tuple(
             slot
-            if isinstance(slot := entry.storage[name], FileBackedTensor)
+            if isinstance(slot := source.storage[name], FileBackedTensor)
             else capture_host_tensor(slot)
-            for name in entry._storage_names
+            for name in source._storage_names
         )
         host = StructuredHost(
             storage=storage,
             meta=_PiperQuantizedMeta(
-                wrapper_type=entry.wrapper_type,
-                storage_names=entry._storage_names,
-                metadata=entry._canonical_metadata,
-                active_type=entry.resolved_active_type,
+                wrapper_type=source.wrapper_type,
+                storage_names=source._storage_names,
+                metadata=source._canonical_metadata,
+                active_type=source.resolved_active_type,
             ),
-            logical_shape=entry.shape,
+            logical_shape=source.shape,
         )
-        return host, cls.target_layout_from_host(host), entry.dtype
+        return host, cls.target_layout_from_host(host), source.dtype
 
     @classmethod
     def storage_tensors(cls, state: StructuredHost) -> tuple[HostSource, ...]:

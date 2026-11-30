@@ -80,14 +80,14 @@ def test_rejects_unreadable_headers(tmp_path, damage, message):
         LazyStateDict.open(path)
 
 
-def test_capture_entry_and_host_parameter_semantics(checkpoint):
+def test_capture_checkpoint_tensor_and_host_parameter_semantics(checkpoint):
     path, packed = checkpoint
     state_dict = LazyStateDict.open(path)
     entry = state_dict["weight"]
     assert isinstance(entry, QuantizedCheckpointTensor)
     assert entry.wrapper_type is GgufTensor
     assert entry.resolved_active_type is ConvRotInt8Tensor
-    captured, _sig, _dtype = PiperQuantizedAdapter.capture_entry(entry)
+    captured, _sig, _dtype = PiperQuantizedAdapter.capture_checkpoint_tensor(entry)
     assert captured.storage == (entry.storage["packed"],)
     assert isinstance(captured.storage[0], FileBackedTensor)
 
@@ -114,7 +114,7 @@ def test_pins_owned_copy_and_eviction_releases_it(checkpoint):
     path, expected = checkpoint
     entry = LazyStateDict.open(path)["weight"]
     assert isinstance(entry, QuantizedCheckpointTensor)
-    raw = PiperQuantizedAdapter.capture_entry(entry)[0].storage[0]
+    raw = PiperQuantizedAdapter.capture_checkpoint_tensor(entry)[0].storage[0]
     assert isinstance(raw, FileBackedTensor)
     backend = FakeBackend()
     manager = PinManager(4 * mmap.PAGESIZE, backend=backend)

@@ -7,9 +7,9 @@ from typing import Any, cast
 import torch
 from torch import nn
 
-from .entries import QuantizedCheckpointTensor
 from .file_tensor import FileBackedTensor
-from .host_param import HostEntry, HostParam
+from .host_param import HostParam, StateDictValue
+from .quantized_checkpoint_tensor import QuantizedCheckpointTensor
 from .tensor_adapter_registry import param_representation, select_adapter
 from .tensor_adapters import (
     RegularAdapter,
@@ -87,7 +87,7 @@ def _validate_value_tensor(
     return representation, adapter
 
 
-def _validate_value_entry(
+def _validate_value_source(
     source: object,
     *,
     dtype: torch.dtype | None,
@@ -146,37 +146,21 @@ class ParameterValue:
             )
 
     @classmethod
-    def from_entry(
-        cls,
-        source: HostEntry,
-        *,
-        dtype: torch.dtype | None = None,
-        scale_with_strength: bool = False,
-    ) -> ParameterValue:
-        """Validate and capture one replacement entry without reading file payloads.
-
-        ``dtype`` casts in-memory plain tensors. ``FileBackedTensor`` and structured
-        values must already use it as their compute dtype.
-        """
-        if isinstance(source, torch.Tensor):
-            return cls.from_tensor(
-                source,
-                dtype=dtype,
-                scale_with_strength=scale_with_strength,
-            )
-        _validate_value_entry(source, dtype=dtype)
-        backing = HostParam.from_entry(source)
-        return cls(backing, scale_with_strength=scale_with_strength)
-
-    @classmethod
     def from_tensor(
         cls,
-        source: torch.Tensor,
+        source: StateDictValue,
         *,
         dtype: torch.dtype | None = None,
         scale_with_strength: bool = False,
     ) -> ParameterValue:
-        """Validate and capture one physical replacement representation."""
+        """Capture a replacement tensor or checkpoint descriptor without reading file payloads.
+
+        ``dtype`` casts plain PyTorch tensors. File-backed and structured values
+        must already use the requested compute dtype.
+        """
+        if isinstance(source, (FileBackedTensor, QuantizedCheckpointTensor)):
+            _validate_value_source(source, dtype=dtype)
+            return cls(HostParam.capture(source), scale_with_strength=scale_with_strength)
         _validate_value_dtype(dtype)
         if not isinstance(source, torch.Tensor):
             raise ValueError(

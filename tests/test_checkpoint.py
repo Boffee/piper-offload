@@ -226,6 +226,7 @@ def test_public_exports_include_state_dict_and_exclude_legacy_mmap_symbols() -> 
     assert {
         "CheckpointError",
         "LazyStateDict",
+        "StateDictValue",
         "FileRef",
         "FileBackedTensor",
         "QuantizedCheckpointTensor",

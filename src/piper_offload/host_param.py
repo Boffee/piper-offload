@@ -18,10 +18,10 @@ import torch
 from torch import nn
 
 from .dtensor_adapter import DTensorAdapter
-from .entries import QuantizedCheckpointTensor
 from .file_tensor import FileBackedTensor
 from .pin_manager import HostSource
 from .piper_quantized_adapter import PiperQuantizedAdapter
+from .quantized_checkpoint_tensor import QuantizedCheckpointTensor
 from .tensor_adapter_registry import param_representation, select_adapter
 from .tensor_adapters import (
     RegularAdapter,
@@ -29,12 +29,8 @@ from .tensor_adapters import (
     clone_host_state,
 )
 
-type HostEntry = torch.Tensor | FileBackedTensor | QuantizedCheckpointTensor
-"""One flat store or adapter entry accepted by :meth:`HostParam.from_entry`.
-
-Public as :data:`~piper_offload.model_store.ModelEntry` and
-:data:`~piper_offload.adapter.AdapterEntry`.
-"""
+type StateDictValue = torch.Tensor | FileBackedTensor | QuantizedCheckpointTensor
+"""A tensor or checkpoint descriptor accepted by model and adapter state-dict capture."""
 
 
 class HostParam:
@@ -210,46 +206,46 @@ class HostParam:
         return constructed
 
     @classmethod
-    def from_entry(cls, entry: HostEntry) -> Self:
+    def capture(cls, source: StateDictValue) -> Self:
         """Capture one raw tensor, :class:`FileBackedTensor`, or :class:`QuantizedCheckpointTensor` without disk I/O."""
-        if isinstance(entry, FileBackedTensor):
+        if isinstance(source, FileBackedTensor):
             r_adapter = RegularAdapter()
-            host_state = r_adapter.capture_file_tensor(entry)
+            host_state = r_adapter.capture_file_tensor(source)
             with torch.inference_mode(False):
-                rep = torch.empty(entry.shape, dtype=entry.dtype, device="meta")
+                rep = torch.empty(source.shape, dtype=source.dtype, device="meta")
             return cls._from_adapter_state(
                 rep,
                 adapter=r_adapter,
                 host_state=host_state,
                 target_layout=(type(r_adapter), r_adapter.layout_signature_from_host(host_state)),
-                compute_dtype=entry.dtype,
-                logical_shape=entry.shape,
+                compute_dtype=source.dtype,
+                logical_shape=source.shape,
             )
-        if isinstance(entry, QuantizedCheckpointTensor):
+        if isinstance(source, QuantizedCheckpointTensor):
             q_adapter = PiperQuantizedAdapter()
-            host_state, target_layout, compute_dtype = q_adapter.capture_entry(entry)
+            host_state, target_layout, compute_dtype = q_adapter.capture_checkpoint_tensor(source)
             return cls._from_adapter_state(
                 q_adapter.validation_representation(host_state),
                 adapter=q_adapter,
                 host_state=host_state,
                 target_layout=target_layout,
                 compute_dtype=compute_dtype,
-                logical_shape=entry.shape,
+                logical_shape=source.shape,
             )
-        if isinstance(entry, torch.Tensor):
-            if entry.requires_grad:
+        if isinstance(source, torch.Tensor):
+            if source.requires_grad:
                 raise ValueError(
                     "ModelStore/Adapter entries must be frozen (requires_grad=False)."
                 )
             param = (
-                cast(nn.Parameter, entry)
-                if issubclass(type(entry), nn.Parameter)
-                else nn.Parameter(entry, requires_grad=False)
+                cast(nn.Parameter, source)
+                if issubclass(type(source), nn.Parameter)
+                else nn.Parameter(source, requires_grad=False)
             )
             return cls(param)
         raise TypeError(
             "Expected torch.Tensor, FileBackedTensor, or QuantizedCheckpointTensor; "
-            f"got {type(entry).__name__}."
+            f"got {type(source).__name__}."
         )
 
     def _init_from_host_state(

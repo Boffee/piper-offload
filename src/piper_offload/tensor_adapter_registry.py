@@ -13,12 +13,12 @@ from torch import nn
 
 from ._dtensor import local_shard
 from .dtensor_adapter import DTensorAdapter
-from .entries import weight_capabilities
 from .piper_quantized_adapter import (
     PiperQuantizedAdapter,
     _ProjectedStructuredShard,
     _ProjectedStructuredShardAdapter,
 )
+from .quantized_checkpoint_tensor import weight_capabilities
 from .tensor_adapters import RegularAdapter, TensorAdapter
 
 

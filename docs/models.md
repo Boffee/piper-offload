@@ -166,8 +166,9 @@ preserve tied aliases, and leaves the model on MPS when deactivated. See its
 
 Capture a frozen module with `ModelStore.from_module(model)`. If you already
 have a state dict, pass it directly to `ModelStore.from_state_dict(state_dict)`.
-A `LazyStateDict` keeps the weights on disk. A converted mapping can mix
-checkpoint descriptors and frozen PyTorch tensors.
+A `LazyStateDict` keeps the weights on disk. A converted mapping can use
+`Mapping[str, StateDictValue]` to mix frozen PyTorch tensors, `FileBackedTensor`,
+and `QuantizedCheckpointTensor`. Import `StateDictValue` from `piper_offload`.
 Inspect `store.entry_names` or `store.schema()` (mapping each entry key to an
 `EntrySchema(shape, dtype, cache_bytes, representation)`) to build compatible
 `meta` shells; entry-built stores classify parameters vs. buffers against the

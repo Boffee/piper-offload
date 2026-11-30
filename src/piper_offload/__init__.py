@@ -29,7 +29,7 @@ maps implementation ownership and extension points.
 """
 
 from ._host_registration import HostRegistrationError
-from .adapter import Adapter, AdapterEntry, AdapterTarget
+from .adapter import Adapter, AdapterTarget
 from .block_compile import BlockCompileConfig
 from .checkpoint import (
     CheckpointError,
@@ -42,9 +42,9 @@ from .dual_arena import (
     SlotSchema,
     Uint8DualArena,
 )
-from .entries import QuantizedCheckpointTensor
 from .expert_slab_pool import ExpertPoolStats, ExpertSlabPool, ExpertWave
 from .file_tensor import FileBackedTensor, FileRef
+from .host_param import StateDictValue
 from .kv_chunk_pool import KvBatch, KvChunkPool, KvPoolStats
 from .lora import LoRAFactor, ScaledLoRAFactor
 from .merge import merge_adapter
@@ -64,6 +64,7 @@ from .protocols import (
     ResourceSpec,
     ResourceStore,
 )
+from .quantized_checkpoint_tensor import QuantizedCheckpointTensor
 from .resource_cache import (
     CacheError,
     DuplicateResourceKeyError,
@@ -91,7 +92,6 @@ from .vram_budget import (
 
 __all__ = [
     "Adapter",
-    "AdapterEntry",
     "AdapterSpec",
     "AdapterTarget",
     "ArenaCapacityError",
@@ -147,6 +147,7 @@ __all__ = [
     "ScaledParameterDelta",
     "ScaledParameterValue",
     "SlotSchema",
+    "StateDictValue",
     "Uint8DualArena",
     "VramBudget",
     "VramBudgetExhaustedError",

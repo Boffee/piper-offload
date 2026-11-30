@@ -389,14 +389,14 @@ def _build_shard0_cuda_adapters(tmp_path: Path) -> tuple[Adapter, Adapter]:
     _write_safetensors(ckpt, {"d": dense_delta, "a": lora_a, "b256": lora_b256, "b64": lora_b64})
     am = LazyStateDict.open(ckpt)
     ad_file = Adapter({
-        "blocks.0.dense": ParameterDelta.from_entries(dense=cast(FileBackedTensor, am["d"])),
-        "blocks.0.nv_swiz": ParameterDelta.from_entries(
+        "blocks.0.dense": ParameterDelta.from_tensors(dense=cast(FileBackedTensor, am["d"])),
+        "blocks.0.nv_swiz": ParameterDelta.from_tensors(
             a=cast(FileBackedTensor, am["a"]), b=cast(FileBackedTensor, am["b256"]),
         ),
-        "blocks.0.cr_int8": ParameterDelta.from_entries(
+        "blocks.0.cr_int8": ParameterDelta.from_tensors(
             a=cast(FileBackedTensor, am["a"]), b=cast(FileBackedTensor, am["b64"]),
         ),
-        "blocks.0.cr_nvfp4": ParameterDelta.from_entries(
+        "blocks.0.cr_nvfp4": ParameterDelta.from_tensors(
             a=cast(FileBackedTensor, am["a"]), b=cast(FileBackedTensor, am["b256"]),
         ),
     })
@@ -616,8 +616,8 @@ def test_dtensor_file_entries_noncontiguous_and_source_rejections_zero_reads(
         (ModelStore.from_state_dict({"w": gg_entry}), (64, 64), (64, 32), Shard(1)),
         (ModelStore.from_state_dict({"w": tr_entry}), (64, 128), (64, 64), Shard(1)),
     ]
-    direct_dense_host = HostParam.from_entry(entries["dense"])
-    direct_gg_host = HostParam.from_entry(gg_entry)
+    direct_dense_host = HostParam.capture(entries["dense"])
+    direct_gg_host = HostParam.capture(gg_entry)
 
     def check_rank(_rank: int) -> None:
         mesh = DeviceMesh("cpu", [0, 1])
@@ -759,7 +759,7 @@ def test_dtensor_uneven_multirank_consistency(tmp_path: Path) -> None:
     st_2x6 = ModelStore.from_state_dict({"w": m["t_2x6"]})
     st_moe3 = ModelStore.from_state_dict({"w": _quant_entry_from_state_dict(m, nv_moe3, km_moe3)})
     st_3x6_ram = ModelStore.from_state_dict({"w": t_3x6})
-    delta_3x6 = ParameterDelta.from_entries(dense=cast(FileBackedTensor, m["t_3x6"])).scaled(1.0)
+    delta_3x6 = ParameterDelta.from_tensors(dense=cast(FileBackedTensor, m["t_3x6"])).scaled(1.0)
 
     with ParallelExecutor(["cpu", "cpu"]) as ex2:
         ex2.run(lambda _r: _run_uneven_ok(DeviceMesh("cpu", [0, 1]), st_4x1, t_4x1, [Shard(1)]))
@@ -887,8 +887,8 @@ def test_dtensor_variable_row_trellis_corrupt_row_widths_and_truncated_bitstream
         "scale": m["scale"],
         "row_widths": m["rw_bad"],
     }
-    trunc_host = HostParam.from_entry(QuantizedCheckpointTensor(ConvRotTrellisTensor, trunc_slots, meta, (32, 128)))
-    bad_rw_host = HostParam.from_entry(QuantizedCheckpointTensor(ConvRotTrellisTensor, bad_rw_slots, meta, (32, 128)))
+    trunc_host = HostParam.capture(QuantizedCheckpointTensor(ConvRotTrellisTensor, trunc_slots, meta, (32, 128)))
+    bad_rw_host = HostParam.capture(QuantizedCheckpointTensor(ConvRotTrellisTensor, bad_rw_slots, meta, (32, 128)))
 
     def check_both_ranks(_rank: int) -> None:
         mesh = DeviceMesh("cpu", [0, 1])
@@ -987,7 +987,7 @@ def test_dtensor_nvfp4_per_expert_scale_scalar_and_misaligned_precedence(tmp_pat
         "moe": _quant_entry_from_state_dict(m, nv_moe_3d_scale, km_moe),
         "scalar": m["scalar"],
     })
-    crnv_host = HostParam.from_entry(_quant_entry_from_state_dict(m, cr_nv, km_crnv))
+    crnv_host = HostParam.capture(_quant_entry_from_state_dict(m, cr_nv, km_crnv))
     moe_ref = nv_moe_3d_scale.dequantize()
 
     def check_rank2(rank: int) -> None:

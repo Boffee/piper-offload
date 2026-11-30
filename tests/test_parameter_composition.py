@@ -633,7 +633,7 @@ def test_permanent_composition_preserves_file_value_and_delta(tmp_path):
     assert isinstance(file_value, FileBackedTensor)
     assert isinstance(file_delta, FileBackedTensor)
     value = Adapter.from_state_dict({"weight": file_value}, scale_parameter_values=True)
-    update = ParameterDelta.from_entries(dense=file_delta)
+    update = ParameterDelta.from_tensors(dense=file_delta)
     delta = Adapter({"weight": update, "optional": update}, allow_partial_targets=True)
     for strength in (0.5, -1.0):
         model = nn.Linear(3, 2, bias=False, device="meta").requires_grad_(False)

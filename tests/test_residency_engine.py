@@ -1346,8 +1346,8 @@ class TestResidencyEngineCuda:
             metadata=trellis_meta,
             active_type=ConvRotInt8Tensor,
         )
-        t_host_no_act = HostParam.from_entry(trellis_no_act_entry)
-        t_host_with_act = HostParam.from_entry(trellis_with_act_entry)
+        t_host_no_act = HostParam.capture(trellis_no_act_entry)
+        t_host_with_act = HostParam.capture(trellis_with_act_entry)
         assert t_host_no_act.gpu_target_bytes == rows * cols + rows * 4
         assert t_host_no_act.gpu_target_bytes > t_host_no_act.cache_bytes
         assert t_host_with_act.gpu_target_bytes == rows * cols + rows * 4 + 4

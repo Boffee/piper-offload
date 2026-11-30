@@ -9,18 +9,16 @@ import torch
 
 from . import tensor_adapter_registry as _registry
 from .dtensor_adapter import DTensorAdapter
-from .entries import QuantizedCheckpointTensor
 from .file_tensor import FileBackedTensor
 from .host_buffer import HostBuffer
 from .host_module import HostModuleStore
-from .host_param import HostEntry, HostParam
+from .host_param import HostParam, StateDictValue
 from .model_offloader import ModelOffloader
 from .model_partition import _bind_module_store, reserve_shell
 from .offload_config import OffloadConfig, resolve_offload_config
 from .piper_quantized_adapter import PiperQuantizedAdapter, StructuredHost
+from .quantized_checkpoint_tensor import QuantizedCheckpointTensor
 from .tensor_adapters import RegularAdapter, metadata_key, optional_tensor_id
-
-ModelEntry = HostEntry
 
 
 @dataclass(frozen=True, slots=True)
@@ -60,7 +58,7 @@ def _tensor_entry_identity(entry: torch.Tensor) -> tuple[object, ...] | None:
         return None
 
 
-def _entry_identity(entry: ModelEntry) -> tuple[object, ...] | None:
+def _entry_identity(entry: StateDictValue) -> tuple[object, ...] | None:
     if isinstance(entry, FileBackedTensor):
         return ("entry-file", optional_tensor_id(entry))
     if isinstance(entry, QuantizedCheckpointTensor):
@@ -119,7 +117,7 @@ class ModelStore:
         return cls(_module_store=store)
 
     @classmethod
-    def from_state_dict(cls, state_dict: Mapping[str, ModelEntry]) -> Self:
+    def from_state_dict(cls, state_dict: Mapping[str, StateDictValue]) -> Self:
         """Build a handle-free store from flat parameter/buffer entries without disk I/O."""
         if not isinstance(state_dict, Mapping):
             raise TypeError(
@@ -131,7 +129,7 @@ class ModelStore:
             )
         # Resolve entry identities across the whole mapping before capture can
         # repoint normalized nn.Parameter.data storage and alter later keys.
-        resolved: list[tuple[str, ModelEntry, tuple[object, ...] | None]] = []
+        resolved: list[tuple[str, StateDictValue, tuple[object, ...] | None]] = []
         for name, entry in state_dict.items():
             if not isinstance(name, str) or not name:
                 raise ValueError("ModelStore entry names must be non-empty strings.")
@@ -142,7 +140,7 @@ class ModelStore:
             if identity is not None and identity in hosts_by_identity:
                 captured[name] = hosts_by_identity[identity]
                 continue
-            host = HostParam.from_entry(entry)
+            host = HostParam.capture(entry)
             if identity is not None:
                 hosts_by_identity[identity] = host
             captured[name] = host
@@ -294,4 +292,4 @@ class ModelStore:
             raise
 
 
-__all__ = ["EntrySchema", "ModelEntry", "ModelStore"]
+__all__ = ["EntrySchema", "ModelStore"]
