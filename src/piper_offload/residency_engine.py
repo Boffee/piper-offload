@@ -17,10 +17,12 @@ from torch import nn
 
 from . import pin_manager as _pin_manager
 from ._devices import canonical_device
+from ._host_weights import is_file_backed, validate_cpu_activation
 from ._transfer_priority import background_transfers
 from ._working_set import WorkingSetState
 from .block_compile import BlockCompileConfig, _BlockCompileState
 from .device_transfer import DeviceTransferContext
+from .file_tensor import FileBackedTensor
 from .host_module import HostModuleInstance, HostModuleLoadPlan, ParameterOverride
 from .offload_config import _USE_CONFIG_BUDGET, _UseConfigBudget, validate_vram_budget
 from .target_lease import CudaTargetLease
@@ -609,9 +611,9 @@ class ResidencyEngine:
         for inst in (self._resident, *self._units):
             if inst is None:
                 continue
-            if any(host.is_file_backed for host in inst.params.values()):
+            if any(is_file_backed(host) for host in inst.params.values()):
                 return True
-            if any(buf.is_file_backed for buf in inst.buffers.values()):
+            if any(isinstance(buf, FileBackedTensor) for buf in inst.buffers.values()):
                 return True
         return False
 
@@ -636,7 +638,7 @@ class ResidencyEngine:
             if inst is None:
                 continue
             for host in inst.params.values():
-                host.validate_cpu_activation()
+                validate_cpu_activation(host)
 
     def _activate_cpu(
         self,

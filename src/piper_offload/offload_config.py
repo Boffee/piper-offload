@@ -3,17 +3,17 @@
 from __future__ import annotations
 
 from collections import Counter
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from enum import Enum
-from typing import Any, Final, cast
+from typing import Any, Final
 
 import torch
+from piper_kernels.weights import QuantizedWeight
 from torch import nn
 
-from ._dtensor import local_shard
+from ._host_weights import buffer_tensor_id, param_representation, param_tensor_id
 from .block_compile import BlockCompileConfig
-from .tensor_adapter_registry import buffer_tensor_id, param_representation, param_tensor_id
 
 
 class _UseConfigBudget(Enum):
@@ -132,32 +132,13 @@ def resolve_offload_config(config: OffloadConfig | None) -> OffloadConfig:
     return validate_offload_config(config)
 
 
-def _packed_backing_parts(rep: torch.Tensor) -> tuple[torch.Tensor, ...] | None:
-    """Extract underlying CPU tensors from packed/projected tensor wrappers."""
-    storage_tensors = getattr(rep, "storage_tensors", None)
-    if callable(storage_tensors):
-        return tuple(
-            part
-            for part in cast(Iterable[torch.Tensor], storage_tensors())
-            if isinstance(part, torch.Tensor)
-        )
-    if (
-        isinstance(rep, nn.Parameter)
-        and hasattr(rep, "quant_type")
-        and callable(getattr(rep, "as_tensor", None))
-    ):
-        raw = cast(Any, rep).as_tensor()
-        if isinstance(raw, torch.Tensor):
-            return (raw.as_subclass(torch.Tensor) if type(raw) is not torch.Tensor else raw,)
-    flatten = getattr(rep, "__tensor_flatten__", None)
-    if callable(flatten):
-        attr_names = cast(tuple[Sequence[str], object], flatten())[0]
-        return tuple(
-            inner
-            for name in attr_names
-            if isinstance(inner := getattr(rep, name, None), torch.Tensor)
-        )
-    return None
+def _quantized_storage_parts(rep: QuantizedWeight) -> tuple[torch.Tensor, ...] | None:
+    """Extract underlying storage tensors from a first-party :class:`QuantizedWeight`."""
+    try:
+        tensors, _ = rep.as_storage()
+    except NotImplementedError:
+        return None
+    return tuple(tensors.values())
 
 
 def _estimate_tensor_bytes(tensor: torch.Tensor) -> int:
@@ -195,15 +176,12 @@ def _estimate_tensor_bytes(tensor: torch.Tensor) -> int:
         if type(rep) is torch.Tensor or type(rep) is nn.Parameter:
             _record_leaf(rep.data if type(rep) is nn.Parameter else rep)
             return
-        local = local_shard(rep)
-        if local is not rep:
-            _accumulate(local)
-            return
-        parts = _packed_backing_parts(rep)
-        if parts is not None:
-            for part in parts:
-                _accumulate(part)
-            return
+        if isinstance(rep, QuantizedWeight):
+            parts = _quantized_storage_parts(rep)
+            if parts is not None:
+                for part in parts:
+                    _accumulate(part)
+                return
         data = rep.data
         if data is not rep and type(data) is not type(rep):
             _accumulate(data)

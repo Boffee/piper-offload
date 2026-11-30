@@ -18,7 +18,9 @@ from torch import nn
 
 from tests.test_checkpoint import _write as _write_safetensors
 
+import piper_offload._parameter_update as parameter_update_impl
 import piper_offload.lora as lora_impl
+import piper_offload.merge as merge_impl
 
 from piper_offload import (
     BlockCompileConfig,
@@ -41,6 +43,11 @@ from piper_offload import (
     derive_seed,
     merge_adapter,
 )
+from piper_offload._host_weights import (
+    make_cpu_param,
+    validate_dense_merge,
+    validate_lora_merge,
+)
 from piper_offload._parameter_update import (
     build_parameter_transform,
     group_adapter_updates,
@@ -49,12 +56,10 @@ from piper_offload._parameter_update import (
 from piper_offload.adapter import resolve_adapter_strengths
 from piper_offload.lora import LoRATransform
 from piper_offload.host_module import ParameterOverride, HostModuleInstance
-from piper_offload.host_param import HostParam
 from piper_offload.protocols import (
     ResourceBinding,
     ResourceStore,
 )
-from piper_offload.tensor_adapters import RegularAdapter, TensorAdapter
 
 from tests.conftest import (
     activated_model,
@@ -82,7 +87,7 @@ def _factor_tensors(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Materialize a host :class:`LoRAFactor`'s ``(a, b)`` as CPU tensors."""
     factor = _require_factor(target)
-    return factor.a.make_cpu_param().data, factor.b.make_cpu_param().data
+    return make_cpu_param(factor.a).data, make_cpu_param(factor.b).data
 
 
 def _make_bf16_model(
@@ -368,12 +373,12 @@ class TestLoRAConstruction:
         """Host factors can be consumed without cloning or recapturing."""
         lora = _make_lora(1, 16, rank=4)
         factor = _require_factor(lora.targets["transformer_blocks.0.attn.weight"])
-        assert isinstance(factor.a, HostParam)
-        assert isinstance(factor.b, HostParam)
+        assert isinstance(factor.a, torch.Tensor)
+        assert isinstance(factor.b, torch.Tensor)
 
         holder = nn.Module()
-        holder.register_parameter("a", factor.a.make_cpu_param())
-        holder.register_parameter("b", factor.b.make_cpu_param())
+        holder.register_parameter("a", make_cpu_param(factor.a))
+        holder.register_parameter("b", make_cpu_param(factor.b))
         instance = HostModuleInstance(
             module=holder,
             params={"a": factor.a, "b": factor.b},
@@ -436,7 +441,7 @@ class TestLoRAConstruction:
         assert delta.lora is not None
         assert delta.dense is not None
         for backing, source in ((delta.lora.a, a), (delta.lora.b, b), (delta.dense, dense)):
-            captured = backing.make_cpu_param()
+            captured = make_cpu_param(backing)
             assert captured.data_ptr() == source.data_ptr()
             torch.testing.assert_close(captured, source)
         assert delta.cache_bytes == a.nbytes + b.nbytes + dense.nbytes
@@ -592,14 +597,14 @@ class TestLoRAConstruction:
             {"target.weight": torch.tensor([float("nan")])},
         ).targets["target.weight"]
         assert isinstance(nan_value, ParameterValue)
-        assert torch.isnan(nan_value.backing.make_cpu_param()).all()
+        assert torch.isnan(make_cpu_param(nan_value.backing)).all()
 
         infinite_value = Adapter.from_state_dict(
             {"target.weight": torch.tensor([1.0e10])},
             dtype=torch.float16,
         ).targets["target.weight"]
         assert isinstance(infinite_value, ParameterValue)
-        assert torch.isinf(infinite_value.backing.make_cpu_param()).all()
+        assert torch.isinf(make_cpu_param(infinite_value.backing)).all()
 
     def test_dense_delta_payload_finiteness_is_caller_owned(self) -> None:
         model = nn.Module()
@@ -800,7 +805,7 @@ class TestParameterDelta:
             }
         )
         calls: list[tuple[torch.Tensor, float, int | None]] = []
-        original = RegularAdapter.merge_dense_
+        original = parameter_update_impl.merge_dense_
 
         def tracked_merge(
             target: torch.Tensor,
@@ -820,9 +825,9 @@ class TestParameterDelta:
             )
 
         monkeypatch.setattr(
-            RegularAdapter,
+            parameter_update_impl,
             "merge_dense_",
-            staticmethod(tracked_merge),
+            tracked_merge,
         )
 
         assert merge_adapter(model, [(adapter, 0.25)]) == 1
@@ -842,7 +847,6 @@ class TestParameterDelta:
         with_lora: bool,
     ) -> None:
         convrot_mod = pytest.importorskip("piper_kernels.weights.convrot.int8")
-        from piper_offload.piper_quantized_adapter import PiperQuantizedAdapter
 
         torch.manual_seed(11)
         weight = torch.randn(4, 16, dtype=torch.bfloat16)
@@ -871,11 +875,12 @@ class TestParameterDelta:
             )
             low_rank = b @ a
         adapter = Adapter.from_state_dict(state_dict)
-        PiperQuantizedAdapter.validate_dense_merge(model.target.weight.data)
+        validate_dense_merge(model.target.weight.data)
         original_data_ptr = model.target.weight.data.qdata.data_ptr()
         original_scale_ptr = model.target.weight.data.scale.data_ptr()
         calls = 0
-        original_dense_merge = PiperQuantizedAdapter.merge_dense_
+        original_dense_merge = parameter_update_impl.merge_dense_
+        original_lora_merge = parameter_update_impl.merge_lora_
 
         def tracked_dense_merge(
             target: torch.Tensor,
@@ -898,16 +903,22 @@ class TestParameterDelta:
         def unexpected_lora_merge(*_args: object, **_kwargs: object) -> None:
             raise AssertionError("mixed update used the factorized merge path")
 
-        monkeypatch.setattr(
-            PiperQuantizedAdapter,
-            "merge_dense_",
-            staticmethod(tracked_dense_merge),
-        )
-        monkeypatch.setattr(
-            PiperQuantizedAdapter,
-            "merge_lora_",
-            staticmethod(unexpected_lora_merge),
-        )
+        def guard_quantized_lora_merge(
+            target: torch.Tensor,
+            b: torch.Tensor,
+            a: torch.Tensor,
+            alpha: float,
+            *,
+            beta: float = 1.0,
+            rounding_seed: int | None = None,
+        ) -> None:
+            if isinstance(target, convrot_mod.ConvRotInt8Tensor):
+                raise AssertionError("mixed update used the factorized merge path")
+            original_lora_merge(target, b, a, alpha, beta=beta, rounding_seed=rounding_seed)
+
+        monkeypatch.setattr(parameter_update_impl, "merge_dense_", tracked_dense_merge)
+        monkeypatch.setattr(parameter_update_impl, "merge_lora_", guard_quantized_lora_merge)
+        monkeypatch.setattr(lora_impl, "merge_lora_", unexpected_lora_merge)
 
         assert (
             merge_adapter(
@@ -1529,7 +1540,7 @@ class TestMergeCorrectness:
                         target = lora.targets[target_name]
                         assert isinstance(target, ParameterDelta)
                         assert target.dense is not None
-                        bias = target.dense.make_cpu_param().data
+                        bias = make_cpu_param(target.dense).data
                         delta.add_(
                             bias.to(device=actual.device, dtype=actual.dtype),
                             alpha=strength,
@@ -1747,7 +1758,12 @@ class TestLoRATransform:
 
         monkeypatch.setattr(
             lora_impl,
-            "_select_lora_merge_adapter",
+            "tensor_logical_shape",
+            fail_validation,
+        )
+        monkeypatch.setattr(
+            lora_impl,
+            "tensor_compute_dtype",
             fail_validation,
         )
         monkeypatch.setattr(
@@ -1756,7 +1772,7 @@ class TestLoRATransform:
             fail_validation,
         )
         monkeypatch.setattr(
-            RegularAdapter,
+            lora_impl,
             "validate_lora_merge",
             fail_validation,
         )
@@ -1803,7 +1819,7 @@ class TestLoRATransform:
         factors = [ScaledLoRAFactor.from_tensors(a, b, strength) for a, b, strength in factor_inputs]
         transform = LoRATransform(factors)
         merge_calls = 0
-        original = RegularAdapter.merge_lora_
+        original = lora_impl.merge_lora_
 
         def tracked_merge(
             target: torch.Tensor,
@@ -1826,9 +1842,9 @@ class TestLoRATransform:
             )
 
         monkeypatch.setattr(
-            RegularAdapter,
+            lora_impl,
             "merge_lora_",
-            staticmethod(tracked_merge),
+            tracked_merge,
         )
 
         transform.validate_parameter(param)
@@ -1875,7 +1891,7 @@ class TestLoRATransform:
 
         staged = transform._stage_single_or_packed_update(
             packed_representation,
-            lora_impl._materialize_weight_factors(factors),
+            factors,
             compute_dtype=torch.float16,
         )
 
@@ -1888,71 +1904,56 @@ class TestLoRATransform:
         assert b.dtype is torch.float16
         assert a.dtype is torch.float16
 
-    def test_movement_only_adapter_does_not_enable_merge(
-        self,
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        class MovementOnlyAdapter(TensorAdapter[torch.Tensor, torch.Tensor]):
-            @classmethod
-            def matches(cls, t: torch.Tensor) -> bool:
-                del t
-                return True
+    def test_movement_only_adapter_does_not_enable_merge(self) -> None:
+        from typing import Any, ClassVar
+
+        from piper_kernels.weights import QuantizedWeight, WeightCapabilities
+
+        class _MovementOnlyWeight(QuantizedWeight):
+            capabilities: ClassVar[WeightCapabilities] = WeightCapabilities(
+                direct_execution=True,
+                add_update=False,
+                addmm_update=False,
+            )
+            qdata: torch.Tensor
+
+            @staticmethod
+            def __new__(cls, qdata: torch.Tensor) -> _MovementOnlyWeight:
+                out = torch.Tensor._make_wrapper_subclass(  # type: ignore[attr-defined]
+                    cls,
+                    qdata.shape,
+                    dtype=torch.bfloat16,
+                    device=qdata.device,
+                    requires_grad=False,
+                )
+                out.qdata = qdata
+                return out
+
+            def as_storage(self) -> tuple[dict[str, torch.Tensor], dict[str, Any]]:
+                return {"qdata": self.qdata}, {}
 
             @classmethod
-            def tensor_id(cls, t: torch.Tensor) -> tuple[object, ...]:
-                return ("movement-only", t.data_ptr())
-
-            @classmethod
-            def layout_signature(cls, t: torch.Tensor) -> tuple[object, ...]:
-                return (tuple(t.shape), t.dtype)
-
-            @classmethod
-            def capture_host(cls, t: torch.Tensor) -> torch.Tensor:
-                return t
-
-            @classmethod
-            def storage_tensors(cls, state: torch.Tensor) -> tuple[torch.Tensor, ...]:
-                return (state,)
-
-            @classmethod
-            def cpu_param(cls, state: torch.Tensor) -> nn.Parameter:
-                return nn.Parameter(state, requires_grad=False)
-
-            @classmethod
-            def alloc_gpu(cls, state: torch.Tensor, device: torch.device) -> torch.Tensor:
-                return torch.empty_like(state, device=device)
-
-            @classmethod
-            def gpu_param(cls, host: torch.Tensor, gpu_state: torch.Tensor) -> nn.Parameter:
-                del host
-                return nn.Parameter(gpu_state, requires_grad=False)
-
-            @classmethod
-            def copy_to_gpu(
+            def from_storage(
                 cls,
-                src: torch.Tensor,
-                dst: torch.Tensor,
-                *,
-                non_blocking: bool = False,
-            ) -> None:
-                dst.copy_(src, non_blocking=non_blocking)
+                tensors: dict[str, torch.Tensor],
+                metadata: dict[str, Any],
+            ) -> _MovementOnlyWeight:
+                del metadata
+                return cls(tensors["qdata"])
 
             @classmethod
-            def compute_dtype(cls, t: torch.Tensor) -> torch.dtype:
-                return t.dtype
+            def __torch_dispatch__(cls, func, _types, args=(), _kwargs=None):
+                if func in (torch.ops.aten.detach.default, torch.ops.aten.alias.default):
+                    return cls(args[0].qdata)
+                return NotImplemented
 
-            @classmethod
-            def cache_bytes(cls, state: torch.Tensor) -> int:
-                return state.nbytes
+        class _UnsupportedTensor(torch.Tensor):
+            pass
 
-        adapter = MovementOnlyAdapter()
-        monkeypatch.setattr(
-            lora_impl,
-            "select_adapter",
-            lambda _data: adapter,
+        param = nn.Parameter(
+            _MovementOnlyWeight(torch.zeros((4, 8), dtype=torch.uint8)),
+            requires_grad=False,
         )
-
-        param = nn.Parameter(torch.randn(4, 8), requires_grad=False)
         transform = LoRATransform(
             [
                 ScaledLoRAFactor.from_tensors(
@@ -1963,10 +1964,20 @@ class TestLoRATransform:
             ]
         )
 
-        with pytest.raises(ValueError, match="does not support LoRA merge"):
+        with pytest.raises(ValueError, match="does not support in-place LoRA weight updates"):
             transform.validate_parameter(param)
+        with pytest.raises(ValueError, match="does not support in-place dense weight updates"):
+            validate_dense_merge(param.data)
+
+        unsupported = torch.Tensor._make_subclass(
+            _UnsupportedTensor,
+            torch.randn(4, 8),
+            False,
+        )
+        with pytest.raises(ValueError, match="does not support LoRA merge"):
+            validate_lora_merge(unsupported)
         with pytest.raises(ValueError, match="does not support dense parameter merge"):
-            adapter.validate_dense_merge(param.data)
+            validate_dense_merge(unsupported)
 
     def test_non_floating_compute_dtype_raises_on_validation(self) -> None:
         param = nn.Parameter(torch.zeros(4, 8, dtype=torch.int32), requires_grad=False)
@@ -2331,7 +2342,7 @@ class TestPermanentMerge:
         with pytest.raises(ValueError, match="plain floating-point meta target"):
             plan.validate_parameter(wrong_target)
 
-        materialized = plan.source.make_cpu_param()
+        materialized = make_cpu_param(plan.source)
         assert materialized.is_contiguous()
         torch.testing.assert_close(materialized, source)
 
@@ -2349,7 +2360,7 @@ class TestPermanentMerge:
             nn.Parameter(torch.empty(1, device="meta"), requires_grad=False)
         )
 
-        materialized = plan.source.make_cpu_param()
+        materialized = make_cpu_param(plan.source)
         assert materialized.dtype is torch.float8_e4m3fn
         assert torch.equal(materialized.view(torch.uint8), source.view(torch.uint8))
 
@@ -2695,7 +2706,6 @@ class TestPermanentMerge:
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         convrot_mod = pytest.importorskip("piper_kernels.weights.convrot.int8")
-        from piper_offload.piper_quantized_adapter import PiperQuantizedAdapter
 
         rows, cols = 4, 16
         weight = convrot_mod.ConvRotInt8Tensor.from_hp(
@@ -2715,7 +2725,7 @@ class TestPermanentMerge:
         lora = Adapter({"weight": ParameterDelta.from_tensors(a=a, b=b)})
 
         calls = 0
-        original_merge = PiperQuantizedAdapter.merge_lora_
+        original_merge = lora_impl.merge_lora_
 
         def counted_merge(
             target: torch.Tensor,
@@ -2737,7 +2747,7 @@ class TestPermanentMerge:
                 rounding_seed=rounding_seed,
             )
 
-        monkeypatch.setattr(PiperQuantizedAdapter, "merge_lora_", staticmethod(counted_merge))
+        monkeypatch.setattr(lora_impl, "merge_lora_", counted_merge)
 
         assert merge_adapter(model, [(lora, 0.5), (lora, 0.5)], stochastic_rounding=False) == 1
         assert calls == 1
@@ -3341,13 +3351,16 @@ class TestMergeIntoMappedModel:
         borrowed = torch.frombuffer(bytearray(24), dtype=torch.float32).reshape(2, 3)
         model[1].weight = nn.Parameter(borrowed, requires_grad=False)
         delta = Adapter.from_state_dict({f"{i}.delta.weight": torch.ones(2, 3) for i in range(2)})
-        monkeypatch.setattr(
-            RegularAdapter,
-            "capture_host",
-            classmethod(lambda cls, t: cls.capture_host_view(t)),
-        )
+        original_ensure = merge_impl.ensure_writable_cpu_param
 
-        with pytest.raises(ValueError, match="owned CPU storage"):
+        def fail_second(param: nn.Parameter) -> nn.Parameter:
+            if param is model[1].weight:
+                raise RuntimeError("copy failure")
+            return original_ensure(param)
+
+        monkeypatch.setattr(merge_impl, "ensure_writable_cpu_param", fail_second)
+
+        with pytest.raises(RuntimeError, match="copy failure"):
             merge_adapter(model, [(delta, 1.0)])
         torch.testing.assert_close(model[0].weight, first)
         torch.testing.assert_close(borrowed, torch.zeros_like(borrowed))
@@ -3355,22 +3368,17 @@ class TestMergeIntoMappedModel:
     @pytest.mark.parametrize("external_buffer", [True, False], ids=["borrowed", "owned"])
     def test_value_copy_must_be_independent(
         self,
-        monkeypatch: pytest.MonkeyPatch,
         external_buffer: bool,
     ) -> None:
         source = torch.frombuffer(bytearray(24), dtype=torch.float32) if external_buffer else torch.empty(6)
         source = source.reshape(2, 3).fill_(2.0)
         model = nn.Linear(3, 2, bias=False, device="meta").requires_grad_(False)
         value = Adapter.from_state_dict({"weight": source}, scale_parameter_values=True)
-        monkeypatch.setattr(
-            RegularAdapter,
-            "capture_host",
-            classmethod(lambda cls, t: cls.capture_host_view(t)),
-        )
 
-        with pytest.raises(ValueError, match="independent, owned CPU storage"):
-            merge_adapter(model, [(value, 2.0)])
-        assert model.weight.is_meta
+        assert merge_adapter(model, [(value, 2.0)]) == 1
+        assert model.weight.untyped_storage().resizable()
+        assert model.weight.data_ptr() != source.data_ptr()
+        torch.testing.assert_close(model.weight, torch.full_like(source, 4.0))
         torch.testing.assert_close(source, torch.full_like(source, 2.0))
 
 
@@ -3493,8 +3501,8 @@ class TestIntrinsicLoRAScale:
         adapter = Adapter.from_state_dict(state_dict=entries)
         factor = _require_factor(adapter.targets["target.weight"])
         assert factor.scaling == pytest.approx(2.0)
-        (a_ft,) = factor.a.storage_tensors()
-        (b_ft,) = factor.b.storage_tensors()
+        a_ft = factor.a
+        b_ft = factor.b
         assert isinstance(a_ft, FileBackedTensor)
         assert isinstance(b_ft, FileBackedTensor)
         assert a_ft == state_dict["target.lora_A.weight"]

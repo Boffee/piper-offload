@@ -5,19 +5,20 @@ import torch
 from piper_kernels.weights.convrot.int8 import ConvRotInt8Tensor
 from piper_kernels.weights.gguf import GgufTensor
 
-import piper_offload.piper_quantized_adapter as pqa_mod
+import piper_offload._host_weights as hw_mod
 from piper_offload import QuantizedCheckpointTensor
+from piper_offload._host_weights import (
+    _bucketed_scratch_bytes,
+    _stage_packed_tensors,
+    alloc_gpu_target,
+    capture_host_value,
+    make_cpu_param,
+    validate_permanent_update,
+)
 from piper_offload._transfer_priority import (
     _can_chunk,
     background_transfers,
     register_foreground_producer,
-)
-from piper_offload.host_param import HostParam
-from piper_offload.piper_quantized_adapter import (
-    PiperQuantizedAdapter,
-    StructuredGpu,
-    _bucketed_scratch_bytes,
-    _stage_packed_tensors,
 )
 from tests.test_piper_quantized_adapter import _make_trellis_weight
 
@@ -27,14 +28,14 @@ CUDA = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 def test_transcoded_sources_reject_permanent_updates() -> None:
     gguf = GgufTensor.from_quantized(torch.zeros((8, 36), dtype=torch.uint8), quant_type=2)
     with pytest.raises(ValueError, match="Permanent updates to GgufTensor parameters"):
-        PiperQuantizedAdapter.validate_permanent_update(gguf)
+        validate_permanent_update(gguf)
 
     trellis = _make_trellis_weight(32, 64, block_size=16, group_size=64, seed=1)
     tensors, meta = trellis.as_storage()
     entry = QuantizedCheckpointTensor(type(trellis), tensors, meta, active_type=ConvRotInt8Tensor)
-    host = HostParam.capture(entry)
+    host = capture_host_value(entry)
     with pytest.raises(ValueError, match="Permanent updates to transcoded ConvRotTrellisTensor"):
-        PiperQuantizedAdapter.validate_permanent_update(host.host_state)
+        validate_permanent_update(host)
 
 
 def test_bucketed_scratch_bytes_bounds_rounding() -> None:
@@ -60,7 +61,7 @@ def test_stage_packed_tensors_packs_aligned_views_via_transfer(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     calls: list[tuple[torch.Tensor, torch.Tensor, bool]] = []
-    real_transfer = pqa_mod.transfer_
+    real_transfer = hw_mod.transfer_
 
     def _spy_transfer(
         dst: torch.Tensor, src: torch.Tensor, *, non_blocking: bool = False
@@ -68,7 +69,7 @@ def test_stage_packed_tensors_packs_aligned_views_via_transfer(
         calls.append((dst, src, non_blocking))
         real_transfer(dst, src, non_blocking=non_blocking)
 
-    monkeypatch.setattr(pqa_mod, "transfer_", _spy_transfer)
+    monkeypatch.setattr(hw_mod, "transfer_", _spy_transfer)
 
     first = torch.arange(13, dtype=torch.uint8)
     empty = torch.empty((0, 3), dtype=torch.float32)
@@ -102,9 +103,14 @@ def test_stage_packed_tensors_all_empty_and_rejects_non_contiguous() -> None:
 
 def test_gpu_param_wraps_target_state() -> None:
     target = torch.zeros((4, 4), dtype=torch.float32)
-    param = PiperQuantizedAdapter.gpu_param(object(), StructuredGpu(storage=(target,), target=target))
-    assert param.data.data_ptr() == target.data_ptr()
-    assert not param.requires_grad
+    cpu_param = make_cpu_param(target)
+    assert cpu_param.data.data_ptr() == target.data_ptr()
+    assert not cpu_param.requires_grad
+
+    allocated = alloc_gpu_target(target, torch.device("cpu"))
+    assert allocated.param.shape == (4, 4)
+    assert allocated.param.dtype is torch.float32
+    assert not allocated.param.requires_grad
 
 
 @CUDA

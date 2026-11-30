@@ -28,12 +28,17 @@ from piper_offload import (
     ScaledLoRAFactor,
 )
 from piper_offload._host_registration import RuntimeHostRegistration
+from piper_offload._host_weights import (
+    capture_host_param,
+    logical_shape,
+    materialize_cpu_param,
+    param_representation,
+    storage_sources,
+)
 from piper_offload._parameter_update import build_parameter_transform
 from piper_offload.host_module import HostModuleStore, ParameterOverride
-from piper_offload.host_param import HostParam
 from piper_offload.lora import LoRATransform
 from piper_offload.target_lease import CudaTargetLease
-from piper_offload.tensor_adapter_registry import param_representation, select_adapter
 from tests._block_compile_helpers import _BlockModel, _make_offloader
 from tests.conftest import CallbackParameterTransform, activated_model, residency_engine
 from tests.test_quantized_parameter_value import _QUANT_KINDS, _make_quantized, _to_dense
@@ -247,15 +252,15 @@ def test_transfer_sources_include_active_params_and_buffers() -> None:
     module.register_buffer("buffer", torch.ones(4))
     module.register_buffer("alias", module.buffer)
     store = HostModuleStore.from_module(module)
-    replacement = HostParam(nn.Parameter(torch.randn(4, 4), requires_grad=False))
+    replacement = capture_host_param(nn.Parameter(torch.randn(4, 4), requires_grad=False))
     plan = store.bind(module).resolve_load_plan({
         "overridden": ParameterOverride(source=replacement),
     })
     tensors = list(plan.storage_tensors())
     identities = {id(tensor) for tensor in tensors}
-    assert id(store.params["overridden"].storage_tensors()[0]) not in identities
+    assert id(storage_sources(store.params["overridden"])[0]) not in identities
     for host in (replacement, store.params["kept"], store.buffers["buffer"]):
-        assert all(id(tensor) in identities for tensor in host.storage_tensors())
+        assert all(id(tensor) in identities for tensor in storage_sources(host))
 
 
 def test_transfer_sources_include_parameter_transform_backing() -> None:
@@ -275,7 +280,7 @@ def test_transfer_sources_include_parameter_transform_backing() -> None:
     cases = (
         (
             LoRATransform([factor]),
-            (*factor.a.storage_tensors(), *factor.b.storage_tensors()),
+            (factor.a, factor.b),
         ),
         (
             build_parameter_transform(
@@ -285,9 +290,9 @@ def test_transfer_sources_include_parameter_transform_backing() -> None:
                 target_key="",
             ),
             (
-                *delta.lora.a.storage_tensors(),
-                *delta.lora.b.storage_tensors(),
-                *delta.dense.storage_tensors(),
+                delta.lora.a,
+                delta.lora.b,
+                delta.dense,
             ),
         ),
     )
@@ -309,19 +314,19 @@ def test_quantized_replacements_pin_payload_and_metadata_without_conversion(
     source = _make_quantized(kind)
     expected = _to_dense(source).cpu()
     mem_backing = ParameterValue.from_tensor(source).backing
-    host_state = mem_backing.host_state
+    assert isinstance(mem_backing, QuantizedCheckpointTensor)
     raw_tensors = {
         name: slot
-        for name, slot in zip(host_state.meta.storage_names, host_state.storage, strict=True)
+        for name, slot in mem_backing.storage.items()
         if isinstance(slot, torch.Tensor)
     }
     ckpt_path = tmp_path / f"{kind}.safetensors"
     _write_safetensors(ckpt_path, raw_tensors)
     state_dict = LazyStateDict.open(ckpt_path)
     q_entry = QuantizedCheckpointTensor(
-        host_state.meta.wrapper_type,
+        mem_backing.wrapper_type,
         storage={name: state_dict[name] for name in raw_tensors},
-        metadata=dict(host_state.meta.metadata),
+        metadata=dict(mem_backing.metadata),
     )
     backing = ParameterValue.from_tensor(q_entry).backing
 
@@ -329,7 +334,7 @@ def test_quantized_replacements_pin_payload_and_metadata_without_conversion(
         def __init__(self) -> None:
             super().__init__()
             self.weight = nn.Parameter(
-                torch.empty(backing.logical_shape, device="meta"),
+                torch.empty(logical_shape(backing), device="meta"),
                 requires_grad=False,
             )
             self.register_buffer("buffer", torch.arange(8, dtype=torch.float32))
@@ -343,13 +348,13 @@ def test_quantized_replacements_pin_payload_and_metadata_without_conversion(
     model.blocks = nn.ModuleList([block])
     offloader = _make_offloader(model)
     engine = residency_engine(offloader)
-    tensors = backing.storage_tensors()
+    tensors = storage_sources(backing)
     non_empty_file_tensors = [t for t in tensors if t.nbytes > 0]
     seen: list[tuple[torch.Tensor, type, torch.Tensor]] = []
 
     def inspect_hook(_mod: nn.Module, _args: tuple[object, ...], _out: object) -> None:
         rep = param_representation(block.weight)
-        seen.append((_to_dense(rep).cpu(), type(select_adapter(rep)), block.buffer.cpu()))
+        seen.append((_to_dense(rep).cpu(), type(rep), block.buffer.cpu()))
 
     handle = block.register_forward_hook(inspect_hook)
     try:
@@ -361,8 +366,9 @@ def test_quantized_replacements_pin_payload_and_metadata_without_conversion(
         assert len(backend.registrations) == 1
         with torch.inference_mode():
             block(torch.empty(1, device="cuda"))
-        actual, adapter_type, buf = seen[0]
-        assert adapter_type is type(backing.adapter)
+        actual, rep_type, buf = seen[0]
+        assert isinstance(backing, QuantizedCheckpointTensor)
+        assert rep_type is backing.resolved_active_type
         torch.testing.assert_close(actual, expected)
         torch.testing.assert_close(buf, torch.arange(8, dtype=torch.float32))
     finally:
@@ -704,7 +710,7 @@ def _factor_tensors(adapter: Adapter):
         tensor
         for target in adapter.targets.values()
         for host in (target.lora.a, target.lora.b)
-        for tensor in host.storage_tensors()
+        for tensor in storage_sources(host)
     ]
 
 
@@ -721,7 +727,7 @@ def test_permanent_merge_on_a_cuda_model_leases_pinned_factors(tmp_path: Path, p
     model = _BlockModel()
     expected = {}
     for name, target in adapter.targets.items():
-        a, b = (host.materialize_cpu_param().data for host in (target.lora.a, target.lora.b))
+        a, b = (materialize_cpu_param(host).data for host in (target.lora.a, target.lora.b))
         expected[name] = model.get_parameter(name).detach() + 0.5 * (b @ a)
     model.cuda()
     assert merge_adapter(model, [(adapter, 0.5)]) == 2

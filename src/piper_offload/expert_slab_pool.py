@@ -26,6 +26,7 @@ from typing import Self
 import torch
 
 from . import pin_manager as _pin_manager
+from ._host_weights import capture_host_tensor
 from ._slab_pool_common import (
     _build_pool_views_common,
     _build_side_pools,
@@ -52,7 +53,6 @@ from .dual_arena import (
 from .file_tensor import FileBackedTensor
 from .pin_manager import HostSource, PinLease, PinManager
 from .stream_lease import StreamLease, _record_event
-from .tensor_adapters import capture_host_tensor
 from .vram_budget import VramBudget
 
 _INTEGER_DTYPES = (

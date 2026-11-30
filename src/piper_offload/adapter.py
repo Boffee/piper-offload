@@ -14,12 +14,11 @@ from typing import Literal, Self
 
 import torch
 
+from ._host_weights import StateDictValue, param_representation
 from .file_tensor import FileBackedTensor
-from .host_param import StateDictValue
 from .lora import _validate_factor_pair
 from .parameter_delta import ParameterDelta, _validate_dense_source
 from .parameter_value import ParameterValue, _validate_value_source
-from .tensor_adapter_registry import param_representation
 
 __all__ = [
     "Adapter",

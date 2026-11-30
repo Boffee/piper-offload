@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field, is_dataclass
 from types import MappingProxyType
 from typing import Any
 
@@ -153,11 +153,71 @@ def _meta_value_equal(left: object, right: object) -> bool:
     return bool(left == right)
 
 
+def metadata_key(value: object | None) -> object | None:
+    """Hashable key for opaque quant metadata (dataclasses, configs)."""
+    if value is None:
+        return None
+    if is_dataclass(value) and not isinstance(value, type):
+        return (
+            type(value).__module__,
+            type(value).__qualname__,
+            _freeze_hashable(asdict(value)),
+        )
+    return repr(value)
+
+
+def direct_quantized_layout_signature(weight: QuantizedWeight) -> tuple[object, ...]:
+    """Identity-free layout key for one concrete ``QuantizedWeight`` representation."""
+    tensors, metadata = weight.as_storage()
+    for name, tensor in tensors.items():
+        if not tensor.is_contiguous():
+            raise ValueError(
+                f"{type(weight).__name__} storage tensor {name!r} must be contiguous"
+            )
+    sorted_meta = tuple(sorted(metadata.items()))
+    return (
+        tuple(weight.shape),
+        weight.dtype,
+        weight.stride(),
+        type(weight),
+        tuple((key, metadata_key(val)) for key, val in sorted_meta),
+        *((name, (tuple(s.shape), s.dtype, s.stride())) for name, s in tensors.items()),
+    )
+
+
+def active_pool_layout(active_probe: torch.Tensor) -> tuple[str, tuple[object, ...]]:
+    """Return the VRAM pool layout key ``(kind, signature)`` for an active probe."""
+    if type(active_probe) is torch.Tensor:
+        return (
+            "regular",
+            (tuple(active_probe.shape), active_probe.dtype, active_probe.layout),
+        )
+    if isinstance(active_probe, QuantizedWeight):
+        return ("quantized", direct_quantized_layout_signature(active_probe))
+    raise TypeError(
+        f"Unsupported active target type {type(active_probe).__name__!r}; "
+        "expected torch.Tensor or QuantizedWeight."
+    )
+
+
+def active_probe_bytes(active_probe: torch.Tensor) -> int:
+    """Return unique GPU storage bytes required by an active probe."""
+    if isinstance(active_probe, QuantizedWeight):
+        tensors, _ = active_probe.as_storage()
+        return sum(t.numel() * t.element_size() for t in tensors.values())
+    return active_probe.numel() * active_probe.element_size()
+
+
 def _freeze_hashable(value: object) -> object:
     if isinstance(value, torch.Tensor):
         return ("tensor", id(value))
     if isinstance(value, Mapping):
-        return tuple(sorted((repr(k), _freeze_hashable(v)) for k, v in value.items()))
+        return tuple(
+            sorted(
+                ((repr(k), _freeze_hashable(v)) for k, v in value.items()),
+                key=lambda item: item[0],
+            )
+        )
     if isinstance(value, (tuple, list)):
         return tuple(_freeze_hashable(v) for v in value)
     if isinstance(value, set):
@@ -269,6 +329,8 @@ class QuantizedCheckpointTensor:
     _compute_dtype: torch.dtype = field(init=False, repr=False)
     _storage_names: tuple[str, ...] = field(init=False, repr=False)
     _canonical_metadata: tuple[tuple[str, Any], ...] = field(init=False, repr=False)
+    _target_layout: tuple[str, tuple[object, ...]] = field(init=False, repr=False)
+    _gpu_target_bytes: int = field(init=False, repr=False)
 
     def __post_init__(self) -> None:
         wt = self.wrapper_type
@@ -331,6 +393,8 @@ class QuantizedCheckpointTensor:
 
         storage_names = tuple(canonical_tensors.keys())
         canonical_meta_tuple = tuple(sorted(canonical_meta.items()))
+        target_layout = active_pool_layout(active_probe)
+        gpu_target_bytes = active_probe_bytes(active_probe)
 
         object.__setattr__(self, "storage", MappingProxyType(validated_storage))
         object.__setattr__(self, "metadata", MappingProxyType(validated_meta))
@@ -339,6 +403,8 @@ class QuantizedCheckpointTensor:
         object.__setattr__(self, "_compute_dtype", active_probe.dtype)
         object.__setattr__(self, "_storage_names", storage_names)
         object.__setattr__(self, "_canonical_metadata", canonical_meta_tuple)
+        object.__setattr__(self, "_target_layout", target_layout)
+        object.__setattr__(self, "_gpu_target_bytes", gpu_target_bytes)
 
     def _meta_probe(self) -> QuantizedWeight:
         with torch.inference_mode(False):

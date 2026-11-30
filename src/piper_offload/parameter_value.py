@@ -2,50 +2,30 @@
 
 import math
 from dataclasses import dataclass
-from typing import Any, cast
 
 import torch
-from torch import nn
+from piper_kernels.weights import QuantizedWeight
 
-from .file_tensor import FileBackedTensor
-from .host_param import HostParam, StateDictValue
-from .quantized_checkpoint_tensor import QuantizedCheckpointTensor
-from .tensor_adapter_registry import param_representation, select_adapter
-from .tensor_adapters import (
-    RegularAdapter,
-    TensorAdapter,
+from ._host_weights import (
+    HostWeight,
+    StateDictValue,
+    capture_host_value,
+    is_host_weight,
+    is_meta_weight,
+    param_representation,
+    quantized_value_compute_dtype,
+    weight_cache_bytes,
 )
+from ._host_weights import (
+    compute_dtype as weight_compute_dtype,
+)
+from .file_tensor import FileBackedTensor
+from .quantized_checkpoint_tensor import QuantizedCheckpointTensor
 
 __all__ = [
     "ParameterValue",
     "ScaledParameterValue",
 ]
-
-
-def _select_value_adapter(
-    source: torch.Tensor,
-) -> TensorAdapter[Any, Any]:
-    """Return the adapter after validating representation-level invariants."""
-    if source.is_meta:
-        raise ValueError("Parameter values must own physical values, not meta storage.")
-    try:
-        adapter = select_adapter(source)
-    except NotImplementedError as exc:
-        raise ValueError(
-            f"Parameter value tensor type {type(source).__name__} has no "
-            "registered tensor adapter."
-        ) from exc
-    if isinstance(adapter, RegularAdapter) and source.layout is not torch.strided:
-        raise ValueError(
-            f"Parameter values must have strided layout; got {source.layout}."
-        )
-    compute_dtype = adapter.compute_dtype(source)
-    if not compute_dtype.is_floating_point:
-        raise ValueError(
-            "Parameter values must have a floating-point compute dtype; "
-            f"got {compute_dtype}."
-        )
-    return adapter
 
 
 def _reject_structured_recast(compute_dtype: torch.dtype, dtype: torch.dtype | None) -> None:
@@ -69,22 +49,33 @@ def _validate_value_tensor(
     source: torch.Tensor,
     *,
     dtype: torch.dtype | None,
-) -> tuple[torch.Tensor, TensorAdapter[Any, Any]]:
-    """Validate one tensor value and return its representation and adapter.
-
-    Inspects only the source representation and dtype policy; the captured
-    representation is validated once by ``ParameterValue.__post_init__``.
-    """
+) -> tuple[torch.Tensor, bool]:
+    """Validate one tensor value and return ``(representation, is_plain)``."""
     if source.requires_grad:
         raise ValueError(
             "Parameter values are inference-only and must be frozen (requires_grad=False)."
         )
     representation = param_representation(source)
-    adapter = _select_value_adapter(representation)
-    adapter.layout_signature(representation)
-    if not isinstance(adapter, RegularAdapter):
-        _reject_structured_recast(adapter.compute_dtype(representation), dtype)
-    return representation, adapter
+    if representation.is_meta:
+        raise ValueError("Parameter values must own physical values, not meta storage.")
+    is_plain = type(representation) is torch.Tensor
+    if is_plain:
+        if representation.layout is not torch.strided:
+            raise ValueError(f"Parameter values must have strided layout; got {representation.layout}.")
+        compute_dtype = representation.dtype
+    elif isinstance(representation, QuantizedWeight):
+        compute_dtype = quantized_value_compute_dtype(representation)
+    else:
+        raise ValueError(
+            f"Parameter value tensor type {type(representation).__name__} is unsupported."
+        )
+    if not compute_dtype.is_floating_point:
+        raise ValueError(
+            f"Parameter values must have a floating-point compute dtype; got {compute_dtype}."
+        )
+    if not is_plain:
+        _reject_structured_recast(compute_dtype, dtype)
+    return representation, is_plain
 
 
 def _validate_value_source(
@@ -92,7 +83,7 @@ def _validate_value_source(
     *,
     dtype: torch.dtype | None,
 ) -> None:
-    """Validate one tensor, :class:`FileBackedTensor`, or structured parameter value entry."""
+    """Validate one tensor, :class:`FileBackedTensor`, or :class:`QuantizedCheckpointTensor` entry."""
     _validate_value_dtype(dtype)
     if isinstance(source, torch.Tensor):
         _validate_value_tensor(source, dtype=dtype)
@@ -106,8 +97,7 @@ def _validate_value_source(
         )
     if not compute_dtype.is_floating_point:
         raise ValueError(
-            "Parameter values must have a floating-point compute dtype; "
-            f"got {compute_dtype}."
+            f"Parameter values must have a floating-point compute dtype; got {compute_dtype}."
         )
     if isinstance(source, FileBackedTensor) and dtype is not None and dtype is not compute_dtype:
         raise ValueError(
@@ -121,28 +111,61 @@ def _validate_value_source(
 class ParameterValue:
     """One authoritative physical replacement for an exact parameter name.
 
-    The backing defines active dtype, layout, quantization metadata, and
-    copied bytes. Adapter strength does not scale a complete value unless
-    ``scale_with_strength=True`` is explicitly requested. Payload numerical
-    validity is the caller's responsibility; values are not scanned for NaN
-    or infinity.
+    ``backing`` holds the captured host weight (frozen CPU ``torch.Tensor``,
+    :class:`FileBackedTensor`, or :class:`QuantizedCheckpointTensor`). Adapter
+    strength does not scale a complete value unless ``scale_with_strength=True``
+    is explicitly requested.
     """
 
-    backing: HostParam
+    backing: HostWeight
     scale_with_strength: bool = False
 
     def __post_init__(self) -> None:
-        if not isinstance(self.backing, HostParam):
+        if not is_host_weight(self.backing):
             raise ValueError(
-                "ParameterValue backing must be a HostParam; "
+                "ParameterValue backing must be a valid host weight; "
                 f"got {type(self.backing).__name__}."
             )
-        if self.backing.is_meta:
+        if is_meta_weight(self.backing):
             raise ValueError("Parameter values must own physical values, not meta storage.")
-        if not self.backing.compute_dtype.is_floating_point:
+        if isinstance(self.backing, torch.Tensor):
+            if type(self.backing) is not torch.Tensor:
+                raise ValueError(
+                    "Direct ParameterValue tensor backing must be a captured plain CPU torch.Tensor; "
+                    "use ParameterValue.from_tensor() for quantized weights."
+                )
+            if self.backing.requires_grad:
+                raise ValueError("Parameter values must be frozen (requires_grad=False).")
+            if self.backing.device.type != "cpu":
+                raise ValueError(
+                    f"ParameterValue tensor backing must reside on CPU; got {self.backing.device}."
+                )
+            if self.backing.is_pinned():
+                raise ValueError(
+                    "ParameterValue tensor backing must use pageable CPU storage, not pinned memory; "
+                    "use ParameterValue.from_tensor() to copy into pageable host storage."
+                )
+            if self.backing.layout is not torch.strided:
+                raise ValueError(
+                    f"Parameter values must have strided layout; got {self.backing.layout}."
+                )
+            if not self.backing.is_contiguous():
+                raise ValueError(
+                    "ParameterValue tensor backing must be contiguous; "
+                    "use ParameterValue.from_tensor() to capture a contiguous host copy."
+                )
+        elif isinstance(self.backing, QuantizedCheckpointTensor) and any(
+            isinstance(slot, torch.Tensor) and slot.is_pinned()
+            for slot in self.backing.storage.values()
+        ):
             raise ValueError(
-                "Parameter values must have a floating-point compute dtype; "
-                f"got {self.backing.compute_dtype}."
+                "ParameterValue quantized backing must use pageable CPU storage, not pinned memory; "
+                "use ParameterValue.from_tensor() to copy into pageable host storage."
+            )
+        dtype = weight_compute_dtype(self.backing)
+        if not dtype.is_floating_point:
+            raise ValueError(
+                f"Parameter values must have a floating-point compute dtype; got {dtype}."
             )
 
     @classmethod
@@ -160,39 +183,22 @@ class ParameterValue:
         """
         if isinstance(source, (FileBackedTensor, QuantizedCheckpointTensor)):
             _validate_value_source(source, dtype=dtype)
-            return cls(HostParam.capture(source), scale_with_strength=scale_with_strength)
+            return cls(capture_host_value(source), scale_with_strength=scale_with_strength)
         _validate_value_dtype(dtype)
         if not isinstance(source, torch.Tensor):
             raise ValueError(
-                "Parameter values must be tensor representations; "
-                f"got {type(source).__name__}."
+                f"Parameter values must be tensor representations; got {type(source).__name__}."
             )
-        representation, adapter = _validate_value_tensor(source, dtype=dtype)
-        if isinstance(adapter, RegularAdapter):
-            tensor = (
-                representation
-                if dtype is None or representation.dtype is dtype
-                else representation.to(dtype=dtype)
-            )
-            # Wrap in a fresh Parameter so HostParam.__init__'s low-peak
-            # ``param.data`` repointing never mutates a caller-supplied
-            # plain nn.Parameter while still transferring compatible CPU
-            # storage zero-copy.
-            parameter = nn.Parameter(tensor.detach(), requires_grad=False)
+        representation, is_plain = _validate_value_tensor(source, dtype=dtype)
+        if is_plain and dtype is not None and representation.dtype is not dtype:
+            captured = capture_host_value(representation.to(dtype=dtype))
         else:
-            parameter = (
-                cast(nn.Parameter, source)
-                if type(source) is not nn.Parameter and issubclass(type(source), nn.Parameter)
-                else nn.Parameter(representation, requires_grad=False)
-            )
-        return cls(
-            HostParam(parameter),
-            scale_with_strength=scale_with_strength,
-        )
+            captured = capture_host_value(source)
+        return cls(captured, scale_with_strength=scale_with_strength)
 
     @property
     def cache_bytes(self) -> int:
-        return self.backing.cache_bytes
+        return weight_cache_bytes(self.backing)
 
     def scaled(self, strength: float) -> ScaledParameterValue:
         return ScaledParameterValue(self, strength)
@@ -207,9 +213,7 @@ class ScaledParameterValue:
 
     def __post_init__(self) -> None:
         if not math.isfinite(self.strength):
-            raise ValueError(
-                f"Parameter value strength must be finite; got {self.strength}."
-            )
+            raise ValueError(f"Parameter value strength must be finite; got {self.strength}.")
 
     @property
     def effective_strength(self) -> float:

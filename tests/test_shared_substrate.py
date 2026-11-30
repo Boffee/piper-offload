@@ -142,15 +142,11 @@ def test_top_level_exports_expose_user_coordination_types_only() -> None:
         "VramReservation",
     } <= top_all
     submodule_only_names = {
-        "ArenaBindableTensorAdapter",
         "ArenaFieldSpec",
         "BudgetTenantHandle",
-        "BufferSpec",
-        "GpuAllocator",
         "HighSlotLayout",
         "LowSlotLayout",
         "SideFieldSpec",
-        "SliceableTensorAdapter",
         "StreamLease",
         "TypedSidePool",
     }

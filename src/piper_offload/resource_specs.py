@@ -12,8 +12,8 @@ from typing import cast
 import torch
 from torch import nn
 
+from ._host_weights import StateDictValue
 from .adapter import Adapter
-from .host_param import StateDictValue
 from .model_offloader import ModelOffloader
 from .model_store import ModelStore
 from .offload_config import OffloadConfig, validate_offload_config

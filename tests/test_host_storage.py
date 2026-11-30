@@ -4,10 +4,16 @@ import pytest
 import torch
 from torch import nn
 
+import piper_offload._host_weights as host_weights_module
 from piper_offload import ParameterValue
-from piper_offload.host_buffer import HostBuffer
+from piper_offload._host_weights import (
+    buffer_target_layout,
+    capture_host_buffer,
+    capture_host_param,
+    storage_sources,
+    weight_cache_bytes,
+)
 from piper_offload.host_module import HostModuleStore
-from piper_offload.host_param import HostParam
 from tests.test_quantized_parameter_value import _QUANT_KINDS, _make_quantized
 
 
@@ -21,14 +27,12 @@ def test_quantized_storage_is_complete_and_reuses_backing(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     backing = ParameterValue.from_tensor(_make_quantized(kind)).backing
-    expected_bytes = backing.cache_bytes
-    adapter_type = type(backing.adapter)
-    for method in ("capture_host", "cpu_param", "alloc_gpu"):
-        if hasattr(adapter_type, method):
-            monkeypatch.setattr(adapter_type, method, staticmethod(_unexpected_materialization))
+    expected_bytes = weight_cache_bytes(backing)
+    for fn_name in ("capture_host_param", "make_cpu_param", "materialize_cpu_param", "alloc_gpu_target"):
+        monkeypatch.setattr(host_weights_module, fn_name, _unexpected_materialization)
 
-    tensors = backing.storage_tensors()
-    repeated = backing.storage_tensors()
+    tensors = storage_sources(backing)
+    repeated = storage_sources(backing)
 
     assert tensors
     assert all(type(tensor) is torch.Tensor for tensor in tensors)
@@ -45,34 +49,35 @@ def test_plain_storage_reuses_backing_including_empty_tensors(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     parameter = nn.Parameter(torch.empty(shape), requires_grad=False)
-    backing = HostParam(parameter)
-    monkeypatch.setattr(HostParam, "make_cpu_param", _unexpected_materialization)
+    backing = capture_host_param(parameter)
+    monkeypatch.setattr(host_weights_module, "make_cpu_param", _unexpected_materialization)
 
-    (tensor,) = backing.storage_tensors()
+    (tensor,) = storage_sources(backing)
 
-    assert tensor is backing.host_state.data
+    assert tensor is backing
     assert tensor.untyped_storage().data_ptr() == parameter.untyped_storage().data_ptr()
     assert tensor.shape == shape
-    assert tensor.nbytes == backing.cache_bytes
+    assert tensor.nbytes == weight_cache_bytes(backing)
 
 
 def test_meta_parameter_has_no_physical_storage(monkeypatch: pytest.MonkeyPatch) -> None:
-    backing = HostParam(nn.Parameter(torch.empty(3, 4, device="meta"), requires_grad=False))
-    monkeypatch.setattr(type(backing.adapter), "storage_tensors", _unexpected_materialization)
+    backing = capture_host_param(nn.Parameter(torch.empty(3, 4, device="meta"), requires_grad=False))
+    monkeypatch.setattr(host_weights_module, "make_cpu_param", _unexpected_materialization)
+    monkeypatch.setattr(host_weights_module, "materialize_cpu_param", _unexpected_materialization)
 
-    assert backing.storage_tensors() == ()
+    assert storage_sources(backing) == ()
 
 
 def test_buffer_enumeration_preserves_shared_storage_and_view_layout() -> None:
-    backing = HostBuffer.capture(torch.arange(12))
-    view = backing.tensor[3::2]
-    viewed = HostBuffer(view, HostBuffer.target_layout_for(view))
+    backing = capture_host_buffer(torch.arange(12))
+    view = backing[3::2]
 
-    (whole,) = backing.storage_tensors()
-    (part,) = viewed.storage_tensors()
+    (whole,) = storage_sources(backing)
+    (part,) = storage_sources(view)
 
-    assert whole is backing.tensor
+    assert whole is backing
     assert part is view
+    assert buffer_target_layout(view) == ((5,), (2,), view.dtype, torch.strided)
     assert part.untyped_storage().data_ptr() == whole.untyped_storage().data_ptr()
     assert part.data_ptr() != whole.data_ptr()
     assert part.storage_offset() == 3
@@ -89,5 +94,5 @@ def test_tied_names_enumerate_the_same_backing() -> None:
     module.register_buffer("tied_buffer", buffer)
     store = HostModuleStore.from_module(module)
 
-    assert store.params["weight"].storage_tensors()[0] is store.params["tied_weight"].storage_tensors()[0]
-    assert store.buffers["buffer"].storage_tensors()[0] is store.buffers["tied_buffer"].storage_tensors()[0]
+    assert storage_sources(store.params["weight"])[0] is storage_sources(store.params["tied_weight"])[0]
+    assert store.buffers["buffer"] is store.buffers["tied_buffer"]

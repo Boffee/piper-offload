@@ -100,7 +100,7 @@ active complete value provider, leaving those parameters meta. If every target
 is skipped, application is a valid no-op.
 
 Availability during `ModelOffloader` CUDA activation is resolved from each bound
-parameter's `HostParam` backing rather than inspecting the resting shell tensor's
+parameter's captured host backing rather than inspecting the resting shell tensor's
 device: file-backed base weights keep lightweight `meta` wrappers while resting,
 so partial LoRAs still merge onto them and `ParameterValue` replacements still
 reject overwriting them. On both activation and `merge_adapter()`, availability
@@ -158,14 +158,9 @@ dense updates. Factors and dense sources remain immutable; callers need not
 repeat or pre-scale checkpoint tensors. Broadcasting does not require a separate
 update copy for every target head.
 
-Complete parameter values require **exact full-shape matching**. Built-in
-quantized and DTensor merge paths currently require exact full-shape updates,
-and `FileBackedTensor` factors or dense deltas support `Replicate()`, contiguous
-`Shard(0)` (plus rank-1 `Shard(1)` `lora_A` and single-row `(1, cols)`
-`Shard(1)` dense deltas) DTensors while non-contiguous sharded `DTensor`
-localization (such as `Shard(1)` with rank > 1 or multi-row dense deltas)
-currently raises `NotImplementedError`; custom tensor adapters can explicitly
-opt into broadcast merges. See [formats](formats.md).
+Complete parameter values require **exact full-shape matching**. Quantized
+merge paths also require exact full-shape updates and reject broadcast requests
+during preflight. See [formats](formats.md).
 
 ## Accumulation and rounding
 
@@ -184,7 +179,7 @@ updates can also round differently from applying each separately. Merging
 low-precision heads before averaging need not match adding a shared delta after
 averaging, and adapter ordering does not promise bit-identical sums. The
 arithmetic and staging details belong to
-[the tensor adapters](../src/piper_offload/tensor_adapters.py) and
+[host weight dispatch](../src/piper_offload/_host_weights.py) and
 [parameter updates](../src/piper_offload/_parameter_update.py).
 
 Quantized merges are lossy. Piper combines contributions to a target before one
@@ -291,8 +286,8 @@ with only zero strengths returns `0` before walking the model.
 
 The operation validates active names, shapes, and capabilities and prepares
 replacement weights before the first write. Target parameters (and every tied
-alias) must be frozen (`requires_grad=False`). When the tensor adapter exposes
-writable storage, Piper updates it in place. A mapped target gets owned backing
+alias) must be frozen (`requires_grad=False`). When the target exposes writable
+storage, Piper updates it in place. A mapped target gets owned backing
 under every tied name. Meta targets become independent frozen CPU parameters
 with their aliases preserved.
 

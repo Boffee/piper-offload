@@ -113,7 +113,7 @@ class ModelOffloader:
         Requires frozen parameters (``requires_grad=False``) and takes
         ownership of compatible pageable CPU backing for every managed
         parameter and buffer, including non-resizable checkpoint views, while
-        preserving mappings and each adapter's physical representation. Other
+        preserving mappings and each weight's physical representation. Other
         devices and incompatible views are normalized into CPU storage.
         """
         resolved = resolve_offload_config(config)

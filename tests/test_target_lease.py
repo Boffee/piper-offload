@@ -14,7 +14,7 @@ from piper_offload.host_module import (
     HostModuleStore,
     HostModuleTarget,
 )
-from piper_offload.host_param import HostParam
+from piper_offload._host_weights import capture_host_value, storage_sources
 from piper_offload.target_lease import CudaTargetLease
 from tests.conftest import Interrupt
 from tests.test_checkpoint import _write as _write_safetensors
@@ -27,7 +27,7 @@ def _file_linear_plan(tmp_path: Path, name: str, weight: torch.Tensor) -> HostMo
     _write_safetensors(path, {"weight": weight})
     state_dict = LazyStateDict.open(path)
     meta_module = nn.Linear(weight.shape[1], weight.shape[0], bias=False, device="meta").requires_grad_(False)
-    store = HostModuleStore(params={"weight": HostParam.capture(state_dict["weight"])}, buffers={})
+    store = HostModuleStore(params={"weight": capture_host_value(state_dict["weight"])}, buffers={})
     return store.bind(meta_module).resolve_load_plan()
 
 
@@ -50,7 +50,7 @@ def test_first_pinned_upload_waits_for_prior_work_on_reused_allocation(tmp_path:
     allocation_stream = torch.cuda.current_stream(device)
     lease = None
     try:
-        with host_pin_manager.acquire(plan.sources["weight"].storage_tensors()) as pins:
+        with host_pin_manager.acquire(storage_sources(plan.sources["weight"])) as pins:
             assert pins.registered_bytes > 0
             # Warm allocation and fill/copy kernels before enqueueing delayed
             # work, so lazy CUDA module loading cannot serialize the probe.
@@ -311,8 +311,8 @@ def test_restage_after_release_overlaps_later_compute(tmp_path: Path) -> None:
     lease = None
     try:
         sources = [
-            *first_plan.sources["weight"].storage_tensors(),
-            *second_plan.sources["weight"].storage_tensors(),
+            *storage_sources(first_plan.sources["weight"]),
+            *storage_sources(second_plan.sources["weight"]),
         ]
         with host_pin_manager.acquire(sources) as pins:
             assert pins.registered_bytes > 0
@@ -363,8 +363,8 @@ def test_restage_after_release_still_waits_for_prior_compute(tmp_path: Path) -> 
     lease = None
     try:
         sources = [
-            *first_plan.sources["weight"].storage_tensors(),
-            *second_plan.sources["weight"].storage_tensors(),
+            *storage_sources(first_plan.sources["weight"]),
+            *storage_sources(second_plan.sources["weight"]),
         ]
         with host_pin_manager.acquire(sources) as pins:
             assert pins.registered_bytes > 0

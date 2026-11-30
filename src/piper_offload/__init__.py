@@ -29,6 +29,7 @@ maps implementation ownership and extension points.
 """
 
 from ._host_registration import HostRegistrationError
+from ._host_weights import StateDictValue, requires_activation
 from .adapter import Adapter, AdapterTarget
 from .block_compile import BlockCompileConfig
 from .checkpoint import (
@@ -44,7 +45,6 @@ from .dual_arena import (
 )
 from .expert_slab_pool import ExpertPoolStats, ExpertSlabPool, ExpertWave
 from .file_tensor import FileBackedTensor, FileRef
-from .host_param import StateDictValue
 from .kv_chunk_pool import KvBatch, KvChunkPool, KvPoolStats
 from .lora import LoRAFactor, ScaledLoRAFactor
 from .merge import merge_adapter
@@ -58,7 +58,7 @@ from .parameter_value import (
     ParameterValue,
     ScaledParameterValue,
 )
-from .pin_manager import PinLease, PinManager, PinStats, host_pin_manager
+from .pin_manager import PinLease, PinManager, PinStats, host_pin_manager, transfer_
 from .protocols import (
     ResourceBinding,
     ResourceSpec,
@@ -82,8 +82,6 @@ from .resource_cache import (
 )
 from .resource_specs import AdapterSpec, ModelSpec, ModelStoreSpec, ObjectSpec
 from .seeding import derive_seed
-from .tensor_adapter_registry import requires_activation
-from .tensor_adapters import transfer_
 from .vram_budget import (
     VramBudget,
     VramBudgetExhaustedError,

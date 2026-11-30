@@ -35,16 +35,19 @@ from piper_offload import (
     host_pin_manager,
     merge_adapter,
 )
+from piper_offload._host_weights import (
+    capture_host_param,
+    capture_host_value,
+    compute_dtype,
+    is_file_backed,
+    make_cpu_param,
+)
 from piper_offload._parameter_update import (
     _DenseMergeTransform,
-    _localize_dense_source,
 )
-from piper_offload.host_param import HostParam
-from piper_offload.lora import LoRATransform, _localize_factor_a, _localize_factor_b, _stage
-from piper_offload.sequential import SequentialExecutor
+from piper_offload.lora import LoRATransform, _copy_host_to_gpu
 from tests.conftest import activated_model
 from tests.test_checkpoint import _write as _write_safetensors
-from tests.test_piper_quantized_adapter import DTENSOR_AVAILABLE
 
 CUDA = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA or ROCm required")
 _GGUF_FIXTURE = Path(__file__).with_name("fixtures") / "gguf" / "weights.gguf"
@@ -374,19 +377,19 @@ def test_direct_tensor_constructors_capture_file_backing_without_reads(
         lora = LoRAFactor.from_tensors(ft_a, ft_b, alpha=4.0)
         assert math.isclose(lora.scaling, 2.0)
         scaled = ScaledLoRAFactor.from_tensors(ft_a, fix.lora1_b, 0.5)
-        assert scaled.a.is_file_backed and not scaled.b.is_file_backed
+        assert is_file_backed(scaled.a) and not is_file_backed(scaled.b)
         assert scaled.coefficient == 0.5
         delta = ParameterDelta.from_tensors(a=ft_a, b=ft_b, dense=ft_dense, lora_alpha=4.0)
         val_file = ParameterValue.from_tensor(ft_val, scale_with_strength=True)
         val_quant = ParameterValue.from_tensor(cr_entry)
         direct = Adapter(targets={"base.weight": delta, "opt.weight": val_file, "opt_cr.weight": val_quant})
-        rebuilt_lora = LoRAFactor(HostParam.capture(ft_a), HostParam.capture(ft_b), 2.0)
-        rebuilt_delta = ParameterDelta(lora=rebuilt_lora, dense=HostParam.capture(ft_dense))
+        rebuilt_lora = LoRAFactor(ft_a, ft_b, 2.0)
+        rebuilt_delta = ParameterDelta(lora=rebuilt_lora, dense=ft_dense)
         assert direct.targets["base.weight"].cache_bytes == rebuilt_delta.cache_bytes
         assert rebuilt_lora.scaling == 2.0
-        assert rebuilt_lora.a.logical_shape == ft_a.shape and rebuilt_lora.b.logical_shape == ft_b.shape
-        assert rebuilt_delta.dense is not None and rebuilt_delta.dense.is_file_backed
-        assert rebuilt_delta.dense.logical_shape == ft_dense.shape
+        assert rebuilt_lora.a.shape == ft_a.shape and rebuilt_lora.b.shape == ft_b.shape
+        assert rebuilt_delta.dense is not None and is_file_backed(rebuilt_delta.dense)
+        assert rebuilt_delta.dense.shape == ft_dense.shape
     assert not buf_reads and not dir_reads
 
     invalid = cast(Any, object())
@@ -399,11 +402,13 @@ def test_direct_tensor_constructors_capture_file_backing_without_reads(
     with pytest.raises(ValueError, match="tensor representations"):
         ParameterValue.from_tensor(invalid)
 
-    meta_host = HostParam(nn.Parameter(torch.empty((4, 4), dtype=torch.bfloat16, device="meta"), requires_grad=False))
+    meta_host = capture_host_param(
+        nn.Parameter(torch.empty((4, 4), dtype=torch.bfloat16, device="meta"), requires_grad=False)
+    )
     with pytest.raises(ValueError, match="meta storage"):
-        LoRAFactor(meta_host, meta_host)
+        LoRAFactor(cast(Any, meta_host), cast(Any, meta_host))
     with pytest.raises(ValueError, match="meta storage"):
-        ParameterDelta(dense=meta_host)
+        ParameterDelta(dense=cast(Any, meta_host))
     with pytest.raises(ValueError, match="meta storage"):
         ParameterValue(meta_host)
 
@@ -415,20 +420,24 @@ def test_direct_constructors_reject_bool_structured_and_integer_hosts(
     fix = _build_disk_fixture(tmp_path)
     am = fix.adapter_state_dict
     ft_a, ft_b = cast(FileBackedTensor, am["l1.a"]), cast(FileBackedTensor, am["l1.b"])
-    cr_host = HostParam.capture(_cr_entry_from_state_dict(fix))
-    u8_host = HostParam.capture(cast(FileBackedTensor, am["bad_u8"]))
+    cr_host = capture_host_value(_cr_entry_from_state_dict(fix))
+    u8_host = cast(FileBackedTensor, am["bad_u8"])
 
     with _spy_disk_reads(monkeypatch) as (buf_reads, dir_reads):
         with pytest.raises(ValueError, match="finite"):
             LoRAFactor.from_tensors(ft_a, ft_b, alpha=True)
         with pytest.raises(ValueError, match="finite"):
-            LoRAFactor(HostParam.capture(ft_a), HostParam.capture(ft_b), True)
+            LoRAFactor(ft_a, ft_b, True)
         with pytest.raises(ValueError, match="finite"):
             ParameterDelta.from_tensors(a=ft_a, b=ft_b, lora_alpha=False)
+        with pytest.raises(ValueError, match="torch.Tensor or FileBackedTensor"):
+            LoRAFactor(cast(Any, cr_host), ft_b)
+        with pytest.raises(ValueError, match="torch.Tensor or FileBackedTensor"):
+            ParameterDelta(dense=cast(Any, cr_host))
         with pytest.raises(ValueError, match="plain torch.Tensor"):
-            LoRAFactor(cr_host, HostParam.capture(ft_b))
+            LoRAFactor(fix.opt_cr, ft_b)
         with pytest.raises(ValueError, match="plain torch.Tensor"):
-            ParameterDelta(dense=cr_host)
+            ParameterDelta(dense=fix.opt_cr)
         with pytest.raises(ValueError, match="floating-point"):
             LoRAFactor(u8_host, u8_host)
         with pytest.raises(ValueError, match="floating-point"):
@@ -522,7 +531,7 @@ def test_parameter_value_does_not_mutate_caller_parameter(tmp_path: Path) -> Non
     val = ParameterValue.from_tensor(p_nc)
     assert p_nc.stride() == orig_stride
     assert p_nc.data_ptr() == orig_ptr
-    torch.testing.assert_close(val.backing.make_cpu_param().data, noncontig.contiguous())
+    torch.testing.assert_close(make_cpu_param(val.backing).data, noncontig.contiguous())
 
     sparse_mat = torch.sparse_coo_tensor(torch.tensor([[0], [0]]), torch.tensor([1.0]), (4, 4))
     with pytest.raises(ValueError, match="strided"):
@@ -534,11 +543,11 @@ def test_parameter_value_does_not_mutate_caller_parameter(tmp_path: Path) -> Non
     contig_ptr = p_contig.data_ptr()
     val_contig = ParameterValue.from_tensor(p_contig)
     assert p_contig.data_ptr() == contig_ptr
-    assert val_contig.backing.make_cpu_param().data_ptr() == contig_ptr
+    assert make_cpu_param(val_contig.backing).data_ptr() == contig_ptr
 
     p_cr = nn.Parameter(fix.opt_cr, requires_grad=False)
     val_cr = ParameterValue.from_tensor(p_cr)
-    assert isinstance(val_cr.backing.make_cpu_param().data, ConvRotInt8Tensor)
+    assert isinstance(make_cpu_param(val_cr.backing).data, ConvRotInt8Tensor)
 
     with pytest.raises(ValueError, match="floating-point"):
         ParameterValue.from_tensor(torch.randn(4, 4, dtype=torch.float32), dtype=torch.int32)
@@ -549,7 +558,7 @@ def test_parameter_value_does_not_mutate_caller_parameter(tmp_path: Path) -> Non
         val_cuda = ParameterValue.from_tensor(p_cuda)
         assert p_cuda.device.type == "cuda"
         assert p_cuda.data_ptr() == cuda_ptr
-        torch.testing.assert_close(val_cuda.backing.make_cpu_param().data, p_cuda.data.cpu())
+        torch.testing.assert_close(make_cpu_param(val_cuda.backing).data, p_cuda.data.cpu())
 
 
 class _ActivationHostBlock(nn.Module):
@@ -876,12 +885,8 @@ def test_file_adapter_multifactor_broadcast_and_fp32_to_bf16(tmp_path: Path) -> 
     )
     am = LazyStateDict.open(path)
 
-    staged = _stage(
-        cast(FileBackedTensor, am["sing.b"]),
-        target_shape=(16, 2),
-        device=torch.device("cpu"),
-        dtype=torch.bfloat16,
-    )
+    staged = torch.empty((16, 2), dtype=torch.bfloat16, device=torch.device("cpu"))
+    _copy_host_to_gpu(staged, cast(FileBackedTensor, am["sing.b"]))
     assert staged.is_contiguous() and tuple(staged.shape) == (16, 2)
     torch.testing.assert_close(staged, sing_b.to(torch.bfloat16).expand(16, 2), rtol=0, atol=0)
 
@@ -1030,190 +1035,6 @@ def test_file_adapter_pin_leases_and_tier2a_reuse_cuda(tmp_path: Path) -> None:
         host_pin_manager.clear()
 
 
-def test_empty_shard_file_localization_zero_disk_reads(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    fix = _build_disk_fixture(tmp_path)
-    am = fix.adapter_state_dict
-    ft_a = cast(FileBackedTensor, am["l1.a"])
-    ft_b = cast(FileBackedTensor, am["l1.b"])
-    ft_dense = cast(FileBackedTensor, am["l1.dense"])
-    zero_a = FileBackedTensor(ft_a.file_ref, 0, torch.bfloat16, (0, 64))
-    zero_b = FileBackedTensor(ft_b.file_ref, 0, torch.bfloat16, (32, 0))
-    zero_dense = FileBackedTensor(ft_dense.file_ref, 0, torch.bfloat16, (0, 64))
-
-    # Non-contiguous Shard(1) FileBackedTensors reject even on empty trailing uneven ranks to avoid rank divergence.
-    with _spy_disk_reads(monkeypatch) as (buf_reads, dir_reads):
-        with pytest.raises(NotImplementedError, match="not yet supported"):
-            _localize_factor_a(ft_a, 64, 0)
-        with pytest.raises(NotImplementedError, match="not yet supported"):
-            _localize_dense_source(
-                ft_dense,
-                full_shape=(32, 64),
-                offsets=(0, 64),
-                local_shape=(32, 0),
-                reference_offsets=(0, 0),
-                reference_local_shape=(32, 32),
-            )
-
-        # Contiguous Shard(0) empty trailing shards, globally empty, and broadcast FileBackedTensors localize cleanly.
-        s0_empty_b, s0_empty_b_shape = _localize_factor_b(ft_b, 32, 0)
-        s0_empty_dense = _localize_dense_source(
-            ft_dense, full_shape=(32, 64), offsets=(32, 0), local_shape=(0, 64)
-        )
-        empty_a, empty_a_shape = _localize_factor_a(zero_a, 0, 0)
-        empty_b, empty_b_shape = _localize_factor_b(zero_b, 0, 0)
-        empty_dense = _localize_dense_source(
-            zero_dense, full_shape=(0, 64), offsets=(0, 0), local_shape=(0, 64)
-        )
-        sing_empty_a, sing_empty_a_shape = _localize_factor_a(cast(FileBackedTensor, am["bcast.a"]), 0, 0)
-        sing_empty_b, sing_empty_b_shape = _localize_factor_b(cast(FileBackedTensor, am["bcast.b"]), 0, 0)
-        sing_empty_dense = _localize_dense_source(
-            cast(FileBackedTensor, am["bcast.dense"]), full_shape=(32, 64), offsets=(32, 0), local_shape=(0, 64)
-        )
-        sing_a, sing_a_shape = _localize_factor_a(cast(FileBackedTensor, am["bcast.a"]), 0, 32)
-        sing_b, sing_b_shape = _localize_factor_b(cast(FileBackedTensor, am["bcast.b"]), 0, 16)
-        sing_dense = _localize_dense_source(
-            cast(FileBackedTensor, am["bcast.dense"]), full_shape=(32, 64), offsets=(0, 0), local_shape=(16, 64)
-        )
-    assert not buf_reads and not dir_reads
-    assert isinstance(s0_empty_b, FileBackedTensor) and s0_empty_b.nbytes == 0 and s0_empty_b_shape == (0, 2)
-    assert isinstance(s0_empty_dense, FileBackedTensor)
-    assert s0_empty_dense.nbytes == 0 and s0_empty_dense.shape == (0, 64)
-    assert isinstance(empty_a, FileBackedTensor) and empty_a.nbytes == 0 and empty_a_shape == (0, 0)
-    assert isinstance(empty_b, FileBackedTensor) and empty_b.nbytes == 0 and empty_b_shape == (0, 0)
-    assert isinstance(empty_dense, FileBackedTensor) and empty_dense.nbytes == 0 and empty_dense.shape == (0, 64)
-    assert isinstance(sing_empty_a, FileBackedTensor) and sing_empty_a.nbytes == 0 and sing_empty_a_shape == (2, 0)
-    assert isinstance(sing_empty_b, FileBackedTensor) and sing_empty_b.nbytes == 0 and sing_empty_b_shape == (0, 2)
-    assert (
-        isinstance(sing_empty_dense, FileBackedTensor)
-        and sing_empty_dense.nbytes == 0
-        and sing_empty_dense.shape == (0, 64)
-    )
-    assert sing_a is am["bcast.a"] and sing_a_shape == (2, 32)
-    assert sing_b is am["bcast.b"] and sing_b_shape == (16, 2)
-    assert sing_dense is am["bcast.dense"]
-
-
-def _make_bf16_dtensor_shell(mesh: Any, local_shape: tuple[int, int], placement: Any) -> nn.Module:
-    from torch.distributed.tensor import DTensor
-
-    m = nn.Module()
-    m.w = nn.Module()
-    m.w.weight = nn.Parameter(
-        DTensor.from_local(
-            torch.empty(local_shape, dtype=torch.bfloat16, device="meta"),
-            mesh,
-            [placement],
-            shape=(32, 64),
-            stride=(64, 1),
-            run_check=False,
-        ),
-        requires_grad=False,
-    )
-    return m.eval().requires_grad_(False)
-
-
-def _assert_dtensor_adapter_parity(off: Any, ad_file: Adapter, ad_ram: Adapter) -> None:
-    with activated_model(off, "cuda:0", adapters=[ad_file], stochastic_rounding=False) as mf:
-        local_f = mf.w.weight.to_local().clone()
-    with activated_model(off, "cuda:0", adapters=[ad_ram], stochastic_rounding=False) as mr:
-        local_r = mr.w.weight.to_local().clone()
-    torch.testing.assert_close(local_f, local_r, rtol=0, atol=0)
-
-
-@CUDA
-def test_file_adapter_dtensor_replicate_and_sharded_guard(tmp_path: Path) -> None:
-    if not DTENSOR_AVAILABLE:
-        pytest.skip("DTensor required")
-    from torch.distributed.device_mesh import init_device_mesh
-    from torch.distributed.tensor import Replicate, Shard
-
-    fix = _build_disk_fixture(tmp_path)
-    am = fix.adapter_state_dict
-    ft_a, ft_b, ft_dense = (
-        cast(FileBackedTensor, am["l1.a"]),
-        cast(FileBackedTensor, am["l1.b"]),
-        cast(FileBackedTensor, am["l1.dense"]),
-    )
-
-    ram_mod = nn.Module()
-    ram_mod.w = nn.Module()
-    ram_mod.w.weight = nn.Parameter(fix.base_dense.clone(), requires_grad=False)
-    ram_mod.eval().requires_grad_(False)
-    store = ModelStore.from_module(ram_mod)
-
-    ad_rep = Adapter.from_state_dict({
-        "w.lora_A.weight": ft_a,
-        "w.lora_B.weight": ft_b,
-        "w.alpha": cast(FileBackedTensor, am["l1.alpha"]),
-        "w.delta.weight": ft_dense,
-    })
-    ad_rep_ram = Adapter.from_state_dict({
-        "w.lora_A.weight": fix.lora1_a,
-        "w.lora_B.weight": fix.lora1_b,
-        "w.alpha": fix.alpha1,
-        "w.delta.weight": fix.dense1,
-    })
-    ad_s0_mixed = Adapter.from_state_dict({"w.lora_A.weight": ft_a, "w.lora_B.weight": fix.lora1_b})
-    ad_s1_mixed = Adapter.from_state_dict({"w.lora_A.weight": fix.lora1_a, "w.lora_B.weight": ft_b})
-    ad_s0_ram = Adapter.from_state_dict({"w.lora_A.weight": fix.lora1_a, "w.lora_B.weight": fix.lora1_b})
-    ad_dense_ram = Adapter.from_state_dict({"w.delta.weight": fix.dense1})
-    ad_sharded_lora = Adapter.from_state_dict({"w.lora_A.weight": ft_a, "w.lora_B.weight": ft_b})
-    ad_sharded_dense = Adapter.from_state_dict({"w.delta.weight": ft_dense})
-
-    r1_a = torch.randn(1, 64, dtype=torch.bfloat16) * 0.05
-    r1_b = torch.randn(32, 1, dtype=torch.bfloat16) * 0.05
-    r1_path = tmp_path / "rank1.safetensors"
-    _write_safetensors(r1_path, {"a": r1_a, "b": r1_b})
-    r1_m = LazyStateDict.open(r1_path)
-    ad_s1_r1_file = Adapter.from_state_dict({
-        "w.lora_A.weight": cast(FileBackedTensor, r1_m["a"]),
-        "w.lora_B.weight": cast(FileBackedTensor, r1_m["b"]),
-    })
-    ad_s1_r1_ram = Adapter.from_state_dict({"w.lora_A.weight": r1_a, "w.lora_B.weight": r1_b})
-
-    def _check_shell(
-        mesh: Any,
-        local_shape: tuple[int, int],
-        placement: Any,
-        pairs: list[tuple[Adapter, Adapter]],
-        bad: list[Adapter],
-    ) -> None:
-        off = store.bind(_make_bf16_dtensor_shell(mesh, local_shape, placement), OffloadConfig())
-        try:
-            for ad_f, ad_r in pairs:
-                _assert_dtensor_adapter_parity(off, ad_f, ad_r)
-            for bad_ad in bad:
-                with pytest.raises(NotImplementedError, match="not yet supported"):
-                    off.activate("cuda:0", adapters=[bad_ad])
-        finally:
-            off.deactivate()
-
-    def check_rank(rank: int) -> None:
-        del rank
-        mesh = init_device_mesh("cuda", (2,))
-        _check_shell(mesh, (32, 64), Replicate(), [(ad_rep, ad_rep_ram)], [])
-        _check_shell(
-            mesh,
-            (16, 64),
-            Shard(0),
-            [(ad_s0_mixed, ad_s0_ram), (ad_sharded_lora, ad_s0_ram), (ad_sharded_dense, ad_dense_ram)],
-            [],
-        )
-        _check_shell(
-            mesh,
-            (32, 32),
-            Shard(1),
-            [(ad_s1_mixed, ad_s0_ram), (ad_s1_r1_file, ad_s1_r1_ram)],
-            [ad_sharded_lora, ad_sharded_dense],
-        )
-
-    with SequentialExecutor("cuda:0") as ex:
-        ex.run(check_rank)
-
-
 def test_adapter_spec_builds_handle_free_entries_reading_only_alpha(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -1245,13 +1066,13 @@ def test_adapter_spec_builds_handle_free_entries_reading_only_alpha(
     delta = adapter.targets["base.weight"]
     assert isinstance(delta, ParameterDelta) and delta.lora is not None and delta.dense is not None
     assert delta.lora.scaling == pytest.approx(float(fix.alpha1) / fix.lora1_a.shape[0])
-    assert delta.lora.a.is_file_backed and delta.lora.b.is_file_backed and delta.dense.is_file_backed
+    assert is_file_backed(delta.lora.a) and is_file_backed(delta.lora.b) and is_file_backed(delta.dense)
     ram = adapter.targets["ram.weight"]
     assert isinstance(ram, ParameterDelta) and ram.lora is not None
-    assert ram.lora.a.compute_dtype is torch.bfloat16 and not ram.lora.a.is_file_backed
+    assert compute_dtype(ram.lora.a) is torch.bfloat16 and not is_file_backed(ram.lora.a)
     value = adapter.targets["opt.weight"]
     assert isinstance(value, ParameterValue)
-    assert value.backing.is_file_backed and value.scale_with_strength
+    assert is_file_backed(value.backing) and value.scale_with_strength
 
 
 def test_state_dict_validates_before_capture(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1270,7 +1091,7 @@ def test_state_dict_validates_before_capture(monkeypatch: pytest.MonkeyPatch) ->
     assert tuple(from_state.targets) == ("x.weight", "y.weight", "z.weight")
     lora = cast(ParameterDelta, from_state.targets["x.weight"]).lora
     assert lora is not None and lora.scaling == 2.0
-    assert lora.a.compute_dtype is torch.float16
+    assert compute_dtype(lora.a) is torch.float16
     assert cast(ParameterValue, from_state.targets["z.weight"]).scale_with_strength
 
     # Every target, including its in-memory alpha, validates before any target is captured.

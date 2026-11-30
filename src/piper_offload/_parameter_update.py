@@ -2,7 +2,7 @@
 
 Replacement values are validated against their meta destinations. Arithmetic
 is validated against the effective physical source. The caller owns allocation,
-leases, and installation. Tensor adapters own representation-specific arithmetic.
+leases, and installation.
 """
 
 from collections.abc import Callable, Iterator, Mapping, Sequence, Set
@@ -12,28 +12,37 @@ from typing import TYPE_CHECKING, Any, cast
 import torch
 from torch import nn
 
-from .file_tensor import FileBackedTensor, narrow_file_tensor_contiguous
+from ._host_weights import (
+    HostWeight,
+    is_file_backed,
+    is_meta_weight,
+    merge_dense_,
+    merge_lora_,
+    param_representation,
+    param_tensor_id,
+    tensor_compute_dtype,
+    tensor_logical_shape,
+    validate_broadcast_merge,
+    validate_dense_merge,
+    validation_representation,
+)
+from ._host_weights import (
+    compute_dtype as weight_compute_dtype,
+)
+from ._host_weights import (
+    logical_shape as weight_logical_shape,
+)
+from .file_tensor import FileBackedTensor
 from .host_module import ParameterTransform
-from .host_param import HostParam
 from .lora import (
     LoRATransform,
     ScaledLoRAFactor,
-    _localize_materialized_weight_factors,
-    _materialize_weight_factors,
-    _MaterializedWeightFactor,
-    _pack_materialized_weight_factors,
-    _plain_host_source,
+    _pack_weight_factors,
     _validate_factor_shapes,
 )
 from .parameter_delta import ParameterDelta, ScaledParameterDelta
-from .pin_manager import HostSource
+from .pin_manager import HostSource, transfer_
 from .seeding import derive_seed
-from .tensor_adapter_registry import param_representation, param_tensor_id, select_adapter
-from .tensor_adapters import (
-    RegularAdapter,
-    TensorAdapter,
-    transfer_,
-)
 
 type _DenseSource = torch.Tensor | FileBackedTensor
 
@@ -83,7 +92,9 @@ def group_adapter_updates(
                     missing.add(name)
                 continue
             contributions = updates.setdefault(name, AdapterTargetUpdates())
-            contributions.add(target, strength, target_key=name, allow_partial_targets=adapter.allow_partial_targets)
+            contributions.add(
+                target, strength, target_key=name, allow_partial_targets=adapter.allow_partial_targets
+            )
     if missing:
         raise ValueError(
             f"Adapter targets are not parameters in the model: {sorted(missing)}. "
@@ -93,12 +104,10 @@ def group_adapter_updates(
 
 
 def merge_target_id(param: nn.Parameter) -> tuple[Any, ...]:
-    """Opaque tensor-adapter identity used for merge validation and installation."""
+    """Opaque storage identity used for merge validation and installation."""
     try:
         return param_tensor_id(param)
     except NotImplementedError:
-        # Leave unsupported representations to arithmetic validation. They
-        # cannot participate in storage-based alias detection.
         return ("__unsupported_param__", id(param))
 
 
@@ -108,12 +117,7 @@ def plan_merge_targets(
     *,
     stochastic_rounding: bool,
 ) -> Iterator[tuple[str, nn.Parameter, ParameterUpdatePlan]]:
-    """Yield one plan per selected parameter in request order.
-
-    Check every requested name for tied aliases before skipping any target.
-    A meta parameter without a supplied value is skipped only when all its
-    deltas allow partial targets.
-    """
+    """Yield one plan per selected parameter in request order."""
     names_by_identity: dict[tuple[Any, ...], str] = {}
     for name in updates:
         identity = merge_target_id(params_by_name[name])
@@ -138,18 +142,12 @@ def plan_merge_targets(
 
 
 def plan_host_merge_targets(
-    hosts_by_name: Mapping[str, HostParam],
+    hosts_by_name: Mapping[str, HostWeight],
     updates: Mapping[str, AdapterTargetUpdates],
     *,
     stochastic_rounding: bool,
-) -> Iterator[tuple[str, HostParam, ParameterUpdatePlan]]:
-    """Yield one plan per selected bound :class:`HostParam` in request order.
-
-    Check every requested name for tied aliases before skipping any target. A
-    meta parameter without a supplied value is skipped only when all its deltas
-    allow partial targets. File-backed parameters report ``is_meta=False`` and
-    are never skipped.
-    """
+) -> Iterator[tuple[str, HostWeight, ParameterUpdatePlan]]:
+    """Yield one plan per selected bound host weight in request order."""
     names_by_identity: dict[int, str] = {}
     for name in updates:
         identity = id(hosts_by_name[name])
@@ -162,7 +160,7 @@ def plan_host_merge_targets(
 
     for name, contributions in updates.items():
         host = hosts_by_name[name]
-        if host.is_meta and contributions.value is None and not contributions.requires_base:
+        if is_meta_weight(host) and contributions.value is None and not contributions.requires_base:
             continue
         plan = plan_parameter_update(
             contributions.deltas,
@@ -175,28 +173,16 @@ def plan_host_merge_targets(
 
 @dataclass(slots=True, frozen=True)
 class _DenseMergePlan:
-    """Prepared host views and target contract for repeated dense merges.
+    """Prepared target contract for repeated dense merges."""
 
-    Dense sources and factors already describe the target-local region and
-    share immutable adapter backing. Their common ``update_shape`` can be
-    smaller than the target's ``logical_shape`` when broadcasting.
-    """
-
-    adapter: TensorAdapter[Any, Any]
     dense_sources: tuple[tuple[_DenseSource, float], ...]
-    factors: tuple[_MaterializedWeightFactor, ...]
     logical_shape: tuple[int, ...]
     update_shape: tuple[int, ...]
     compute_dtype: torch.dtype
 
 
 class _DenseMergeTransform:
-    """Combine dense deltas and optional LoRA factors before one encoding.
-
-    Value-only scaling uses a zero dense update. Passing the source scale as
-    merge ``beta`` avoids forming ``(source_scale - 1) * source`` in FP16 or
-    BF16, which can overflow or lose small updates.
-    """
+    """Combine dense deltas and optional LoRA factors before one encoding."""
 
     __slots__ = (
         "_deltas",
@@ -226,14 +212,7 @@ class _DenseMergeTransform:
         self._dense_plan: _DenseMergePlan | None = None
 
     def validate_parameter(self, param: nn.Parameter) -> None:
-        """Validate every contribution before preparing repeated application.
-
-        Dense sources and LoRA factors become immutable host views of the
-        target-local region exposed by ``merge_local_shape_and_offsets``. The plan
-        records their common update shape, which may be smaller than the target
-        under broadcasting. Repeated loads stage those views through
-        ``transfer_`` without repeating localization or copying host backing.
-        """
+        """Validate every contribution before preparing repeated application."""
         self._dense_plan = None
         target = param_representation(param)
         if target.is_meta:
@@ -242,35 +221,42 @@ class _DenseMergeTransform:
                 "or structured target with dense merge support; "
                 f"got {type(target).__name__} on {target.device}."
             )
-        adapter = _select_dense_merge_adapter(target)
+        try:
+            shape = tensor_logical_shape(target)
+        except NotImplementedError as exc:
+            raise ValueError(
+                f"Tensor type {type(target).__name__} is unsupported. "
+                "Merge requires a supported tensor representation with dense merge support."
+            ) from exc
+        dtype = tensor_compute_dtype(target)
+        if not dtype.is_floating_point:
+            raise ValueError(
+                f"Dense parameter merge requires a floating-point compute dtype, got {dtype}."
+            )
         self._dense_plan = self._build_dense_plan(
-            adapter=adapter,
-            shape=adapter.logical_shape(target),
-            dtype=adapter.compute_dtype(target),
+            shape=shape,
+            dtype=dtype,
             get_representation=lambda: target,
         )
 
-    def validate_host_param(self, host: HostParam) -> None:
-        """Validate bound :class:`HostParam` state without reading file backing."""
+    def validate_host_param(self, host: HostWeight) -> None:
+        """Validate bound host weight state without reading file backing."""
         self._dense_plan = None
-        if host.is_meta:
-            target = host.validation_representation()
+        if is_meta_weight(host):
+            target = validation_representation(host)
             raise ValueError(
                 "Parameter updates require an existing plain floating-point target "
                 "or structured target with dense merge support; "
                 f"got {type(target).__name__} on {target.device}."
             )
-        representation = host.validation_representation()
-        adapter = select_adapter(representation)
-        dtype = host.compute_dtype
+        representation = validation_representation(host)
+        dtype = weight_compute_dtype(host)
         if not dtype.is_floating_point:
             raise ValueError(
-                "Dense parameter merge requires a floating-point compute dtype, "
-                f"got {dtype}."
+                f"Dense parameter merge requires a floating-point compute dtype, got {dtype}."
             )
         self._dense_plan = self._build_dense_plan(
-            adapter=adapter,
-            shape=host.logical_shape,
+            shape=weight_logical_shape(host),
             dtype=dtype,
             get_representation=lambda: representation,
         )
@@ -278,7 +264,6 @@ class _DenseMergeTransform:
     def _build_dense_plan(
         self,
         *,
-        adapter: TensorAdapter[Any, Any],
         shape: tuple[int, ...],
         dtype: torch.dtype,
         get_representation: Callable[[], torch.Tensor],
@@ -297,57 +282,25 @@ class _DenseMergeTransform:
         target: torch.Tensor | None = None
         if any(source_shape != shape for source_shape in source_shapes):
             target = get_representation()
-            adapter.validate_broadcast_merge(target)
+            validate_broadcast_merge(target)
 
-        rounding_seed = self._rounding_seed()
         if target is None:
             target = get_representation()
-        adapter.validate_dense_merge(target, rounding_seed=rounding_seed)
+        validate_dense_merge(target)
 
-        factors = _materialize_weight_factors(self._lora_factors)
-        local_shape = shape
-        locality = adapter.merge_local_shape_and_offsets(target)
-        if locality is not None:
-            local_shape, offsets = locality
-            rank0 = adapter.merge_rank0_local_shape_and_offsets(target)
-            rank0_shape, rank0_offsets = (
-                rank0 if rank0 is not None else (local_shape, offsets)
-            )
-            dense_sources = [
-                (
-                    _localize_dense_source(
-                        source,
-                        full_shape=shape,
-                        offsets=offsets,
-                        local_shape=local_shape,
-                        reference_offsets=rank0_offsets,
-                        reference_local_shape=rank0_shape,
-                    ),
-                    strength,
-                )
-                for source, strength in dense_sources
-            ]
-            if factors:
-                factors = _localize_materialized_weight_factors(
-                    factors,
-                    out_range=(offsets[-2], local_shape[-2]),
-                    in_range=(offsets[-1], local_shape[-1]),
-                )
-            update_shape = local_shape
-        else:
-            update_shape = (
-                tuple(torch.broadcast_shapes(
+        update_shape = (
+            tuple(
+                torch.broadcast_shapes(
                     *(source.shape for source, _strength in dense_sources),
-                    *((factor.b_shape[0], factor.a_shape[1]) for factor in factors),
-                ))
-                if dense_sources or factors
-                else local_shape
+                    *(factor.produced_shape for factor in self._lora_factors),
+                )
             )
+            if dense_sources or self._lora_factors
+            else shape
+        )
 
         return _DenseMergePlan(
-            adapter=adapter,
             dense_sources=tuple(dense_sources),
-            factors=tuple(factors),
             logical_shape=shape,
             update_shape=update_shape,
             compute_dtype=dtype,
@@ -359,7 +312,7 @@ class _DenseMergeTransform:
         if plan is None:
             raise RuntimeError("Parameter update target must be validated before application.")
         dense_update = self._stage_update_for_plan(param, plan)
-        plan.adapter.merge_dense_(
+        merge_dense_(
             param_representation(param),
             dense_update,
             1.0,
@@ -370,54 +323,39 @@ class _DenseMergeTransform:
 
     def storage_tensors(self) -> tuple[HostSource, ...]:
         """Return all host sources read while staging the delta."""
-        if self._dense_plan is not None:
-            sources: list[HostSource] = [src for src, _strength in self._dense_plan.dense_sources]
-            for factor in self._dense_plan.factors:
-                sources.extend((factor.a, factor.b))
-            return tuple(sources)
         tensors: list[HostSource] = []
         for scaled in self._deltas:
             delta = scaled.delta
             if delta.lora is not None:
-                tensors.extend(delta.lora.a.storage_tensors())
-                tensors.extend(delta.lora.b.storage_tensors())
+                tensors.extend((delta.lora.a, delta.lora.b))
             if delta.dense is not None:
-                tensors.extend(delta.dense.storage_tensors())
+                tensors.append(delta.dense)
         return tuple(tensors)
 
     def _materialize_dense_sources(self) -> list[tuple[_DenseSource, float]]:
-        sources: list[tuple[_DenseSource, float]] = []
-        for bound in self._deltas:
-            backing = bound.delta.dense
-            if backing is None:
-                continue
-            sources.append((_plain_host_source(backing), bound.strength))
-        return sources
+        return [
+            (bound.delta.dense, bound.strength)
+            for bound in self._deltas
+            if bound.delta.dense is not None
+        ]
 
     def _stage_update_for_plan(
         self,
         param: nn.Parameter,
         plan: _DenseMergePlan,
     ) -> torch.Tensor:
-        """Materialize one local logical update from a validated plan.
-
-        Dense terms accumulate in request order in the target's compute dtype,
-        followed by the packed LoRA contribution. Staging does not promote
-        low-precision sources. The combined update is added to the base once by
-        the tensor adapter, with source scaling passed separately.
-        """
         target = param_representation(param)
         try:
-            current_adapter = select_adapter(target)
+            current_dtype = tensor_compute_dtype(target)
+            current_shape = tensor_logical_shape(target)
         except NotImplementedError as exc:
             raise RuntimeError(
-                "Parameter update application target no longer has a "
-                "registered adapter."
+                "Parameter update application target is no longer a supported tensor representation."
             ) from exc
         if (
             target.is_meta
-            or current_adapter.compute_dtype(target) is not plan.compute_dtype
-            or current_adapter.logical_shape(target) != plan.logical_shape
+            or current_dtype is not plan.compute_dtype
+            or current_shape != plan.logical_shape
         ):
             raise RuntimeError(
                 "Parameter update application requires a physical tensor "
@@ -436,17 +374,15 @@ class _DenseMergeTransform:
         self._accumulate_lora(update, plan)
         return update
 
-    @staticmethod
-    def _accumulate_lora(update: torch.Tensor, plan: _DenseMergePlan) -> None:
-        """Accumulate all logical low-rank terms into one dense update."""
-        if not plan.factors:
+    def _accumulate_lora(self, update: torch.Tensor, plan: _DenseMergePlan) -> None:
+        if not self._lora_factors:
             return
-        packed_a, packed_b = _pack_materialized_weight_factors(
+        packed_a, packed_b = _pack_weight_factors(
             update,
-            plan.factors,
+            self._lora_factors,
             compute_dtype=plan.compute_dtype,
         )
-        RegularAdapter.merge_lora_(update, packed_b, packed_a, 1.0)
+        merge_lora_(update, packed_b, packed_a, 1.0)
 
     def _rounding_seed(self) -> int | None:
         if not self._stochastic_rounding:
@@ -454,124 +390,11 @@ class _DenseMergeTransform:
         return derive_seed(self._target_key, self._merge_index)
 
 
-def _select_dense_merge_adapter(
-    target: torch.Tensor,
-) -> TensorAdapter[Any, Any]:
-    try:
-        adapter = select_adapter(target)
-    except NotImplementedError as exc:
-        raise ValueError(
-            f"Tensor type {type(target).__name__} is unsupported. "
-            "Merge requires a supported tensor representation with dense merge support."
-        ) from exc
-    dtype = adapter.compute_dtype(target)
-    if not dtype.is_floating_point:
-        raise ValueError(
-            "Dense parameter merge requires a floating-point compute dtype, "
-            f"got {dtype}."
-        )
-    return adapter
-
-
-def _dense_source_box(
-    source_shape: tuple[int, ...],
-    *,
-    full_shape: tuple[int, ...],
-    offsets: tuple[int, ...],
-    local_shape: tuple[int, ...],
-) -> tuple[tuple[int, ...], tuple[int, ...]]:
-    pad = len(full_shape) - len(source_shape)
-    src_offsets: list[int] = []
-    src_local_shape: list[int] = []
-    for src_dim, dim_size in enumerate(source_shape):
-        full_dim = src_dim + pad
-        if dim_size == 1:
-            src_offsets.append(0)
-            src_local_shape.append(1)
-        else:
-            src_offsets.append(offsets[full_dim])
-            src_local_shape.append(local_shape[full_dim])
-    return tuple(src_offsets), tuple(src_local_shape)
-
-
-def _localize_dense_source(
-    source: _DenseSource,
-    *,
-    full_shape: tuple[int, ...],
-    offsets: tuple[int, ...],
-    local_shape: tuple[int, ...],
-    reference_offsets: tuple[int, ...] | None = None,
-    reference_local_shape: tuple[int, ...] | None = None,
-) -> _DenseSource:
-    """Keep a local view (or contiguous file slice) matching trailing broadcasted dims."""
-    if isinstance(source, torch.Tensor):
-        return _local_dense_view(
-            source.expand(full_shape),
-            offsets=offsets,
-            local_shape=local_shape,
-        )
-    if source.nbytes == 0:
-        return FileBackedTensor(source.file, source.offset, source.dtype, local_shape)
-    if (
-        reference_offsets is not None
-        and reference_local_shape is not None
-        and reference_local_shape != local_shape
-    ):
-        ref_offsets, ref_shape = _dense_source_box(
-            source.shape,
-            full_shape=full_shape,
-            offsets=reference_offsets,
-            local_shape=reference_local_shape,
-        )
-        if narrow_file_tensor_contiguous(source, offsets=ref_offsets, local_shape=ref_shape) is None:
-            raise NotImplementedError(
-                "Non-contiguous FileBackedTensor dense delta localization is not yet supported."
-            )
-    src_offsets, src_local_shape = _dense_source_box(
-        source.shape,
-        full_shape=full_shape,
-        offsets=offsets,
-        local_shape=local_shape,
-    )
-    localized = narrow_file_tensor_contiguous(
-        source,
-        offsets=src_offsets,
-        local_shape=src_local_shape,
-    )
-    if localized is None:
-        raise NotImplementedError(
-            "Non-contiguous FileBackedTensor dense delta localization is not yet supported."
-        )
-    if any(sz == 0 for sz in local_shape):
-        return FileBackedTensor(source.file, source.offset, source.dtype, local_shape)
-    return localized
-
-
-def _local_dense_view(
-    source: torch.Tensor,
-    *,
-    offsets: tuple[int, ...],
-    local_shape: tuple[int, ...],
-) -> torch.Tensor:
-    """Keep a local view of the backing that transfer_ resolves under its lease."""
-    local = source
-    for dim, (offset, size) in enumerate(
-        zip(offsets, local_shape, strict=True)
-    ):
-        local = local.narrow(dim, offset, size)
-    return local
-
-
 @dataclass(frozen=True, slots=True)
 class ParameterUpdatePlan:
-    """An optional replacement source and its repeated arithmetic.
+    """An optional replacement source and its repeated arithmetic."""
 
-    Validate against the destination before any model mutation. The application
-    path owns materialization, transfer leases, and installation; this plan
-    neither captures nor mutates host backing.
-    """
-
-    source: HostParam | None
+    source: HostWeight | None
     update: ParameterTransform | None
 
     def validate_parameter(self, param: nn.Parameter) -> None:
@@ -583,8 +406,8 @@ class ParameterUpdatePlan:
         if self.update is not None:
             self.update.validate_parameter(param)
 
-    def validate_host_param(self, host: HostParam) -> None:
-        """Validate against a bound :class:`HostParam` without reading file backing."""
+    def validate_host_param(self, host: HostWeight) -> None:
+        """Validate against a bound host weight without reading file backing."""
         if self.source is not None:
             _validate_host_value_target(self.source, host)
             target_host = self.source
@@ -649,7 +472,7 @@ def plan_parameter_update(
     return ParameterUpdatePlan(source, update)
 
 
-def _validate_meta_value_tensor(backing: HostParam, target: torch.Tensor) -> None:
+def _validate_meta_value_tensor(backing: HostWeight, target: torch.Tensor) -> None:
     if (
         type(target) is not torch.Tensor
         or not target.is_meta
@@ -661,35 +484,31 @@ def _validate_meta_value_tensor(backing: HostParam, target: torch.Tensor) -> Non
         )
     if not target.is_floating_point():
         raise ValueError(
-            "Parameter values require a floating-point meta target; "
-            f"got {target.dtype}."
+            f"Parameter values require a floating-point meta target; got {target.dtype}."
         )
-    logical_shape = backing.logical_shape
-    if logical_shape != tuple(target.shape):
+    shape = weight_logical_shape(backing)
+    if shape != tuple(target.shape):
         raise ValueError(
-            "Parameter value shape mismatch: "
-            f"source shape is {logical_shape}, "
+            f"Parameter value shape mismatch: source shape is {shape}, "
             f"target shape is {tuple(target.shape)}."
         )
 
 
-def _validate_value_target(backing: HostParam, param: nn.Parameter) -> None:
+def _validate_value_target(backing: HostWeight, param: nn.Parameter) -> None:
     """Validate a replacement against its frozen meta destination slot."""
     target = param_representation(param)
     _validate_meta_value_tensor(backing, target)
     if param.requires_grad:
-        raise ValueError(
-            "Parameter values are inference-only and require requires_grad=False."
-        )
+        raise ValueError("Parameter values are inference-only and require requires_grad=False.")
 
 
-def _validate_host_value_target(backing: HostParam, host: HostParam) -> None:
-    """Validate a replacement against a bound :class:`HostParam` destination."""
-    if not host.is_meta:
-        target = host.validation_representation()
-        location = "file" if host.is_file_backed else target.device
+def _validate_host_value_target(backing: HostWeight, host: HostWeight) -> None:
+    """Validate a replacement against a bound host weight destination."""
+    if not is_meta_weight(host):
+        target = validation_representation(host)
+        location = "file" if is_file_backed(host) else target.device
         raise ValueError(
             "Parameter values require a plain floating-point meta target; "
             f"got {type(target).__name__} on {location}."
         )
-    _validate_meta_value_tensor(backing, cast(torch.Tensor, host.host_state))
+    _validate_meta_value_tensor(backing, cast(torch.Tensor, host))

@@ -19,11 +19,9 @@ from piper_offload import (
     OffloadConfig,
     ParameterDelta,
     ParameterValue,
-    host_pin_manager,
     merge_adapter,
 )
-from piper_offload._parameter_update import _DenseMergeTransform, build_parameter_transform
-from piper_offload.tensor_adapters import RegularAdapter
+from piper_offload._host_weights import merge_dense_ as _orig_merge_dense_
 from tests.conftest import activated_model
 
 CUDA = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
@@ -102,14 +100,13 @@ def test_mixed_broadcast_combines_different_shapes_in_one_compact_update(monkeyp
     first = Adapter({"weight": ParameterDelta.from_tensors(a=a, b=b, dense=column, lora_alpha=3.0)})
     second = Adapter({"weight": ParameterDelta.from_tensors(dense=scalar)})
     updates = []
-    original = RegularAdapter.merge_dense_
 
     def record_merge(target, update, alpha, *, beta=1.0, rounding_seed=None):
         if target.data_ptr() == model.weight.data_ptr():
             updates.append(update.shape)
-        original(target, update, alpha, beta=beta, rounding_seed=rounding_seed)
+        _orig_merge_dense_(target, update, alpha, beta=beta, rounding_seed=rounding_seed)
 
-    monkeypatch.setattr(RegularAdapter, "merge_dense_", staticmethod(record_merge))
+    monkeypatch.setattr(parameter_update_impl, "merge_dense_", record_merge)
     assert merge_adapter(model, [(first, 0.5), (second, -0.75)]) == 1
 
     # Independent head updates exercise composition without reproducing packing.
@@ -240,71 +237,10 @@ def test_quantized_broadcast_requires_explicit_capability(kind):
     )
     adapter = Adapter({"first": ParameterDelta.from_tensors(dense=torch.ones(())), "weight": delta})
 
-    with pytest.raises(ValueError, match="PiperQuantizedAdapter does not support broadcast"):
+    with pytest.raises(ValueError, match="does not support broadcast"):
         merge_adapter(model, [(adapter, 1.0)])
     assert torch.count_nonzero(model.first) == 0
     torch.testing.assert_close(weight.dequantize(), before)
-
-
-@CUDA
-def test_prepared_local_sources_reuse_host_views(tmp_path, monkeypatch):
-    # A local region with both a row offset and noncontiguous column slices.
-    class LocalAdapter(RegularAdapter):
-        @staticmethod
-        def logical_shape(_target):
-            return (6, 8)
-
-        @staticmethod
-        def merge_local_shape_and_offsets(_target):
-            return (4, 3), (2, 5)
-
-    adapter = LocalAdapter()
-    monkeypatch.setattr(parameter_update_impl, "select_adapter", lambda _target: adapter)
-    sources = {
-        "dense": torch.arange(48, dtype=torch.float32).reshape(6, 8) / 8,
-        "a": torch.arange(16, dtype=torch.float32).reshape(2, 8) / 16,
-        "b": torch.arange(12, dtype=torch.float32).reshape(6, 2) / 8,
-    }
-    path = tmp_path / "delta.safetensors"
-    _write_safetensors(Path(path), sources)
-    state_dict = LazyStateDict.open(path)
-    loaded = {name: state_dict[name].read_cpu() for name in sources}
-    delta = ParameterDelta.from_tensors(**loaded)
-    transform = build_parameter_transform(
-        [delta.scaled(0.25)],
-        source_scale=1.0,
-        stochastic_rounding=False,
-        target_key="",
-    )
-    target = nn.Parameter(torch.zeros(4, 3, device="cuda"), requires_grad=False)
-    transform.validate_parameter(target)
-    assert isinstance(transform, _DenseMergeTransform)
-    plan = transform._dense_plan
-    assert plan is not None
-    assert plan.update_shape == (4, 3)
-    assert not plan.dense_sources[0][0].is_contiguous()
-    for view, name in (
-        (plan.dense_sources[0][0], "dense"),
-        (plan.factors[0].a, "a"),
-        (plan.factors[0].b, "b"),
-    ):
-        assert view.untyped_storage().data_ptr() == loaded[name].untyped_storage().data_ptr()
-
-    def unexpected_localization(*_args, **_kwargs):
-        raise AssertionError("application repeated source localization")
-
-    monkeypatch.setattr(parameter_update_impl, "_local_dense_view", unexpected_localization)
-    monkeypatch.setattr(parameter_update_impl, "_localize_materialized_weight_factors", unexpected_localization)
-    expected_update = 0.25 * (sources["dense"] + sources["b"] @ sources["a"])[2:6, 5:8]
-    with host_pin_manager.acquire(transform.storage_tensors()):
-        try:
-            for merge_count in (1, 2):
-                transform.apply_parameter(target)
-                torch.testing.assert_close(target.cpu(), merge_count * expected_update)
-        finally:
-            torch.cuda.synchronize()
-    for name, source in loaded.items():
-        torch.testing.assert_close(source, sources[name], rtol=0, atol=0)
 
 
 class _StackedBlock(nn.Module):
@@ -338,9 +274,8 @@ def _assert_file_delta_sources(adapter, sources):
         if delta.dense is not None:
             backings.append(delta.dense)
         for backing in backings:
-            (ft,) = backing.storage_tensors()
-            assert isinstance(ft, FileBackedTensor)
-            assert (ft.file, ft.offset, ft.nbytes) in expected_spans
+            assert isinstance(backing, FileBackedTensor)
+            assert (backing.file, backing.offset, backing.nbytes) in expected_spans
 
 
 @CUDA

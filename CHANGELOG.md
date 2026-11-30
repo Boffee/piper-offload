@@ -19,24 +19,24 @@ All notable changes to Piper Offload are documented here. Versions follow the po
   These replace the separate `from_entries()` and `from_entry()` constructors.
   The `piper_offload.entries` module moved to
   `piper_offload.quantized_checkpoint_tensor`. The top-level
-  `piper_offload.QuantizedCheckpointTensor` import stays the same. Low-level
-  capture methods are now `HostParam.capture()` and
-  `PiperQuantizedAdapter.capture_checkpoint_tensor()`.
-- Collapsed the tensor-adapter hierarchy to a closed built-in set
-  (`RegularAdapter`, `PiperQuantizedAdapter`, `DTensorAdapter`):
+  `piper_offload.QuantizedCheckpointTensor` import stays the same.
+- Replaced the `TensorAdapter` / `HostParam` / `HostBuffer` hierarchy
+  (`tensor_adapters.py`, `tensor_adapter_registry.py`, `dtensor_adapter.py`,
+  `host_param.py`, `host_buffer.py`, and the legacy format-specific adapter
+  modules) with direct closed-dispatch storage over `torch.Tensor`,
+  `FileBackedTensor`, and `QuantizedCheckpointTensor`:
   - Removed public `register_adapter` and top-level `TensorAdapter` exports;
     custom quantized formats integrate by implementing
     `piper_kernels.weights.QuantizedWeight`.
-  - Replaced the 17 capability `Protocol` classes and unused arena/slicing
-    adapter helpers (`BufferSpec`, `GpuAllocator`, `ArenaBindableTensorAdapter`,
-    `SliceableTensorAdapter`, `RegularAdapter.{gpu_specs,bind_gpu,slice_host}`)
-    in `tensor_adapters.py` with a single concrete `TensorAdapter` ABC with
-    default optional methods.
-  - Folded `structured_adapter.py` (`StructuredHost`, `StructuredGpu`,
-    `_ProjectedStructuredShard`) directly into `piper_quantized_adapter.py`
-    and removed `StructuredTensorAdapter` and `StructuredSnapshot`.
-- Unified GGUF and Trellis offload onto `QuantizedCheckpointTensor` and
-  `PiperQuantizedAdapter` over `piper-kernels`' `QuantizedWeight` contract
+  - `LoRAFactor` and `ParameterDelta` now store `torch.Tensor | FileBackedTensor`
+    directly instead of internal `HostParam` wrappers; `ParameterValue.backing`
+    holds the captured host weight directly.
+- Removed DTensor offload/projection/merge integration and the experimental
+  in-process `SequentialExecutor` (`piper_offload.sequential`). The
+  `piper_relay` multi-process `ProcessGroup` backend
+  (`piper_offload.communication`) remains available.
+- Unified GGUF and Trellis offload onto `QuantizedCheckpointTensor` over
+  `piper-kernels`' `QuantizedWeight` contract
   (`GgufTensor`, `ConvRotTrellisTensor`, `WeightCapabilities`,
   `default_active_type`, `empty_active()`, `transcode_into()`,
   `row_slice_plan()`, `cpu_validated_slots` / `validate_cpu_slots()`):
@@ -51,8 +51,7 @@ All notable changes to Piper Offload are documented here. Versions follow the po
     transcoding (e.g., `GgufTensor` defaulting to `ConvRotInt8Tensor`, or
     opt-in `QuantizedCheckpointTensor(ConvRotTrellisTensor, ..., active_type=ConvRotInt8Tensor)`
     for activation-time LoRA/dense merges), sharing VRAM pool slots across
-    heterogeneous formats targeting the same active layout, and adding
-    `Replicate` / `Shard(0)` DTensor projection for `GgufTensor` entries.
+    heterogeneous formats targeting the same active layout.
   - Bumped minimum dependency to `piper-kernels>=0.9.0rc2,<0.10` for the
     `QuantizedWeight` transcoding and `GgufTensor` contract
     (Boffee/piper-kernels#401).
@@ -70,27 +69,22 @@ All notable changes to Piper Offload are documented here. Versions follow the po
   `ModelStore.entry_names`, `ModelStore.schema()`, `EntrySchema`,
   `Adapter.from_state_dict()`, `StateDictValue`, `LoRAFactor.from_tensors()`,
   `ParameterDelta.from_tensors()`, `ParameterValue.from_tensor()`,
-  `QuantizedCheckpointTensor`, and `HostParam`-driven activation planning):
+  `QuantizedCheckpointTensor`):
   `ModelStore.from_state_dict()` and `Adapter.from_state_dict()` construct reusable
   stores and adapters directly from `FileBackedTensor`, `QuantizedCheckpointTensor`, and frozen
-  PyTorch tensor entries (plain or structured) without retaining open file
+  PyTorch tensor entries (plain or quantized) without retaining open file
   handles or reading weight payloads at construction (reading only small
   `<= 16`-byte `.alpha` scalars when present). `ModelStore.from_state_dict()`
   classifies parameters vs. buffers at `bind()`, keeps file-backed base weights
   as lightweight resting `meta` shells while preserving partial LoRAs and
-  `ParameterValue` rejection via `HostParam` availability checks, projects
-  handle-free `FileBackedTensor` and `QuantizedCheckpointTensor` weights onto all-`Replicate`
-  and contiguous `Shard(0)` `DTensor` shells without reading weight payloads at
-  bind (including `GgufTensor` and variable-row `ConvRotTrellisTensor`
-  `Shard(0)` via `row_widths`), validates file-backed `cpu_validated_slots`
-  (such as `row_widths`) before GPU decoding, and supports session-owned CPU
-  materialization with full rollback to resting `meta` on deactivation or
-  mid-install read errors. `Adapter.from_state_dict()` stages file-backed LoRA,
-  dense delta, and value updates for CUDA activation (including contiguous
-  `Shard(0)` and rank-1 `Shard(1)` `DTensor` localization) and permanent
-  `merge_adapter()` (including broadcasts onto resting-`meta` file-backed
-  bases). Also fixed `PinManager._transfer_uncached_file_tensor()` to honor
-  destination inference mode across buffered and staged fallback copies.
+  `ParameterValue` availability checks, validates file-backed
+  `cpu_validated_slots` (such as `row_widths`) before GPU decoding, and supports
+  session-owned CPU materialization with full rollback to resting `meta` on
+  deactivation or mid-install read errors. `Adapter.from_state_dict()` stages
+  file-backed LoRA, dense delta, and value updates for CUDA activation and
+  permanent `merge_adapter()` (including broadcasts onto resting-`meta`
+  file-backed bases). Also fixed `PinManager._transfer_uncached_file_tensor()`
+  to honor destination inference mode across buffered and staged fallback copies.
 - Added handle-free checkpoint ingestion primitives `FileRef`, `FileBackedTensor`,
   and `LazyStateDict` (exported from top-level `piper_offload`): `FileBackedTensor(file, offset, dtype, shape)` describes a
   contiguous payload at `offset` in a `FileRef`, deriving `nbytes` from its
@@ -126,16 +120,12 @@ All notable changes to Piper Offload are documented here. Versions follow the po
   `bypass` transient streaming, `no_record_stats()` / `commit_accepted()`,
   `prefetch()`, zero-sync all-resident waves, and automatic frontier relocation
   or eviction on high-end space pressure.
-- Added unified `PiperQuantizedAdapter` (`piper_offload.piper_quantized_adapter`)
-  over `piper_kernels.weights.QuantizedWeight` (`as_storage()` /
-  `from_storage()`), supporting `PiperNVFP4Tensor`, `ConvRotInt8Tensor`,
-  `ConvRotNVFP4Tensor`, packed `ConvRotTrellisTensor` (`2–6` bpw uniform and
-  variable-row `row_widths`, including 2-D DTensor `Shard(0)` zero-copy
-  projection via `trellis_row_shard_byte_range` and aligned `Shard(1)`
-  projection (zero-copy for uniform bitstreams, per-rank re-packed via
-  `shard_quantized_weight` for variable-row `row_widths`), and custom `QuantizedWeight`
-  subclasses for offload, CPU/CUDA inference, `Replicate` DTensor binding, and
-  unscaled `ParameterValue` updates.
+- Added direct offload support for `piper_kernels.weights.QuantizedWeight`
+  subclasses (`PiperNVFP4Tensor`, `ConvRotInt8Tensor`, `ConvRotNVFP4Tensor`,
+  packed `ConvRotTrellisTensor` at `2–6` bpw uniform and variable-row
+  `row_widths`, `GgufTensor`, and custom `QuantizedWeight` subclasses) via
+  `as_storage()` / `from_storage()`, covering CPU/CUDA inference, activation-time
+  GPU transcoding, and unscaled `ParameterValue` updates.
 - Added host-memory staging primitives in `piper_offload.host_arena` (`HostSlabArena`,
   `ArenaAllocation`, `HostArenaStats`, and `PinnedBounceRing`), backed by direct
   file-slice I/O (`_direct_io`), platform-aligned host allocation and memory budget
@@ -150,12 +140,9 @@ All notable changes to Piper Offload are documented here. Versions follow the po
   `ensure_stream()` and borrower reference tracking (`device_transfer.py`),
   thread-safe `VramBudget` / `VramReservation` / `BudgetTenantHandle` coordinator
   using live `usage_fn` accounting, atomic `try_claim()` capacity claims, and
-  opt-in `yield_to_peers` sharing (`vram_budget.py`), thread-safe aligned
+  opt-in `yield_to_peers` sharing (`vram_budget.py`), and thread-safe aligned
   single-`torch.uint8` `Uint8DualArena` paired with `TypedSidePool` side pools
-  (`dual_arena.py`), and `BufferSpec` / `GpuAllocator` /
-  `ArenaBindableTensorAdapter` / `SliceableTensorAdapter` contracts (including
-  `RegularAdapter.gpu_specs`, strictly validated `bind_gpu`, and zero-copy
-  `slice_host`).
+  (`dual_arena.py`).
 - Wired optional `vram_budget` and `transfer_context` parameters into `ResidencyEngine`,
   `ModelOffloader`, and `ModelCache`, and added re-entrant `no_record_trace()` to
   `ModelOffloader` and `ResidencyEngine`. CUDA activations given a `VramBudget`
@@ -174,46 +161,8 @@ All notable changes to Piper Offload are documented here. Versions follow the po
   heterogeneous units (differing shapes, dtypes, quantization formats, and
   parameter/buffer names), online execution-order lookahead (`k <= 4`),
   Belady MIN eviction under finite `vram_budget_bytes`, merge-once LoRA slot
-  caching, and non-pinned all-resident preloading when all units fit within
-  `vram_budget_bytes`.
-- Added `GpuTargetBytesTensorAdapter` (and `gpu_target_bytes`) in
-  `piper_offload.tensor_adapters` (implemented by `GgufAdapter`,
-  `TrellisAdapter`, and `DTensorAdapter`, and surfaced via `HostParam`) so
-  packed adapters report decoded GPU target byte sizes accurately to budgeted
-  residency.
-- `ModelStore.bind()` and `HostModuleStore.bind()` now project an unsharded host
-  store directly onto `DTensor`-sharded shells (such as `meta` shells produced
-  by `torch.distributed.tensor.parallel.parallelize_module`) with zero-copy
-  rank-local views sharing one host allocation, supporting 1D and N-D CPU/CUDA `DeviceMesh` topologies, `Replicate`
-  and contiguous `Shard(dim)` placements for plain tensors, all-`Replicate`
-  projection for `DTensor`-compatible non-`nn.Parameter`-subclass quantized
-  tensors, and zero-copy `Shard(dim)` projection for Piper `PiperNVFP4Tensor`
-  (2-D and 3-D `(E, M, K)` per-expert swizzling with `(E, 1, 1)` or scalar
-  `per_tensor_scale`, unswizzled and 128x4 swizzled), 2-D Piper
-  `ConvRotInt8Tensor` (`Shard(0)` on any non-empty split and
-  `group_size`-aligned `Shard(1)`, preserving optional scalar
-  `act_per_tensor_scale`), and 2-D Piper `ConvRotNVFP4Tensor`
-  (`Shard(0)` aligned to 128 rows with tail allowance when 128x4 swizzled, and
-  `block_size`/`group_size`/swizzle-aligned `Shard(1)`), with contiguous 1/P
-  CUDA target allocation (expanding tile-grid host views cleanly),
-  `requires_activation()` guards on non-canonical resting shards, active LoRA
-  and dense adapter merges on CUDA, preflight rejection of unsupported, empty,
-  misaligned, or transposed quantized shards and 5-D Conv3D weights, tied-weight
-  deduplication, and per-rank `ModelOffloader.cache_bytes`.
-- Added `ParallelExecutor` (`piper_offload.parallel`) and the `piper_parallel`
-  PyTorch `ProcessGroup` backend for concurrent multi-GPU and CPU execution in
-  persistent worker threads (`transport="auto" | "p2p" | "host_staged"`),
-  supporting `barrier`, `broadcast`, `scatter`, `allgather`, `all_gather_single`
-  (`_allgather_base`), `all_gather_single_coalesced`
-  (`allgather_into_tensor_coalesced`), `alltoall`, and `all_to_all_single`
-  (`alltoall_base`) over supported contiguous tensor dtypes, `allreduce`,
-  `allreduce_coalesced`, `reduce_scatter`, `reduce_scatter_single`
-  (`_reduce_scatter_base`), and `reduce_scatter_single_coalesced`
-  (`reduce_scatter_tensor_coalesced`) over `ReduceOp.SUM`, `dist.new_group()`
-  and `DeviceMesh` subgroups, `torch.compile`, and `ModelStore`/`ModelOffloader`
-  streaming coordination.
-- Renamed the shared structured base adapter module to `structured_adapter.py`
-  (`StructuredTensorAdapter`).
+  caching, decoded GPU target byte accounting for transcoded weights, and
+  non-pinned all-resident preloading when all units fit within `vram_budget_bytes`.
 
 ### Changed
 
@@ -266,13 +215,12 @@ All notable changes to Piper Offload are documented here. Versions follow the po
   `stats.bounce_bytes` instead of `stats.offered_bytes`, and pass
   `bounce_slots=0` to disable bounce staging without disabling
   `max_pinned_bytes`.
-- Decoupled `piper_relay` and `piper_parallel` host staging and shared
-  collective buffers from `host_pin_manager` (`PinManager`): those buffers now
-  register directly with CUDA/HIP on first accelerator use outside
-  `host_pin_manager` budgets and `stats` (falling back to synchronous pageable
-  copies if unavailable or refused) and unregister on group/executor teardown or
-  slot discard (retaining storage safely in process memory on unregistration
-  failure).
+- Decoupled `piper_relay` host staging and shared collective buffers from
+  `host_pin_manager` (`PinManager`): those buffers now register directly with
+  CUDA/HIP on first accelerator use outside `host_pin_manager` budgets and
+  `stats` (falling back to synchronous pageable copies if unavailable or
+  refused) and unregister on group teardown or slot discard (retaining storage
+  safely in process memory on unregistration failure).
 - Breaking: Replaced `OffloadConfig(block_paths, block_mode, transient_paths, transient_block_paths)`
   and `BlockMode` with keyword-only `OffloadConfig(offload_paths=(), vram_budget_bytes=None, block_compile=None)`,
   removing rolling compilation (`block_mode="rolling" | "auto"`) and separate
@@ -288,42 +236,36 @@ All notable changes to Piper Offload are documented here. Versions follow the po
   `offload_paths` units as well as `nn.ModuleList` blocks.
 - `merge_adapter()` now requires an unbound model and rejects models or
   submodules owned by a live `ModelOffloader` before mutating any shared backing.
-- Removed permanent per-parameter GPU decode staging buffers from
-  `TrellisAdapter` and `GgufAdapter` in favor of transient stream-ordered
-  scratch staging, and narrowed their `layout_signature` keys to the active
-  ConvRot INT8 target layout so mixed-rate Trellis and mixed-quant GGUF units
-  share GPU target pools.
+- Removed permanent per-parameter GPU decode staging buffers for transcoded
+  Trellis and GGUF weights in favor of transient stream-ordered scratch
+  staging, and keyed GPU target pool layouts by active `ConvRotInt8Tensor`
+  layout so mixed-rate Trellis and mixed-quant GGUF units share GPU target
+  pools.
 - Reduced lock contention and per-transfer Python overhead for offloaded host
   transfers and block switches by pre-resolving leased transfer views, caching
   bound module parameter/buffer slots and resting CPU parameter wrappers per
   module instance, and speeding up large-model pin range tracking.
-- Lowered the `TrellisParameter` / `TrellisAdapter` minimum `row_widths`
-  validation floor from `3` to `2` code bits per weight.
+- Lowered the variable-row trellis minimum `row_widths` validation floor from
+  `3` to `2` code bits per weight.
 - Breaking: Removed `adapter_mode="routed"` and `AdapterMode` across
   `ModelOffloader.activate()`, `ModelCache.use()`, internal LoRA merge helpers,
   and top-level exports; activation-scoped adapters now always merge on CUDA.
 - Breaking: Bumped `piper-kernels` dependency constraint to
-  `>=0.9.0rc1,<0.10`, removed the `torchao` optional extra (and
+  `>=0.9.0rc2,<0.10`, removed the `torchao` optional extra (and
   `[tool.uv.sources]` entry), removed `numpy` from optional/dev test paths, and
   changed the `gguf` extra and `dev` dependency group to require
   `piper-offload[triton]`.
-- Breaking: Consolidated `PiperConvRotInt8Adapter`
-  (`piper_convrot_int8_adapter.py`, `_piper_convrot_int8.py`) and
-  `PiperConvRotNVFP4Adapter` (`piper_convrot_nvfp4_adapter.py`) into the
-  single `PiperQuantizedAdapter` (`piper_quantized_adapter.py`), and unified
-  `StructuredTensorAdapter` (`structured_adapter.py`) around single-pass
-  `StructuredSnapshot` / `_extract` hooks.
-  Transposed `QuantizedWeight` tensors now raise `NotImplementedError` from
-  `as_storage()` during both offload capture and additive merge preflight.
+- Breaking: Transposed `QuantizedWeight` tensors now raise
+  `NotImplementedError` from `as_storage()` during offload capture,
+  `ParameterValue.from_tensor()`, and additive merge preflight.
 - Breaking: Removed all standalone TorchAO weight format adapters
   (`Float8Adapter`, `StaticFloat8Adapter`, `Int8Adapter`,
   `Int4TilePackedAdapter`, `MxAdapter`, and TorchAO `Nvfp4Adapter`), along with
   their `_torchao_*` shims, custom Triton LoRA/dense merge kernels
   (`_triton_*_lora`, `_dense_merge`), and standalone stochastic quantization helpers
   (`_stochastic_quantization`, `_triton_stochastic_quantization`). Piper Kernels
-  `QuantizedWeight` subclasses, GGUF (`GgufAdapter`), and `TrellisParameter`
-  (`TrellisAdapter`) remain supported without any `torchao` or `numpy`
-  dependency.
+  `QuantizedWeight` subclasses (including GGUF and Trellis) remain supported
+  without any `torchao` or `numpy` dependency.
 - Breaking: Removed `ParameterDeltaTransform` (`parameter_delta.py`),
   `ParameterValueTransform` (`parameter_value.py`), and the
   `piper_offload.parameter_transform` module; internalized `ParameterTransform` in
@@ -333,14 +275,6 @@ All notable changes to Piper Offload are documented here. Versions follow the po
   `apply`, and `apply_weight`). Compose updates through `Adapter`,
   `ParameterDelta`, `ParameterValue`, `LoRAFactor`, `merge_adapter()`,
   `ModelOffloader`, and `ModelCache`.
-- Breaking: Removed unused optional adapter protocols
-  `DequantRequantTensorAdapter`, `TensorCopyIntoAdapter`,
-  `DequantizeTensorAdapter` (and adapter `.dequantize()` methods), and
-  `DenseMergeTargetValidationTensorAdapter` from `piper_offload.tensor_adapters`,
-  and narrowed `LoRAMergeValidationTensorAdapter.validate_lora_merge` and
-  `DenseMergeValidationTensorAdapter.validate_dense_merge` to target-only
-  `(target, *, rounding_seed=None) -> None` preflight signatures (removing
-  redundant factor staging during validation).
 - Breaking: `Adapter.from_state_dict()` accepts both frozen PyTorch tensors and
   checkpoint descriptors. It validates every target before capturing any,
   applies the entry checks to in-memory `.alpha` scalars (rejecting
@@ -351,29 +285,17 @@ All notable changes to Piper Offload are documented here. Versions follow the po
 ### Fixed
 
 - `ModelStore.bind()` and `HostModuleStore.bind()` now reject incompatible
-  quantized targets or non-projectable quantized layouts with a `layout mismatch`
-  error during bind preflight instead of raising an `IndexError`.
+  quantized targets with a `layout mismatch` error during bind preflight
+  instead of raising an `IndexError`.
 - Host capture allocations, CUDA target allocations (resident and offloaded),
-  resting host wrapper restoration, and `DTensor` wrapper
-  reconstruction and local-shard extraction now exit `torch.inference_mode()`,
+  and resting host wrapper restoration now exit `torch.inference_mode()`,
   preventing `aten.view_as` dispatch failures on tensor subclasses and keeping
   managed parameters and buffers non-inference.
-- Cached a backend-less resting CPU `DeviceMesh` (with distinct internal
-  dimension names) inside DTensor host state during capture and projection (and
-  returned already-CPU meshes directly), preventing crashes when deactivating
-  CUDA `DTensor` offloaders outside an active distributed context or after
-  `ParallelExecutor.close()`, avoiding duplicate CPU subgroup initialization,
-  and preventing PyTorch DTensor propagator cache collisions with live CPU
-  meshes.
-- Derived projected parameter target layouts from the projected host state
-  rather than `meta` shell placeholder metadata, allocated contiguous device
-  storage for projected non-contiguous plain views, and bypassed host
-  registration lookups for empty (`0`-element) transfer views.
+- Bypassed host registration lookups for empty (`0`-element) transfer views.
 - Fixed block streaming lookahead copies serializing behind subsequent compute
   on the consumer stream or stalling single-GPU execution with unnecessary
   stream synchronizations; background chunked yielding now activates while a
-  `piper_relay` process group is active in the process or a CUDA
-  `piper_parallel` collective backend targets that GPU, pipelining 2 MiB chunks
+  `piper_relay` process group is active in the process, pipelining 2 MiB chunks
   with at most 4 MiB in flight.
 
 ## [0.10.0rc16] - 2026-11-24

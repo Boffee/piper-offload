@@ -9,6 +9,7 @@ from typing import Protocol
 
 import torch
 
+from ._host_weights import buffer_target_layout, gpu_target_bytes, target_layout
 from .host_module import HostModuleLoadPlan, HostModuleTarget
 from .module_names import group_names
 from .offload_config import validate_vram_budget
@@ -27,7 +28,7 @@ class UnitSignature:
     parameter and buffer targets, allowing safe zero-allocation slot recycling.
     """
 
-    params: tuple[tuple[tuple[str, ...], tuple[object, object]], ...]
+    params: tuple[tuple[tuple[str, ...], tuple[object, ...]], ...]
     buffers: tuple[tuple[tuple[str, ...], tuple[object, ...]], ...]
 
 
@@ -36,7 +37,7 @@ def plan_target_signature(plan: HostModuleLoadPlan) -> UnitSignature:
     param_groups = tuple(
         sorted(
             (
-                (tuple(sorted(names)), plan.loads[names[0]].source.target_layout)
+                (tuple(sorted(names)), target_layout(plan.loads[names[0]].source))
                 for names in group_names(
                     plan.loads.keys(),
                     lambda name: id(plan.instance.params[name]),
@@ -48,7 +49,7 @@ def plan_target_signature(plan: HostModuleLoadPlan) -> UnitSignature:
     buffer_groups = tuple(
         sorted(
             (
-                (tuple(sorted(names)), plan.instance.buffers[names[0]].target_layout)
+                (tuple(sorted(names)), buffer_target_layout(plan.instance.buffers[names[0]]))
                 for names in group_names(
                     plan.instance.buffers.keys(),
                     lambda name: id(plan.instance.buffers[name]),
@@ -69,7 +70,7 @@ def estimate_plan_gpu_bytes(plan: HostModuleLoadPlan) -> int:
         if key in seen_params:
             continue
         seen_params.add(key)
-        total += load.source.gpu_target_bytes
+        total += gpu_target_bytes(load.source)
 
     seen_buffers: set[int] = set()
     for buf in plan.instance.buffers.values():
@@ -77,7 +78,7 @@ def estimate_plan_gpu_bytes(plan: HostModuleLoadPlan) -> int:
         if key in seen_buffers:
             continue
         seen_buffers.add(key)
-        total += buf.cache_bytes
+        total += buf.nbytes
     return total
 
 
@@ -90,7 +91,7 @@ def target_gpu_bytes(target: HostModuleTarget) -> int:
         if key in seen_params:
             continue
         seen_params.add(key)
-        total += param_target._backing.gpu_target_bytes
+        total += param_target.gpu_target_bytes
 
     seen_buffers: set[int] = set()
     for buffer_target in target.buffer_targets.values():

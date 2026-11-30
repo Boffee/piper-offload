@@ -3,22 +3,30 @@
 from collections.abc import Mapping
 from dataclasses import dataclass
 from types import MappingProxyType
-from typing import Self, cast
+from typing import Self
 
 import torch
 
-from . import tensor_adapter_registry as _registry
-from .dtensor_adapter import DTensorAdapter
+from ._host_weights import (
+    HostWeight,
+    StateDictValue,
+    capture_host_value,
+    compute_dtype,
+    is_meta_weight,
+    logical_shape,
+    optional_tensor_id,
+    param_representation,
+    representation_name,
+    tensor_id,
+    weight_cache_bytes,
+)
 from .file_tensor import FileBackedTensor
-from .host_buffer import HostBuffer
 from .host_module import HostModuleStore
-from .host_param import HostParam, StateDictValue
 from .model_offloader import ModelOffloader
 from .model_partition import _bind_module_store, reserve_shell
 from .offload_config import OffloadConfig, resolve_offload_config
-from .piper_quantized_adapter import PiperQuantizedAdapter, StructuredHost
-from .quantized_checkpoint_tensor import QuantizedCheckpointTensor
-from .tensor_adapters import RegularAdapter, metadata_key, optional_tensor_id
+from .pin_manager import HostSource
+from .quantized_checkpoint_tensor import QuantizedCheckpointTensor, metadata_key
 
 
 @dataclass(frozen=True, slots=True)
@@ -31,29 +39,13 @@ class EntrySchema:
     representation: str
 
 
-_ADAPTER_REPRESENTATIONS: dict[type[object], str] = {
-    RegularAdapter: "tensor",
-    DTensorAdapter: "DTensor",
-}
-
-
-def _representation_name(host: HostParam) -> str:
-    if host.is_meta:
-        return "meta"
-    adapter = host.adapter
-    if isinstance(adapter, PiperQuantizedAdapter):
-        meta = cast(StructuredHost, host.host_state).meta
-        return meta.wrapper_type.__name__
-    return _ADAPTER_REPRESENTATIONS.get(type(adapter), type(adapter).__name__)
-
-
 def _tensor_entry_identity(entry: torch.Tensor) -> tuple[object, ...] | None:
     if entry.requires_grad:
         raise ValueError("ModelStore entries must be frozen (requires_grad=False).")
     if entry.is_meta or entry.numel() == 0:
         return ("entry-param-id", id(entry)) if isinstance(entry, torch.nn.Parameter) else None
     try:
-        return ("entry-tensor", _registry.tensor_id(_registry.param_representation(entry)))
+        return ("entry-tensor", tensor_id(param_representation(entry)))
     except NotImplementedError:
         return None
 
@@ -92,13 +84,11 @@ class ModelStore:
     """
 
     _module_store: HostModuleStore | None = None
-    _entries: Mapping[str, HostParam] | None = None
+    _entries: Mapping[str, HostWeight] | None = None
 
     def __post_init__(self) -> None:
         if (self._module_store is None) == (self._entries is None):
-            raise ValueError(
-                "ModelStore requires exactly one of _module_store or _entries."
-            )
+            raise ValueError("ModelStore requires exactly one of _module_store or _entries.")
 
     @classmethod
     def from_module(cls, model: torch.nn.Module) -> Self:
@@ -127,20 +117,18 @@ class ModelStore:
             raise ValueError(
                 "Offloading requires at least one parameter or buffer entry to manage."
             )
-        # Resolve entry identities across the whole mapping before capture can
-        # repoint normalized nn.Parameter.data storage and alter later keys.
         resolved: list[tuple[str, StateDictValue, tuple[object, ...] | None]] = []
         for name, entry in state_dict.items():
             if not isinstance(name, str) or not name:
                 raise ValueError("ModelStore entry names must be non-empty strings.")
             resolved.append((name, entry, _entry_identity(entry)))
-        hosts_by_identity: dict[tuple[object, ...], HostParam] = {}
-        captured: dict[str, HostParam] = {}
+        hosts_by_identity: dict[tuple[object, ...], HostWeight] = {}
+        captured: dict[str, HostWeight] = {}
         for name, entry, identity in resolved:
             if identity is not None and identity in hosts_by_identity:
                 captured[name] = hosts_by_identity[identity]
                 continue
-            host = HostParam.capture(entry)
+            host = capture_host_value(entry)
             if identity is not None:
                 hosts_by_identity[identity] = host
             captured[name] = host
@@ -181,29 +169,29 @@ class ModelStore:
         if self._entries is not None:
             return {
                 name: EntrySchema(
-                    shape=host.logical_shape,
-                    dtype=host.compute_dtype,
-                    cache_bytes=host.cache_bytes,
-                    representation=_representation_name(host),
+                    shape=logical_shape(host),
+                    dtype=compute_dtype(host),
+                    cache_bytes=weight_cache_bytes(host),
+                    representation=representation_name(host),
                 )
                 for name, host in self._entries.items()
             }
         assert self._module_store is not None
         result = {
             name: EntrySchema(
-                shape=host.logical_shape,
-                dtype=host.compute_dtype,
-                cache_bytes=host.cache_bytes,
-                representation=_representation_name(host),
+                shape=logical_shape(host),
+                dtype=compute_dtype(host),
+                cache_bytes=weight_cache_bytes(host),
+                representation=representation_name(host),
             )
             for name, host in self._module_store.params.items()
         }
         for name, buf in self._module_store.buffers.items():
-            rep = "meta" if isinstance(buf.tensor, torch.Tensor) and buf.tensor.is_meta else "tensor"
+            rep = "meta" if isinstance(buf, torch.Tensor) and buf.is_meta else "tensor"
             result[name] = EntrySchema(
-                shape=buf.shape,
+                shape=tuple(buf.shape),
                 dtype=buf.dtype,
-                cache_bytes=buf.cache_bytes,
+                cache_bytes=buf.nbytes,
                 representation=rep,
             )
         return result
@@ -220,7 +208,7 @@ class ModelStore:
             key = id(host)
             if key not in seen:
                 seen.add(key)
-                total += host.cache_bytes
+                total += weight_cache_bytes(host)
         return total
 
     def _resolve_store_for_bind(self, model: torch.nn.Module) -> HostModuleStore:
@@ -229,21 +217,16 @@ class ModelStore:
         assert self._entries is not None
         param_names = {name for name, _ in model.named_parameters(remove_duplicate=False)}
         buffer_names = {name for name, _ in model.named_buffers(remove_duplicate=False)}
-        params: dict[str, HostParam] = {}
-        buffers: dict[str, HostBuffer] = {}
-        buffers_by_host_id: dict[int, HostBuffer] = {}
+        params: dict[str, HostWeight] = {}
+        buffers: dict[str, HostSource] = {}
         for name, host in self._entries.items():
             if name in buffer_names and name not in param_names:
-                if host.is_meta or not isinstance(host.adapter, RegularAdapter):
+                if is_meta_weight(host) or not isinstance(host, (torch.Tensor, FileBackedTensor)):
                     raise ValueError(
                         f"Buffer {name!r} requires a plain physical tensor or FileBackedTensor; "
-                        f"got {type(host.adapter).__name__} (is_meta={host.is_meta})."
+                        f"got {type(host).__name__} (is_meta={is_meta_weight(host)})."
                     )
-                buf = buffers_by_host_id.get(id(host))
-                if buf is None:
-                    buf = HostBuffer.from_source(RegularAdapter.host_data(host.host_state))
-                    buffers_by_host_id[id(host)] = buf
-                buffers[name] = buf
+                buffers[name] = host
             else:
                 params[name] = host
         return HostModuleStore(params=params, buffers=buffers)
@@ -262,11 +245,6 @@ class ModelStore:
         shell and bind a fresh one.
 
         ``model`` must not already be owned by a live :class:`ModelOffloader`.
-        When an unsharded store is bound onto a shell whose parameters use
-        PyTorch ``DTensor`` wrappers (such as a tensor-parallel ``meta`` shell
-        from ``parallelize_module``), each DTensor target receives a zero-copy
-        rank-local projection sharing this store's underlying host backing, and
-        the returned offloader reports the rank-local ``cache_bytes``.
         Extra unmanaged parameters anywhere on ``model`` (including inside
         occupied units) are permitted, ignored, and stay on the caller's
         device, whereas extra non-empty modules or blocks inside configured
@@ -275,16 +253,12 @@ class ModelStore:
         """
         resolved = resolve_offload_config(config)
         module_store = self._resolve_store_for_bind(model)
-        partition, claim, resolved_store = _bind_module_store(
-            module_store,
-            model,
-            resolved,
-        )
+        partition, claim = _bind_module_store(module_store, model, resolved)
         try:
             return ModelOffloader(
                 model,
                 partition=partition,
-                cache_bytes=resolved_store.cache_bytes,
+                cache_bytes=module_store.cache_bytes,
                 _shell_claim=claim,
             )
         except BaseException:

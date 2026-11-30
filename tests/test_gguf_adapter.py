@@ -1,4 +1,4 @@
-"""Tests for unified GGUF-to-ConvRot INT8 offload via PiperQuantizedAdapter."""
+"""Tests for unified GGUF-to-ConvRot INT8 offload."""
 
 from typing import Any
 
@@ -19,12 +19,24 @@ from piper_offload import (
     merge_adapter,
     requires_activation,
 )
+from piper_offload._host_weights import (
+    HostParamTarget,
+    HostWeight,
+    alloc_gpu_target,
+    capture_host_param,
+    copy_to_gpu,
+    make_cpu_param,
+    param_representation,
+    storage_sources,
+    target_layout_for_tensor,
+    tensor_compute_dtype,
+    tensor_id,
+    tensor_logical_shape,
+    weight_cache_bytes,
+)
 from piper_offload._parameter_update import build_parameter_transform
-from piper_offload.host_param import HostParam
 from piper_offload.lora import LoRATransform, ScaledLoRAFactor
 from piper_offload.parameter_delta import ParameterDelta
-from piper_offload.piper_quantized_adapter import PiperQuantizedAdapter
-from piper_offload.tensor_adapter_registry import param_representation
 from tests._gguf_helpers import packed_q4_0, packed_q8_0
 
 CUDA = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
@@ -64,43 +76,41 @@ def _quantized_weight(
     return param, packed, qtype
 
 
-def _materialize(weight: nn.Parameter) -> tuple[HostParam, Any, Any]:
-    host = HostParam(weight)
-    state = host.allocate_gpu_storage(torch.device("cuda"))
-    param = host.make_gpu_param(state)
-    host.copy_to_gpu(state)
+def _materialize(weight: nn.Parameter) -> tuple[HostWeight, HostParamTarget, Any]:
+    host = capture_host_param(weight, repoint_plain=False)
+    target = alloc_gpu_target(host, torch.device("cuda"))
+    copy_to_gpu(host, target)
     torch.cuda.synchronize()
-    return host, state, param_representation(param)
+    return host, target, param_representation(target.param)
 
 
 class TestGGUFSource:
     def test_adapter_derives_logical_layout(self, w: nn.Parameter) -> None:
         rep = param_representation(w)
         assert isinstance(rep, GgufTensor)
-        assert PiperQuantizedAdapter.logical_shape(rep) == (4, 64)
-        assert PiperQuantizedAdapter.compute_dtype(rep) is torch.bfloat16
+        assert tensor_logical_shape(rep) == (4, 64)
+        assert tensor_compute_dtype(rep) is torch.bfloat16
         assert requires_activation(w)
 
-        state = PiperQuantizedAdapter.capture_host(rep)
-        (packed,) = PiperQuantizedAdapter.storage_tensors(state)
+        state = capture_host_param(w, repoint_plain=False)
+        assert isinstance(state, QuantizedCheckpointTensor)
+        (packed,) = storage_sources(state)
         assert isinstance(packed, torch.Tensor)
         assert packed.data_ptr() == rep.packed.data_ptr()
         torch.testing.assert_close(packed, rep.packed)
-        assert state.meta.wrapper_type is GgufTensor
-        assert state.meta.active_type is ConvRotInt8Tensor
-        assert state.logical_shape == (4, 64)
-        assert PiperQuantizedAdapter.cache_bytes(state) == packed.nbytes
+        assert state.wrapper_type is GgufTensor
+        assert state.resolved_active_type is ConvRotInt8Tensor
+        assert state.shape == (4, 64)
+        assert weight_cache_bytes(state) == packed.nbytes
         assert type(packed) is torch.Tensor
         assert packed.dtype is torch.uint8
         assert tuple(packed.shape) == (4, 36)
 
     def test_roundtrips_cpu_param_zero_copy(self) -> None:
         weight, packed, qtype = _quantized_weight(0)
-        rep = param_representation(weight)
-        assert PiperQuantizedAdapter.matches(rep)
-
-        state = PiperQuantizedAdapter.capture_host(rep)
-        rebuilt = PiperQuantizedAdapter.cpu_param(state)
+        state = capture_host_param(weight, repoint_plain=False)
+        assert isinstance(state, QuantizedCheckpointTensor)
+        rebuilt = make_cpu_param(state)
         rebuilt_rep = param_representation(rebuilt)
         assert isinstance(rebuilt_rep, GgufTensor)
         assert rebuilt_rep.quant_type == qtype
@@ -109,7 +119,11 @@ class TestGGUFSource:
         torch.testing.assert_close(rebuilt_rep.packed, packed)
 
     def test_does_not_match_arbitrary_packed_tensor(self) -> None:
-        assert not PiperQuantizedAdapter.matches(torch.zeros((4, 36), dtype=torch.uint8))
+        plain = torch.zeros((4, 36), dtype=torch.uint8)
+        assert not requires_activation(plain)
+        captured = capture_host_param(nn.Parameter(plain, requires_grad=False), repoint_plain=False)
+        assert type(captured) is torch.Tensor
+        assert not isinstance(captured, QuantizedCheckpointTensor)
 
     def test_tensor_id_tracks_packed_storage(self, w: nn.Parameter) -> None:
         rep = param_representation(w)
@@ -117,8 +131,8 @@ class TestGGUFSource:
         alias = GgufTensor.from_quantized(rep.packed, quant_type=rep.quant_type)
         clone = GgufTensor.from_quantized(rep.packed.clone(), quant_type=rep.quant_type)
 
-        assert PiperQuantizedAdapter.tensor_id(rep) == PiperQuantizedAdapter.tensor_id(alias)
-        assert PiperQuantizedAdapter.tensor_id(rep) != PiperQuantizedAdapter.tensor_id(clone)
+        assert tensor_id(rep) == tensor_id(alias)
+        assert tensor_id(rep) != tensor_id(clone)
 
     def test_layout_signature_ignores_quant_type_and_matches_native_convrot_int8(self) -> None:
         q4, _p4, _qt4 = _quantized_weight(11, rows=64, features=64, quant_type=GGUFQuantizationType.Q4_0)
@@ -135,10 +149,10 @@ class TestGGUFSource:
             param_representation(q8),
             param_representation(wider),
         )
-        assert PiperQuantizedAdapter.tensor_id(q4_rep) != PiperQuantizedAdapter.tensor_id(q8_rep)
-        assert PiperQuantizedAdapter.layout_signature(q4_rep) == PiperQuantizedAdapter.layout_signature(q8_rep)
-        assert PiperQuantizedAdapter.layout_signature(q4_rep) == PiperQuantizedAdapter.layout_signature(native_int8)
-        assert PiperQuantizedAdapter.layout_signature(q4_rep) != PiperQuantizedAdapter.layout_signature(wider_rep)
+        assert tensor_id(q4_rep) != tensor_id(q8_rep)
+        assert target_layout_for_tensor(q4_rep) == target_layout_for_tensor(q8_rep)
+        assert target_layout_for_tensor(q4_rep) == target_layout_for_tensor(native_int8)
+        assert target_layout_for_tensor(q4_rep) != target_layout_for_tensor(wider_rep)
 
     def test_model_store_bind_accepts_differing_quant_types_and_rejects_shape_mismatch(self) -> None:
         def _shell(weight: nn.Parameter) -> nn.Linear:
@@ -306,8 +320,8 @@ class TestDirectConversion:
         qdata_ptr = actual.qdata.data_ptr()
         scale_ptr = actual.scale.data_ptr()
 
-        second_backing = HostParam(second)
-        second_backing.copy_to_gpu(state)
+        second_backing = capture_host_param(second, repoint_plain=False)
+        copy_to_gpu(second_backing, state)
         torch.cuda.synchronize()
         expected_second = _transcode_reference(second_packed, quant_type=second_quant_type)
 
@@ -319,16 +333,16 @@ class TestDirectConversion:
     @CUDA
     def test_lora_merges_into_converted_target(self) -> None:
         weight, packed, quant_type = _quantized_weight(6)
-        backing = HostParam(weight)
+        backing = capture_host_param(weight, repoint_plain=False)
         rank = 4
         a = torch.randn(rank, 64)
         b = torch.randn(64, rank)
         strength = 0.25
         transform = LoRATransform([ScaledLoRAFactor.from_tensors(a, b, strength)])
         transform.validate_host_param(backing)
-        state = backing.allocate_gpu_storage(torch.device("cuda"))
-        active = backing.make_gpu_param(state)
-        backing.copy_to_gpu(state)
+        target = alloc_gpu_target(backing, torch.device("cuda"))
+        active = target.param
+        copy_to_gpu(backing, target)
 
         transform.apply_parameter(active)
         actual = param_representation(active)
@@ -345,7 +359,7 @@ class TestDirectConversion:
     @CUDA
     def test_dense_delta_merges_into_converted_target(self) -> None:
         weight, packed, quant_type = _quantized_weight(7)
-        backing = HostParam(weight)
+        backing = capture_host_param(weight, repoint_plain=False)
         dense = torch.randn(64, 64)
         strength = 0.125
         transform = build_parameter_transform(
@@ -355,9 +369,9 @@ class TestDirectConversion:
             target_key="",
         )
         transform.validate_host_param(backing)
-        state = backing.allocate_gpu_storage(torch.device("cuda"))
-        active = backing.make_gpu_param(state)
-        backing.copy_to_gpu(state)
+        target = alloc_gpu_target(backing, torch.device("cuda"))
+        active = target.param
+        copy_to_gpu(backing, target)
 
         transform.apply_parameter(active)
         actual = param_representation(active)
