@@ -15,10 +15,10 @@ from piper_offload._transfer_priority import (
 from piper_offload.host_param import HostParam
 from piper_offload.piper_quantized_adapter import (
     PiperQuantizedAdapter,
+    StructuredGpu,
     _bucketed_scratch_bytes,
     _stage_packed_tensors,
 )
-from piper_offload.structured_adapter import StructuredGpu
 from tests.test_piper_quantized_adapter import _make_trellis_weight
 
 CUDA = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")

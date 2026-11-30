@@ -14,7 +14,6 @@ from piper_offload.tensor_adapter_registry import (
     param_representation,
     select_adapter,
 )
-from piper_offload.tensor_adapters import DenseMergeTensorAdapter
 from tests.conftest import activated_model
 
 
@@ -60,7 +59,7 @@ def test_quantized_parameter_value_uses_dense_merge_support(
 ) -> None:
     source = _make_quantized(kind)
     source_adapter = select_adapter(source)
-    assert isinstance(source_adapter, DenseMergeTensorAdapter)
+    source_adapter.validate_dense_merge(source)
     dense_source = _to_dense(source).cpu()
 
     adapter = Adapter.from_state_dict(

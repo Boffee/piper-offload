@@ -1,4 +1,4 @@
-"""Unified structured adapter for ``piper_kernels.weights.QuantizedWeight`` subclasses.
+"""Unified adapter for ``piper_kernels.weights.QuantizedWeight`` subclasses.
 
 All Piper Kernels quantized weight subclasses implement the storage boundary
 (``as_storage()`` / ``from_storage(tensors, metadata)``), layout capabilities
@@ -7,18 +7,20 @@ validation (``cpu_validated_slots`` / ``validate_cpu_slots()``), and optional
 storage-to-active transcoding (``default_active_type``, ``empty_active()``,
 ``transcode_into()``).
 
-One stateless adapter therefore moves both direct formats (``ConvRotInt8Tensor``,
-``PiperNVFP4Tensor``, ``ConvRotNVFP4Tensor``, ``ConvRotTrellisTensor``, and
-custom subclasses) and transcoded formats (such as ``GgufTensor`` or
-``ConvRotTrellisTensor`` activating as ``ConvRotInt8Tensor``) uniformly across
-host and device without format-specific transport glue.
+One stateless adapter (:class:`PiperQuantizedAdapter`) therefore moves both
+direct formats (``ConvRotInt8Tensor``, ``PiperNVFP4Tensor``,
+``ConvRotNVFP4Tensor``, ``ConvRotTrellisTensor``, and custom subclasses) and
+transcoded formats (such as ``GgufTensor`` or ``ConvRotTrellisTensor``
+activating as ``ConvRotInt8Tensor``) uniformly across host and device without
+format-specific transport glue.
 """
 
 from __future__ import annotations
 
+import math
 from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Any, Literal, cast
+from typing import Any, Literal, NoReturn, cast
 
 import torch
 from piper_kernels.weights import QuantizedWeight
@@ -33,30 +35,427 @@ from ._nvfp4_projection import _narrow_axes, project_nvfp4_storage
 from .entries import QuantizedEntry, apply_row_slice_plan, weight_capabilities
 from .file_tensor import FileTensor, narrow_file_tensor_contiguous
 from .pin_manager import HostSource
-from .structured_adapter import (
-    StructuredGpu,
-    StructuredHost,
-    StructuredSlot,
-    StructuredSnapshot,
-    StructuredTensorAdapter,
-    _is_canonical_slot,
-    _resolve_target_shapes,
-    _slot_numel,
-)
 from .tensor_adapters import (
     RegularAdapter,
+    TensorAdapter,
     capture_host_tensor,
+    contiguous_strides,
+    empty_like_strided,
     is_plain_meta_placeholder,
     matches_layout_signature,
     metadata_key,
+    optional_tensor_id,
+    tensor_layout,
     transfer_,
 )
 
-__all__ = ["PiperQuantizedAdapter", "_PiperQuantizedMeta"]
+type StructuredSlot = torch.Tensor | FileTensor
+
+__all__ = [
+    "PiperQuantizedAdapter",
+    "StructuredGpu",
+    "StructuredHost",
+    "StructuredSlot",
+    "_PiperQuantizedMeta",
+    "_ProjectedStructuredShard",
+    "_ProjectedStructuredShardAdapter",
+]
 
 _NVFP4_SLOTS = ("qdata", "scale", "per_tensor_scale", "act_per_tensor_scale")
 _SCRATCH_ALIGNMENT = 256
 _SCRATCH_BUCKET_MIN_BYTES = 2 * 1024 * 1024
+
+
+@dataclass(slots=True, frozen=True)
+class _PiperQuantizedMeta:
+    """Generic ``QuantizedWeight`` snapshot preserved across host movement."""
+
+    wrapper_type: type[QuantizedWeight]
+    storage_names: tuple[str, ...]
+    # Metadata values across QuantizedWeight subclasses can include ints, bools, dtypes, or configs.
+    metadata: tuple[tuple[str, Any], ...]
+    active_type: type[torch.Tensor]
+
+
+@dataclass(slots=True, frozen=True)
+class _ExtractedWeight:
+    """Validated single-pass snapshot of a ``QuantizedWeight`` wrapper."""
+
+    tensor: QuantizedWeight
+    named_storage: tuple[tuple[str, torch.Tensor], ...]
+    meta: _PiperQuantizedMeta
+    id_metadata: tuple[object, ...]
+
+
+@dataclass(slots=True, frozen=True)
+class StructuredHost:
+    """CPU state for a ``QuantizedWeight`` subclass.
+
+    ``storage`` holds the inner storage tensors positionally, parallel to
+    ``meta.storage_names``; an entry may be ``None`` for an absent optional
+    tensor, a :class:`torch.Tensor`, or a :class:`FileTensor`. ``meta`` is the
+    immutable metadata snapshot used to rebuild the wrapper on each move, and
+    ``logical_shape`` is the dense wrapper shape preserved across offload. When
+    ``target_shapes`` is not ``None`` (e.g., non-canonical projected host views
+    such as ``Shard(1)`` or swizzled tile-grid slices), RAM-owned CPU rests
+    behind :class:`_ProjectedStructuredShard` (and file-backed storage rests on
+    frozen ``meta``) until CUDA activation allocates contiguous buffers matching
+    each slot's target shape.
+    """
+
+    storage: tuple[StructuredSlot | None, ...]
+    meta: _PiperQuantizedMeta
+    logical_shape: tuple[int, ...]
+    target_shapes: tuple[tuple[int, ...] | None, ...] | None = None
+
+
+@dataclass(slots=True, frozen=True)
+class StructuredGpu:
+    """GPU state for a ``QuantizedWeight``: device storage and active wrapper.
+
+    ``target`` preserves the active wrapper identity so pooled slots can be
+    refilled in place across heterogeneous transcoded or direct weights.
+    """
+
+    storage: tuple[torch.Tensor | None, ...]
+    target: torch.Tensor | None = None
+
+
+def _is_transcoded(meta: _PiperQuantizedMeta) -> bool:
+    return meta.active_type is not meta.wrapper_type
+
+
+def _slot_numel(slot: StructuredSlot) -> int:
+    return slot.numel() if isinstance(slot, torch.Tensor) else slot.numel
+
+
+def _is_file_backed(state: StructuredHost) -> bool:
+    return any(isinstance(slot, FileTensor) for slot in state.storage)
+
+
+def _is_canonical_slot(
+    slot: StructuredSlot | None,
+    target_shape: tuple[int, ...] | None,
+) -> bool:
+    if slot is None:
+        return True
+    if target_shape is None:
+        return False
+    if isinstance(slot, FileTensor):
+        return tuple(slot.shape) == target_shape
+    return (
+        tuple(slot.shape) == target_shape
+        and slot.is_contiguous()
+        and slot.stride() == contiguous_strides(tuple(slot.shape))
+    )
+
+
+def _materialize_structured_slot(
+    slot: StructuredSlot | None,
+    target_shape: tuple[int, ...] | None,
+    *,
+    clone: bool,
+    canonicalize: bool = False,
+) -> torch.Tensor | None:
+    if slot is None:
+        return None
+    if isinstance(slot, FileTensor):
+        t = slot.read_cpu()
+        if target_shape is not None and tuple(t.shape) != target_shape:
+            t = t.reshape(target_shape)
+        if clone:
+            t = t.clone(memory_format=torch.contiguous_format)
+        return t
+    needs_reshape = target_shape is not None and tuple(slot.shape) != target_shape
+    needs_contiguous = canonicalize and not slot.is_contiguous()
+    if needs_reshape or needs_contiguous:
+        materialized = slot if slot.is_contiguous() else slot.contiguous()
+        if needs_reshape:
+            assert target_shape is not None
+            materialized = materialized.view(target_shape)
+        if clone and (
+            materialized.untyped_storage().data_ptr() == slot.untyped_storage().data_ptr()
+            or not materialized.untyped_storage().resizable()
+        ):
+            return materialized.clone(memory_format=torch.contiguous_format)
+        return materialized
+    if clone:
+        return slot.clone(memory_format=torch.contiguous_format)
+    return slot
+
+
+def _resolve_target_shapes(
+    storage: tuple[StructuredSlot | None, ...],
+    target_shapes: tuple[tuple[int, ...] | None, ...] | None,
+) -> tuple[tuple[int, ...] | None, ...]:
+    """Validate and resolve per-slot target buffer shapes."""
+    if target_shapes is None:
+        return tuple(tuple(s.shape) if s is not None else None for s in storage)
+    if len(target_shapes) != len(storage):
+        raise ValueError(
+            f"Projected target_shapes length {len(target_shapes)} does not match "
+            f"storage slot count {len(storage)}."
+        )
+    resolved: list[tuple[int, ...] | None] = []
+    for s, shape in zip(storage, target_shapes, strict=True):
+        if s is None:
+            if shape is not None:
+                raise ValueError(
+                    f"Absent projected storage slot cannot have target shape {shape}."
+                )
+            resolved.append(None)
+            continue
+        target = tuple(s.shape) if shape is None else tuple(shape)
+        if any(dim < 0 for dim in target):
+            raise ValueError(
+                f"Projected storage slot target shape {target} cannot contain "
+                "negative dimensions."
+            )
+        slot_numel = _slot_numel(s)
+        if math.prod(target) != slot_numel:
+            raise ValueError(
+                f"Projected storage slot target shape {target} ({math.prod(target)} "
+                f"elements) does not match view element count {slot_numel}."
+            )
+        resolved.append(target)
+    return tuple(resolved)
+
+
+class _ProjectedStructuredShard(torch.Tensor):
+    """Resting CPU placeholder for a non-canonical projected quantized shard.
+
+    Keeps zero-copy host views inside :class:`StructuredHost` while presenting a
+    non-meta CPU local tensor of the exact shard shape and compute dtype to
+    :class:`~piper_offload.dtensor_adapter.DTensorAdapter` and update preflight.
+    """
+
+    _state: StructuredHost
+    _meta_tensor: torch.Tensor
+    _layout_signature: tuple[object, ...]
+
+    @staticmethod
+    def __new__(
+        cls: type[_ProjectedStructuredShard],
+        state: StructuredHost,
+        meta_tensor: torch.Tensor,
+        layout_signature: tuple[object, ...],
+    ) -> _ProjectedStructuredShard:
+        tensor = cast(
+            _ProjectedStructuredShard,
+            torch.Tensor._make_wrapper_subclass(  # type: ignore[attr-defined]
+                cls,
+                tuple(meta_tensor.shape),
+                dtype=meta_tensor.dtype,
+                device=torch.device("cpu"),
+                requires_grad=False,
+            ),
+        )
+        tensor._state = state
+        tensor._meta_tensor = meta_tensor
+        tensor._layout_signature = layout_signature
+        return tensor
+
+    def storage_tensors(self) -> tuple[HostSource, ...]:
+        """Return the underlying host storage tensors or :class:`FileTensor` backing this shard."""
+        return tuple(t for t in self._state.storage if t is not None)
+
+    def __repr__(self, *, tensor_contents: object = None) -> str:
+        del tensor_contents
+        return (
+            f"_ProjectedStructuredShard(weight={self._state.meta.wrapper_type.__name__}, "
+            f"shape={tuple(self.shape)}, dtype={self.dtype})"
+        )
+
+    @classmethod
+    def __torch_dispatch__(  # type: ignore[override]
+        cls,
+        func: object,
+        _types: tuple[type, ...],
+        args: tuple[object, ...] = (),
+        _kwargs: dict[str, object] | None = None,
+    ) -> _ProjectedStructuredShard:
+        if args and isinstance(args[0], cls):
+            target = args[0]
+            identity_view = (
+                (
+                    func in (torch.ops.aten.view.default, torch.ops.aten._unsafe_view.default)
+                    and tuple(cast(tuple[int, ...] | list[int], args[1])) == tuple(target.shape)
+                )
+                or (
+                    func == torch.ops.aten.view_as.default
+                    and tuple(cast(torch.Tensor, args[1]).shape) == tuple(target.shape)
+                )
+                or func in (torch.ops.aten.alias.default, torch.ops.aten.detach.default)
+            )
+            if identity_view:
+                return cls(
+                    target._state,
+                    target._meta_tensor,
+                    target._layout_signature,
+                )
+        raise RuntimeError(
+            "Projected quantized shard requires CUDA activation before "
+            f"executing {func}."
+        )
+
+
+def _require_projected_shard(t: torch.Tensor) -> _ProjectedStructuredShard:
+    if not isinstance(t, _ProjectedStructuredShard):
+        raise TypeError(f"expected _ProjectedStructuredShard, got {type(t).__name__}")
+    return t
+
+
+class _ProjectedStructuredShardAdapter(TensorAdapter[Any, Any]):
+    """Internal adapter matched when inspecting a resting projected shard."""
+
+    @classmethod
+    def matches(cls, t: torch.Tensor) -> bool:
+        return isinstance(t, _ProjectedStructuredShard)
+
+    @classmethod
+    def tensor_id(cls, t: torch.Tensor) -> tuple[object, ...]:
+        shard = _require_projected_shard(t)
+        return (
+            "projected-structured",
+            PiperQuantizedAdapter._TAG,
+            *(optional_tensor_id(s) for s in shard._state.storage),
+            shard._layout_signature,
+        )
+
+    @classmethod
+    def layout_signature(cls, t: torch.Tensor) -> tuple[object, ...]:
+        return _require_projected_shard(t)._layout_signature
+
+    @classmethod
+    def logical_shape(cls, t: torch.Tensor) -> tuple[int, ...]:
+        return tuple(_require_projected_shard(t).shape)
+
+    @classmethod
+    def compute_dtype(cls, t: torch.Tensor) -> torch.dtype:
+        return _require_projected_shard(t).dtype
+
+    @classmethod
+    def capture_host(cls, t: torch.Tensor) -> NoReturn:
+        _require_projected_shard(t)
+        raise ValueError(
+            "Resting projected quantized shards cannot be captured directly "
+            "into host state; bind from the originating store or activate on CUDA."
+        )
+
+    @classmethod
+    def storage_tensors(cls, state: object) -> NoReturn:
+        del state
+        raise RuntimeError(
+            "Resting projected quantized shards do not expose direct host capture state."
+        )
+
+    @classmethod
+    def cpu_param(cls, state: object) -> NoReturn:
+        del state
+        raise RuntimeError(
+            "Resting projected quantized shards do not expose direct host capture state."
+        )
+
+    @classmethod
+    def alloc_gpu(cls, state: object, device: torch.device) -> NoReturn:
+        del state, device
+        raise RuntimeError(
+            "Resting projected quantized shards must be activated via their owning store."
+        )
+
+    @classmethod
+    def gpu_param(cls, host: object, gpu_state: object) -> NoReturn:
+        del host, gpu_state
+        raise RuntimeError(
+            "Resting projected quantized shards must be activated via their owning store."
+        )
+
+    @classmethod
+    def copy_to_gpu(
+        cls,
+        src: object,
+        dst: object,
+        *,
+        non_blocking: bool = False,
+    ) -> NoReturn:
+        del src, dst, non_blocking
+        raise RuntimeError(
+            "Resting projected quantized shards must be activated via their owning store."
+        )
+
+    @classmethod
+    def cache_bytes(cls, state: object) -> NoReturn:
+        del state
+        raise RuntimeError(
+            "Resting projected quantized shards do not expose direct host capture state."
+        )
+
+    @classmethod
+    def validate_permanent_update(cls, target: object = None) -> NoReturn:
+        del target
+        raise ValueError(
+            "Permanent updates to projected quantized shards are unsupported; "
+            "use activation-time adapter merge instead."
+        )
+
+    @classmethod
+    def validate_lora_merge(
+        cls,
+        target: torch.Tensor,
+        *,
+        rounding_seed: int | None = None,
+    ) -> None:
+        shard = _require_projected_shard(target)
+        PiperQuantizedAdapter.validate_lora_merge(
+            shard._meta_tensor,
+            rounding_seed=rounding_seed,
+        )
+
+    @classmethod
+    def merge_lora_(
+        cls,
+        target: torch.Tensor,
+        b: torch.Tensor,
+        a: torch.Tensor,
+        alpha: float,
+        *,
+        beta: float = 1.0,
+        rounding_seed: int | None = None,
+    ) -> NoReturn:
+        del b, a, alpha, beta, rounding_seed
+        _require_projected_shard(target)
+        raise RuntimeError(
+            "Projected quantized shard must be activated on CUDA before merging LoRA."
+        )
+
+    @classmethod
+    def validate_dense_merge(
+        cls,
+        target: torch.Tensor,
+        *,
+        rounding_seed: int | None = None,
+    ) -> None:
+        shard = _require_projected_shard(target)
+        PiperQuantizedAdapter.validate_dense_merge(
+            shard._meta_tensor,
+            rounding_seed=rounding_seed,
+        )
+
+    @classmethod
+    def merge_dense_(
+        cls,
+        target: torch.Tensor,
+        update: torch.Tensor,
+        alpha: float,
+        *,
+        beta: float = 1.0,
+        rounding_seed: int | None = None,
+    ) -> NoReturn:
+        del update, alpha, beta, rounding_seed
+        _require_projected_shard(target)
+        raise RuntimeError(
+            "Projected quantized shard must be activated on CUDA before merging dense updates."
+        )
 
 
 def _aligned_size(nbytes: int) -> int:
@@ -103,21 +502,6 @@ def _stage_packed_tensors(
         transfer_(view, host, non_blocking=non_blocking)
         staged.append(view)
     return tuple(staged)
-
-
-@dataclass(slots=True, frozen=True)
-class _PiperQuantizedMeta:
-    """Generic ``QuantizedWeight`` snapshot preserved across host movement."""
-
-    wrapper_type: type[QuantizedWeight]
-    storage_names: tuple[str, ...]
-    # Metadata values across QuantizedWeight subclasses can include ints, bools, dtypes, or configs.
-    metadata: tuple[tuple[str, Any], ...]
-    active_type: type[torch.Tensor]
-
-
-def _is_transcoded(meta: _PiperQuantizedMeta) -> bool:
-    return meta.active_type is not meta.wrapper_type
 
 
 def _validate_matrix_shard(
@@ -190,7 +574,7 @@ def _slice_slot(
 
 
 def _pack_projected_slots(
-    state: StructuredHost[_PiperQuantizedMeta],
+    state: StructuredHost,
     projected: Mapping[str, StructuredSlot | None],
     target_shapes: Mapping[str, tuple[int, ...] | None] | None = None,
 ) -> tuple[tuple[StructuredSlot | None, ...], tuple[tuple[int, ...] | None, ...] | None]:
@@ -201,7 +585,7 @@ def _pack_projected_slots(
 
 
 def _project_convrot_int8(
-    state: StructuredHost[_PiperQuantizedMeta],
+    state: StructuredHost,
     storage_map: dict[str, StructuredSlot | None],
     meta_map: dict[str, Any],
     offsets: tuple[int, ...],
@@ -262,7 +646,7 @@ def _project_convrot_int8(
 
 def _project_nvfp4(
     cls_name: str,
-    state: StructuredHost[_PiperQuantizedMeta],
+    state: StructuredHost,
     storage_map: dict[str, StructuredSlot | None],
     meta_map: dict[str, Any],
     offsets: tuple[int, ...],
@@ -306,7 +690,7 @@ def _project_nvfp4(
 
 
 def _project_trellis_variable_row_col(
-    state: StructuredHost[_PiperQuantizedMeta],
+    state: StructuredHost,
     storage_map: Mapping[str, StructuredSlot | None],
     meta_map: dict[str, Any],
     offsets: tuple[int, ...],
@@ -371,7 +755,7 @@ def _project_trellis_variable_row_col(
 
 
 def _project_convrot_trellis(
-    state: StructuredHost[_PiperQuantizedMeta],
+    state: StructuredHost,
     storage_map: dict[str, StructuredSlot | None],
     meta_map: dict[str, Any],
     offsets: tuple[int, ...],
@@ -469,7 +853,7 @@ def _project_convrot_trellis(
 
 def _project_via_row_slice_plan(
     source_meta: QuantizedWeight,
-    state: StructuredHost[_PiperQuantizedMeta],
+    state: StructuredHost,
     storage_map: Mapping[str, StructuredSlot | None],
     offsets: tuple[int, ...],
     local_shape: tuple[int, ...],
@@ -510,95 +894,12 @@ def _project_via_row_slice_plan(
     return storage, target_shapes, new_meta
 
 
-class PiperQuantizedAdapter(StructuredTensorAdapter[_PiperQuantizedMeta]):
-    """Generic structured adapter for all ``piper_kernels.weights.QuantizedWeight`` formats."""
+class PiperQuantizedAdapter(TensorAdapter[StructuredHost, StructuredGpu | torch.Tensor]):
+    """Unified adapter for all ``piper_kernels.weights.QuantizedWeight`` formats."""
 
     _TAG = "piper-kernels-quantized"
 
-    @classmethod
-    def _source_meta_representation(
-        cls,
-        state: StructuredHost[_PiperQuantizedMeta],
-    ) -> QuantizedWeight:
-        return cast(QuantizedWeight, super()._meta_representation(state))
-
-    @classmethod
-    def _active_meta_representation(
-        cls,
-        state: StructuredHost[_PiperQuantizedMeta],
-    ) -> torch.Tensor:
-        source_meta = cls._source_meta_representation(state)
-        if not _is_transcoded(state.meta):
-            return source_meta
-        with torch.inference_mode(False):
-            return source_meta.empty_active(state.meta.active_type, device="meta")
-
-    @staticmethod
-    def _active_probe_for_tensor(t: torch.Tensor) -> torch.Tensor:
-        if isinstance(t, QuantizedWeight):
-            default_active = t.default_active_type
-            if default_active is not None and default_active is not type(t):
-                with torch.inference_mode(False):
-                    return t.empty_active(default_active, device="meta")
-        return t
-
-    @classmethod
-    def _direct_layout_signature(cls, t: torch.Tensor) -> tuple[object, ...]:
-        return super().layout_signature(t)
-
-    @classmethod
-    def _pool_key_for_active(cls, active_probe: torch.Tensor) -> tuple[object, tuple[object, ...]]:
-        if type(active_probe) is torch.Tensor:
-            return (RegularAdapter, RegularAdapter.layout_signature(active_probe))
-        return (cls, cls._direct_layout_signature(active_probe))
-
-    @classmethod
-    def target_layout_for_tensor(cls, t: torch.Tensor) -> tuple[object, tuple[object, ...]]:
-        """Return the ``(adapter_type, signature)`` pool key for an in-memory weight ``t``."""
-        return cls._pool_key_for_active(cls._active_probe_for_tensor(t))
-
-    @classmethod
-    def layout_signature(cls, t: torch.Tensor) -> tuple[object, ...]:
-        """Hashable layout metadata of the active GPU representation for ``t``."""
-        return cls.target_layout_for_tensor(t)[1]
-
-    @classmethod
-    def target_layout_from_host(
-        cls,
-        state: StructuredHost[_PiperQuantizedMeta],
-    ) -> tuple[object, tuple[object, ...]]:
-        """Return the active GPU pool key ``(adapter_type, signature)`` for ``state``."""
-        return cls._pool_key_for_active(cls._active_meta_representation(state))
-
-    @classmethod
-    def capture_entry(
-        cls,
-        entry: QuantizedEntry,
-    ) -> tuple[StructuredHost[_PiperQuantizedMeta], tuple[object, object], torch.dtype]:
-        """Capture a :class:`QuantizedEntry` into host state without reading file slots."""
-        if not isinstance(entry, QuantizedEntry):
-            raise TypeError(f"Expected QuantizedEntry, got {type(entry).__name__}.")
-        storage: tuple[StructuredSlot | None, ...] = tuple(
-            slot
-            if isinstance(slot := entry.storage[name], FileTensor)
-            else capture_host_tensor(slot)
-            for name in entry._storage_names
-        )
-        host = StructuredHost(
-            storage=storage,
-            meta=_PiperQuantizedMeta(
-                wrapper_type=entry.wrapper_type,
-                storage_names=entry._storage_names,
-                metadata=entry._canonical_metadata,
-                active_type=entry.resolved_active_type,
-            ),
-            logical_shape=entry.shape,
-        )
-        return host, cls.target_layout_from_host(host), entry.dtype
-
-    @staticmethod
-    def _is_tensor(t: torch.Tensor) -> bool:
-        return isinstance(t, QuantizedWeight)
+    # --- validation and extraction ---------------------------------------
 
     @staticmethod
     def _validate_and_unpack(
@@ -614,13 +915,13 @@ class PiperQuantizedAdapter(StructuredTensorAdapter[_PiperQuantizedMeta]):
                 )
         return t, tensors, metadata
 
-    @staticmethod
-    def _require(t: torch.Tensor) -> QuantizedWeight:
-        return PiperQuantizedAdapter._validate_and_unpack(t)[0]
+    @classmethod
+    def _require(cls, t: torch.Tensor) -> QuantizedWeight:
+        return cls._validate_and_unpack(t)[0]
 
-    @staticmethod
-    def _extract(t: torch.Tensor) -> StructuredSnapshot[_PiperQuantizedMeta]:
-        weight, tensors, metadata = PiperQuantizedAdapter._validate_and_unpack(t)
+    @classmethod
+    def _extract(cls, t: torch.Tensor) -> _ExtractedWeight:
+        weight, tensors, metadata = cls._validate_and_unpack(t)
         default_active = weight.default_active_type
         active_type: type[torch.Tensor] = (
             type(weight) if default_active is None else default_active
@@ -629,7 +930,7 @@ class PiperQuantizedAdapter(StructuredTensorAdapter[_PiperQuantizedMeta]):
             with torch.inference_mode(False):
                 weight.empty_active(active_type, device="meta")
         sorted_meta = tuple(sorted(metadata.items()))
-        return StructuredSnapshot(
+        return _ExtractedWeight(
             tensor=weight,
             named_storage=tuple(tensors.items()),
             meta=_PiperQuantizedMeta(
@@ -657,31 +958,211 @@ class PiperQuantizedAdapter(StructuredTensorAdapter[_PiperQuantizedMeta]):
         }
         return meta.wrapper_type.from_storage(tensor_map, dict(meta.metadata))
 
-    @staticmethod
-    def _compute_dtype(t: Any) -> torch.dtype:  # noqa: ANN401
-        return PiperQuantizedAdapter._active_probe_for_tensor(cast(QuantizedWeight, t)).dtype
+    @classmethod
+    def _source_meta_representation(cls, state: StructuredHost) -> QuantizedWeight:
+        """Build a 0-byte ``meta`` wrapper with canonical target buffer shapes."""
+        slot_shapes = _resolve_target_shapes(state.storage, state.target_shapes)
+        with torch.inference_mode(False):
+            meta_storage = tuple(
+                torch.empty(shape, dtype=s.dtype, device="meta")
+                if s is not None and shape is not None
+                else None
+                for s, shape in zip(state.storage, slot_shapes, strict=True)
+            )
+            return cast(QuantizedWeight, cls._reconstruct(meta_storage, state.meta))
 
     @classmethod
-    def validation_representation(
+    def _active_meta_representation(cls, state: StructuredHost) -> torch.Tensor:
+        source_meta = cls._source_meta_representation(state)
+        if not _is_transcoded(state.meta):
+            return source_meta
+        with torch.inference_mode(False):
+            return source_meta.empty_active(state.meta.active_type, device="meta")
+
+    @staticmethod
+    def _active_probe_for_tensor(t: torch.Tensor) -> torch.Tensor:
+        if isinstance(t, QuantizedWeight):
+            default_active = t.default_active_type
+            if default_active is not None and default_active is not type(t):
+                with torch.inference_mode(False):
+                    return t.empty_active(default_active, device="meta")
+        return t
+
+    @classmethod
+    def _direct_layout_signature(cls, t: torch.Tensor) -> tuple[object, ...]:
+        snap = cls._extract(t)
+        w = snap.tensor
+        return (
+            tuple(w.shape),
+            w.dtype,
+            w.stride(),
+            *snap.id_metadata,
+            *((name, tensor_layout(s)) for name, s in snap.named_storage),
+        )
+
+    @classmethod
+    def _pool_key_for_active(cls, active_probe: torch.Tensor) -> tuple[object, tuple[object, ...]]:
+        if type(active_probe) is torch.Tensor:
+            return (RegularAdapter, RegularAdapter.layout_signature(active_probe))
+        return (cls, cls._direct_layout_signature(active_probe))
+
+    # --- core TensorAdapter contract -------------------------------------
+
+    @classmethod
+    def matches(cls, t: torch.Tensor) -> bool:
+        if not isinstance(t, QuantizedWeight):
+            return False
+        cls._validate_and_unpack(t)
+        return True
+
+    @classmethod
+    def tensor_id(cls, t: torch.Tensor) -> tuple[object, ...]:
+        snap = cls._extract(t)
+        w = snap.tensor
+        return (
+            cls._TAG,
+            *((name, optional_tensor_id(s)) for name, s in snap.named_storage),
+            tuple(w.shape),
+            w.stride(),
+            *snap.id_metadata,
+        )
+
+    @classmethod
+    def target_layout_for_tensor(cls, t: torch.Tensor) -> tuple[object, tuple[object, ...]]:
+        """Return the ``(adapter_type, signature)`` pool key for an in-memory weight ``t``."""
+        return cls._pool_key_for_active(cls._active_probe_for_tensor(t))
+
+    @classmethod
+    def layout_signature(cls, t: torch.Tensor) -> tuple[object, ...]:
+        """Hashable layout metadata of the active GPU representation for ``t``."""
+        return cls.target_layout_for_tensor(t)[1]
+
+    @classmethod
+    def target_layout_from_host(
         cls,
-        state: StructuredHost[_PiperQuantizedMeta],
-    ) -> torch.Tensor:
+        state: StructuredHost,
+    ) -> tuple[object, tuple[object, ...]]:
+        """Return the active GPU pool key ``(adapter_type, signature)`` for ``state``."""
+        return cls._pool_key_for_active(cls._active_meta_representation(state))
+
+    @classmethod
+    def capture_host(cls, t: torch.Tensor) -> StructuredHost:
+        snap = cls._extract(t)
+        # preserve_format (capture_host_tensor default): inner-tensor stride
+        # ordering can encode a transposed quantized tensor.
+        storage = tuple(capture_host_tensor(s) for _, s in snap.named_storage)
+        return StructuredHost(
+            storage=storage,
+            meta=snap.meta,
+            logical_shape=tuple(snap.tensor.shape),
+        )
+
+    @classmethod
+    def capture_entry(
+        cls,
+        entry: QuantizedEntry,
+    ) -> tuple[StructuredHost, tuple[object, object], torch.dtype]:
+        """Capture a :class:`QuantizedEntry` into host state without reading file slots."""
+        if not isinstance(entry, QuantizedEntry):
+            raise TypeError(f"Expected QuantizedEntry, got {type(entry).__name__}.")
+        storage: tuple[StructuredSlot | None, ...] = tuple(
+            slot
+            if isinstance(slot := entry.storage[name], FileTensor)
+            else capture_host_tensor(slot)
+            for name in entry._storage_names
+        )
+        host = StructuredHost(
+            storage=storage,
+            meta=_PiperQuantizedMeta(
+                wrapper_type=entry.wrapper_type,
+                storage_names=entry._storage_names,
+                metadata=entry._canonical_metadata,
+                active_type=entry.resolved_active_type,
+            ),
+            logical_shape=entry.shape,
+        )
+        return host, cls.target_layout_from_host(host), entry.dtype
+
+    @classmethod
+    def storage_tensors(cls, state: StructuredHost) -> tuple[HostSource, ...]:
+        return tuple(tensor for tensor in state.storage if tensor is not None)
+
+    @classmethod
+    def cpu_param(cls, state: StructuredHost) -> nn.Parameter:
+        if _is_file_backed(state):
+            meta_tensor = cls._source_meta_representation(state)
+            with torch.inference_mode(False):
+                return nn.Parameter(
+                    torch.empty(
+                        state.logical_shape,
+                        dtype=cls._active_probe_for_tensor(meta_tensor).dtype,
+                        device="meta",
+                    ),
+                    requires_grad=False,
+                )
+        if state.target_shapes is not None:
+            meta_tensor = cls._source_meta_representation(state)
+            return nn.Parameter(
+                _ProjectedStructuredShard(
+                    state,
+                    meta_tensor,
+                    cls.layout_signature(meta_tensor),
+                ),
+                requires_grad=False,
+            )
+        return nn.Parameter(
+            cls._reconstruct(cast(tuple[torch.Tensor | None, ...], state.storage), state.meta),
+            requires_grad=False,
+        )
+
+    @classmethod
+    def validation_representation(cls, state: StructuredHost) -> torch.Tensor:
         """Return a zero-I/O active representation probe suitable for merge validation."""
         if _is_transcoded(state.meta):
             return cls._active_meta_representation(state)
-        return super().validation_representation(state)
+        if _is_file_backed(state) or state.target_shapes is not None:
+            return cls._source_meta_representation(state)
+        return cls._reconstruct(
+            cast(tuple[torch.Tensor | None, ...], state.storage),
+            state.meta,
+        )
+
+    @classmethod
+    def materialize_cpu_param(
+        cls,
+        state: StructuredHost,
+        *,
+        clone: bool = False,
+    ) -> nn.Parameter:
+        """Materialize file-backed or projected slots on CPU and reconstruct the wrapper."""
+        slot_shapes = _resolve_target_shapes(state.storage, state.target_shapes)
+        canonicalize = state.target_shapes is not None
+        with torch.inference_mode(False):
+            materialized = tuple(
+                _materialize_structured_slot(slot, shape, clone=clone, canonicalize=canonicalize)
+                for slot, shape in zip(state.storage, slot_shapes, strict=True)
+            )
+            return nn.Parameter(
+                cls._reconstruct(materialized, state.meta),
+                requires_grad=False,
+            )
 
     @classmethod
     def accepts_bind_target(
         cls,
-        state: StructuredHost[_PiperQuantizedMeta],
+        state: StructuredHost,
         target: torch.Tensor,
         *,
         layout_signature: object,
     ) -> bool:
         if is_plain_meta_placeholder(target, state.logical_shape):
             return True
-        if super().accepts_bind_target(state, target, layout_signature=layout_signature):
+        if (
+            isinstance(target, _ProjectedStructuredShard)
+            and target._layout_signature == layout_signature
+        ):
+            return True
+        if not target.is_meta and matches_layout_signature(cls, layout_signature, target):
             return True
         if not target.is_meta and _is_transcoded(state.meta):
             if (
@@ -695,7 +1176,7 @@ class PiperQuantizedAdapter(StructuredTensorAdapter[_PiperQuantizedMeta]):
         return False
 
     @classmethod
-    def gpu_target_bytes(cls, state: StructuredHost[_PiperQuantizedMeta]) -> int:
+    def gpu_target_bytes(cls, state: StructuredHost) -> int:
         """Unique GPU target storage bytes allocated for the active representation."""
         active = cls._active_meta_representation(state)
         if isinstance(active, QuantizedWeight):
@@ -704,9 +1185,9 @@ class PiperQuantizedAdapter(StructuredTensorAdapter[_PiperQuantizedMeta]):
         return active.numel() * active.element_size()
 
     @classmethod
-    def alloc_gpu(  # pyright: ignore[reportIncompatibleMethodOverride]
+    def alloc_gpu(
         cls,
-        state: StructuredHost[_PiperQuantizedMeta],
+        state: StructuredHost,
         device: torch.device,
     ) -> StructuredGpu | torch.Tensor:
         if _is_transcoded(state.meta):
@@ -716,31 +1197,68 @@ class PiperQuantizedAdapter(StructuredTensorAdapter[_PiperQuantizedMeta]):
                 return target
             tensors, _ = cast(QuantizedWeight, target).as_storage()
             return StructuredGpu(storage=tuple(tensors.values()), target=target)
-        gpu = super().alloc_gpu(state, device)
-        target = cls._reconstruct(gpu.storage, state.meta)
-        return StructuredGpu(storage=gpu.storage, target=target)
+        if state.target_shapes is not None:
+            slot_shapes = _resolve_target_shapes(state.storage, state.target_shapes)
+            storage = tuple(
+                torch.empty(shape, dtype=s.dtype, device=device)
+                if s is not None and shape is not None
+                else None
+                for s, shape in zip(state.storage, slot_shapes, strict=True)
+            )
+        else:
+            storage = tuple(
+                None
+                if s is None
+                else (
+                    empty_like_strided(s, device)
+                    if isinstance(s, torch.Tensor)
+                    else torch.empty(s.shape, dtype=s.dtype, device=device)
+                )
+                for s in state.storage
+            )
+        target = cls._reconstruct(storage, state.meta)
+        return StructuredGpu(storage=storage, target=target)
 
     @classmethod
     def gpu_param(
         cls,
-        host: StructuredHost[_PiperQuantizedMeta],
+        host: StructuredHost,
         gpu_state: StructuredGpu | torch.Tensor,
     ) -> nn.Parameter:
         if isinstance(gpu_state, torch.Tensor):
             return nn.Parameter(gpu_state, requires_grad=False)
-        return super().gpu_param(host, gpu_state)
+        if gpu_state.target is not None:
+            return nn.Parameter(gpu_state.target, requires_grad=False)
+        return nn.Parameter(
+            cls._reconstruct(gpu_state.storage, host.meta),
+            requires_grad=False,
+        )
 
     @classmethod
     def copy_to_gpu(
         cls,
-        src: StructuredHost[_PiperQuantizedMeta],
+        src: StructuredHost,
         dst: StructuredGpu | torch.Tensor,
         *,
         non_blocking: bool = False,
     ) -> None:
         if not _is_transcoded(src.meta):
             assert isinstance(dst, StructuredGpu)
-            super().copy_to_gpu(src, dst, non_blocking=non_blocking)
+            dst_storage = dst.storage
+            if src.target_shapes is not None:
+                # View the contiguous GPU buffer to the host slice's tile shape so
+                # ``s`` stays unwrapped for ``PinManager._leased_views[id(s)]``.
+                dst_storage = tuple(
+                    d
+                    if s is None or d is None or tuple(d.shape) == tuple(s.shape)
+                    else d.view(s.shape)
+                    for s, d in zip(src.storage, dst.storage, strict=True)
+                )
+            for s, d in zip(src.storage, dst_storage, strict=True):
+                if s is None:
+                    continue
+                assert d is not None
+                transfer_(d, s, non_blocking=non_blocking)
             return
 
         target_tensor = dst if isinstance(dst, torch.Tensor) else dst.target
@@ -785,7 +1303,20 @@ class PiperQuantizedAdapter(StructuredTensorAdapter[_PiperQuantizedMeta]):
         staged_source.transcode_into(target_tensor)
 
     @classmethod
-    def validate_cpu_activation(cls, state: StructuredHost[_PiperQuantizedMeta]) -> None:
+    def compute_dtype(cls, t: torch.Tensor) -> torch.dtype:
+        return cls._active_probe_for_tensor(cls._require(t)).dtype
+
+    @classmethod
+    def cache_bytes(cls, state: StructuredHost) -> int:
+        return sum(s.nbytes for s in state.storage if s is not None)
+
+    @classmethod
+    def logical_shape(cls, t: torch.Tensor) -> tuple[int, ...]:
+        """Dense shape carried directly by every ``QuantizedWeight``."""
+        return tuple(cls._require(t).shape)
+
+    @classmethod
+    def validate_cpu_activation(cls, state: StructuredHost) -> None:
         """Reject CPU activation for transcoded weights before shell mutation."""
         if _is_transcoded(state.meta):
             raise ValueError(
@@ -797,10 +1328,9 @@ class PiperQuantizedAdapter(StructuredTensorAdapter[_PiperQuantizedMeta]):
     def validate_permanent_update(cls, target: object = None) -> None:
         """Reject permanent additive/scaled merges on transcoded weights."""
         if isinstance(target, StructuredHost):
-            meta = cast(_PiperQuantizedMeta, target.meta)
-            if _is_transcoded(meta):
+            if _is_transcoded(target.meta):
                 raise ValueError(
-                    f"Permanent updates to transcoded {meta.wrapper_type.__name__} parameters "
+                    f"Permanent updates to transcoded {target.meta.wrapper_type.__name__} parameters "
                     "are unsupported; use activation-time adapter merge instead."
                 )
             return
@@ -812,13 +1342,14 @@ class PiperQuantizedAdapter(StructuredTensorAdapter[_PiperQuantizedMeta]):
                     "are unsupported; use activation-time adapter merge instead."
                 )
 
-    @staticmethod
+    @classmethod
     def _validate_update_capability(
+        cls,
         t: torch.Tensor,
         *,
         kind: Literal["addmm", "add"],
     ) -> QuantizedWeight:
-        weight = PiperQuantizedAdapter._require(t)
+        weight = cls._require(t)
         caps = weight_capabilities(weight)
         supported = caps.addmm_update if kind == "addmm" else caps.add_update
         if not supported:
@@ -887,11 +1418,11 @@ class PiperQuantizedAdapter(StructuredTensorAdapter[_PiperQuantizedMeta]):
     @classmethod
     def project_shard(
         cls,
-        state: StructuredHost[_PiperQuantizedMeta],
+        state: StructuredHost,
         *,
         offsets: tuple[int, ...],
         local_shape: tuple[int, ...],
-    ) -> tuple[StructuredHost[_PiperQuantizedMeta], tuple[object, ...]]:
+    ) -> tuple[StructuredHost, tuple[object, ...]]:
         """Project a host shard across supported ``QuantizedWeight`` subclasses."""
         storage_map = dict(zip(state.meta.storage_names, state.storage, strict=True))
         meta_map = dict(state.meta.metadata)
@@ -947,7 +1478,7 @@ class PiperQuantizedAdapter(StructuredTensorAdapter[_PiperQuantizedMeta]):
             target_shapes=None if canonical_host else resolved_shapes,
         )
         source_probe = cls._source_meta_representation(projected_host)
-        cls._validate_layout(source_probe)
+        cls._validate_and_unpack(source_probe)
         if tuple(source_probe.shape) != local_shape:
             raise ValueError(
                 f"{cls.__name__} projected logical shape {tuple(source_probe.shape)} "

@@ -38,8 +38,11 @@ from piper_offload import (
 from piper_offload._dtensor import DTENSOR_AVAILABLE
 from piper_offload.dtensor_adapter import _local_shape_and_offsets
 from piper_offload.host_param import HostParam
-from piper_offload.piper_quantized_adapter import PiperQuantizedAdapter, _PiperQuantizedMeta
-from piper_offload.structured_adapter import StructuredHost
+from piper_offload.piper_quantized_adapter import (
+    PiperQuantizedAdapter,
+    StructuredHost,
+    _PiperQuantizedMeta,
+)
 from piper_offload.tensor_adapter_registry import select_adapter
 from tests.conftest import activated_model, offloaded_units, resident_instance
 
@@ -195,7 +198,7 @@ def _with_meta(meta: _PiperQuantizedMeta, **updates: Any) -> _PiperQuantizedMeta
     return replace(meta, metadata=tuple(sorted(meta_map.items())))
 
 
-def _reconstruct_cpu(state: StructuredHost[_PiperQuantizedMeta]) -> torch.Tensor:
+def _reconstruct_cpu(state: StructuredHost) -> torch.Tensor:
     targets = state.target_shapes
     slots = tuple(
         None
@@ -235,7 +238,7 @@ def _make_meta_shard_dtensor(
 
 
 def _assert_trellis_shard_projection_parity(
-    state: StructuredHost[_PiperQuantizedMeta],
+    state: StructuredHost,
     ref: torch.Tensor,
     x_full: torch.Tensor,
     *,
@@ -243,7 +246,7 @@ def _assert_trellis_shard_projection_parity(
     local_shape: tuple[int, int],
     expect_active: bool,
     expected_ptrs: tuple[int, ...] | None,
-) -> StructuredHost[_PiperQuantizedMeta]:
+) -> StructuredHost:
     proj, sig = PiperQuantizedAdapter.project_shard(state, offsets=offsets, local_shape=local_shape)
     if expected_ptrs is not None:
         proj_ptrs = tuple(

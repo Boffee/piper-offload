@@ -189,29 +189,33 @@ owns validation, admission, accounting, and release. For locking and selection
 rules, see the policy protocol and its built-in `LRUEvictionPolicy`
 implementation in [resource_cache.py](../src/piper_offload/resource_cache.py).
 
-## Extending tensor formats
+## Adding a quantized weight format
 
-1. Implement the stateless [TensorAdapter](../src/piper_offload/tensor_adapters.py)
-   protocol. Its methods cover capture, physical storage, device copy, wrapper
-   reconstruction, byte accounting, compute dtype, identity, and block layout.
-   Route every physical host-to-device copy through `transfer_()` so the transfer
-   uses the storage the pin manager prepared. See [custom transfers](memory.md#custom-transfers).
-2. Implement the capabilities the format supports. Bind-target relaxation
-   (`BindTargetTensorAdapter`), decoded GPU target sizing
-   (`GpuTargetBytesTensorAdapter`, required when active GPU target allocation
-   bytes differ from resting host `cache_bytes` so `vram_budget_bytes` stays
-   accurate), caller-managed arena binding (`ArenaBindableTensorAdapter` via
-   `BufferSpec` and `GpuAllocator`), zero-copy stacked-axis slicing
-   (`SliceableTensorAdapter`), and merge are separate protocols.
-   For factorized or dense merge, the merge and preflight
-   docstrings specify rounding, coefficients, broadcasting, locality, and
-   storage preservation. See the [caller contract](adapters.md#broadcast-additive-updates)
-   for how updates compose.
-3. For a built-in format, add the adapter class to `_BUILTIN_ADAPTERS` in the
-   [registry](../src/piper_offload/tensor_adapter_registry.py). Add the format
-   to the shared tests for its capabilities and update the [format matrix](formats.md).
-   For an external format, call `register_adapter()` with the adapter class at
-   application startup, before constructing host resources.
+Piper Offload dispatches statically over a closed set of built-in
+[TensorAdapter](../src/piper_offload/tensor_adapters.py) subclasses in
+[tensor_adapter_registry.py](../src/piper_offload/tensor_adapter_registry.py):
+plain `torch.Tensor` (`RegularAdapter`), `piper_kernels.weights.QuantizedWeight`
+(`PiperQuantizedAdapter` in
+[piper_quantized_adapter.py](../src/piper_offload/piper_quantized_adapter.py)),
+and `DTensor` (`DTensorAdapter` in
+[dtensor_adapter.py](../src/piper_offload/dtensor_adapter.py)).
+
+1. Implement a `piper_kernels.weights.QuantizedWeight` subclass in Piper Kernels
+   with `as_storage()` / `from_storage(tensors, metadata)`, `capabilities`,
+   `row_slice_plan()` (for contiguous row slicing and `Shard(0)` projection),
+   `cpu_validated_slots` / `validate_cpu_slots()` (when untrusted host metadata
+   must be validated before GPU launch), and optional `default_active_type` /
+   `empty_active()` / `transcode_into()` (for activation-time GPU transcoding).
+   `PiperQuantizedAdapter` handles movement, bind checks, VRAM pool sizing,
+   merge capability dispatch, and `QuantizedEntry` ingestion automatically,
+   routing all host-to-device copies through `transfer_()` (see
+   [custom transfers](memory.md#custom-transfers)).
+2. If the format needs custom column-sharded (`Shard(1)`) or swizzled DTensor
+   projection beyond `row_slice_plan()`, extend
+   `PiperQuantizedAdapter.project_shard()` in
+   [piper_quantized_adapter.py](../src/piper_offload/piper_quantized_adapter.py).
+3. Add the format to the shared tests for its declared capabilities and update
+   the [format matrix](formats.md).
 
 For experimental DTensor execution, see [formats](formats.md#dtensor-and-custom-formats)
 and the module contracts linked there.

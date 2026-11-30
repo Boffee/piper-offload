@@ -560,7 +560,7 @@ def _assert_nvfp4_and_convrot_rejections(piper_nv: Any, cr_mod: Any) -> None:
     from dataclasses import replace
 
     from piper_offload.piper_quantized_adapter import PiperQuantizedAdapter, _PiperQuantizedMeta
-    from piper_offload.structured_adapter import StructuredHost
+    from piper_offload.piper_quantized_adapter import StructuredHost
 
     def _with_meta(meta: _PiperQuantizedMeta, **updates: Any) -> _PiperQuantizedMeta:
         meta_dict = dict(meta.metadata)
@@ -652,7 +652,7 @@ def _assert_nvfp4_and_convrot_rejections(piper_nv: Any, cr_mod: Any) -> None:
             offsets=(0, 0, 0),
             local_shape=(1, 128, 128),
         )
-    from piper_offload.structured_adapter import _resolve_target_shapes
+    from piper_offload.piper_quantized_adapter import _resolve_target_shapes
 
     with pytest.raises(ValueError, match="negative dimensions"):
         _resolve_target_shapes(nv_swiz.storage, ((-256, -64), None))

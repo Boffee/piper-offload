@@ -838,7 +838,7 @@ class TestReviewRegressions:
         b1.weight = nn.Parameter(raw_sub, requires_grad=False)
         unreg.blocks = nn.ModuleList([b0, b1])
         snap_unreg = _snapshot_tensors(unreg)
-        with pytest.raises(NotImplementedError, match="register_adapter"):
+        with pytest.raises(NotImplementedError, match="Unsupported tensor type"):
             ModelOffloader.from_module(unreg, cfg)
         _assert_unmutated(unreg, snap_unreg)
         assert not unreg.blocks[0].weight.is_contiguous()

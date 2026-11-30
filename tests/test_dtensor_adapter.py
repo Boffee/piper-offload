@@ -28,13 +28,7 @@ from piper_offload._dtensor import local_shard
 from piper_offload.dtensor_adapter import DTensorAdapter
 from piper_offload.host_module import HostModuleStore
 from piper_offload.host_param import HostParam
-from piper_offload.tensor_adapters import (
-    DenseMergeTensorAdapter,
-    DenseMergeValidationTensorAdapter,
-    LoRAMergeTensorAdapter,
-    MergeLocalityTensorAdapter,
-    RegularAdapter,
-)
+from piper_offload.tensor_adapters import RegularAdapter
 from piper_offload.tensor_adapter_registry import (
     param_representation,
     select_adapter,
@@ -108,7 +102,6 @@ class TestDTensorAdapter:
         # A plain local shard is moved by the registry's RegularAdapter — the
         # DTensorAdapter only adds the distributed wrapper on top.
         assert isinstance(host_param.host_state.inner, RegularAdapter)
-        assert isinstance(host_param.host_state.inner, LoRAMergeTensorAdapter)
 
     def test_storage_enumeration_reads_local_backing_without_rebuilding_dtensor(
         self,
@@ -512,11 +505,12 @@ class TestDTensorAdapter:
         tp_mesh: Any,
     ) -> None:
         # Frozen-inference scope: shard-local additive merge is available.
-        adapter = select_adapter(_dtensor_weight(tp_mesh)[0])
-        assert isinstance(adapter, LoRAMergeTensorAdapter)
-        assert isinstance(adapter, DenseMergeTensorAdapter)
-        assert isinstance(adapter, DenseMergeValidationTensorAdapter)
-        assert isinstance(adapter, MergeLocalityTensorAdapter)
+        dt = _dtensor_weight(tp_mesh)[0]
+        adapter = select_adapter(dt)
+        assert isinstance(adapter, DTensorAdapter)
+        adapter.validate_lora_merge(dt)
+        adapter.validate_dense_merge(dt)
+        assert adapter.merge_local_shape_and_offsets(dt) is not None
 
     @pytest.mark.parametrize("with_delta", [False, True])
     def test_parameter_value_preserves_dtensor_and_scales_local_shard(

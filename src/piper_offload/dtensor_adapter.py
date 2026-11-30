@@ -30,7 +30,7 @@ meshes can also be projected from a full plain host parameter or a supported
 non-``nn.Parameter``-subclass quantized host parameter (such as Piper
 ``PiperNVFP4Tensor``, or 2-D Piper ``ConvRotInt8Tensor`` /
 ``ConvRotNVFP4Tensor`` / ``ConvRotTrellisTensor`` via
-:class:`~piper_offload.tensor_adapters.ShardProjectionTensorAdapter`). The
+:meth:`~piper_offload.tensor_adapters.TensorAdapter.project_shard`). The
 target DTensor supplies only its distributed layout and may use a meta local
 tensor; host storage remains a zero-copy view or alias of the original host
 allocation (including mmap-backed checkpoint storage and narrowed handle-free
@@ -84,27 +84,9 @@ from ._dtensor import (
 )
 from .file_tensor import FileTensor
 from .pin_manager import HostSource
+from .piper_quantized_adapter import PiperQuantizedAdapter, _ProjectedStructuredShard
 from .seeding import derive_seed
-from .structured_adapter import _ProjectedStructuredShard
-from .tensor_adapters import (
-    CpuActivationValidationTensorAdapter,
-    DenseMergeTensorAdapter,
-    DenseMergeValidationTensorAdapter,
-    LogicalShapeTensorAdapter,
-    LoRAMergeTensorAdapter,
-    LoRAMergeValidationTensorAdapter,
-    MaterializeCpuTensorAdapter,
-    PermanentUpdateValidationTensorAdapter,
-    ShardProjectionTensorAdapter,
-    TensorAdapter,
-    ValidationRepresentationTensorAdapter,
-    accepts_bind_target,
-    adapter_name,
-    clone_host_state,
-)
-from .tensor_adapters import (
-    gpu_target_bytes as _gpu_target_bytes,
-)
+from .tensor_adapters import TensorAdapter
 
 
 def _mesh_target_key(mesh: Any) -> tuple[object, ...]:  # noqa: ANN401
@@ -223,32 +205,15 @@ def _local_shape_and_offsets(
     return tuple(local_shape), tuple(offsets)
 
 
-def _logical_shape(
-    tensor: torch.Tensor,
-    adapter: TensorAdapter[Any, Any],
-) -> tuple[int, ...]:
-    if isinstance(adapter, LogicalShapeTensorAdapter):
-        return adapter.logical_shape(tensor)
-    return tuple(tensor.shape)
-
-
 @dataclass(slots=True, frozen=True)
-class _DTensorLayoutContext[InnerT]:
-    """Validated global-to-local layout independent of merge capability."""
+class _DTensorLayoutContext:
+    """Validated global-to-local layout."""
 
     global_shape: tuple[int, ...]
     local_shape: tuple[int, ...]
     offsets: tuple[int, ...]
     local: torch.Tensor
-    inner: InnerT
-
-
-type _DTensorLoRAMergeContext = _DTensorLayoutContext[
-    LoRAMergeTensorAdapter[Any, Any]
-]
-type _DTensorDenseMergeContext = _DTensorLayoutContext[
-    DenseMergeTensorAdapter[Any, Any]
-]
+    inner: TensorAdapter[Any, Any]
 
 
 def _localize_rounding_seed(
@@ -261,9 +226,7 @@ def _localize_rounding_seed(
     return derive_seed(seed, *offsets)
 
 
-def _layout_context(
-    target: torch.Tensor,
-) -> _DTensorLayoutContext[TensorAdapter[Any, Any]]:
+def _layout_context(target: torch.Tensor) -> _DTensorLayoutContext:
     """Validate a DTensor's global-to-local contiguous shard layout."""
     dt = require_dtensor(target)
     global_shape = tuple(dt.shape)
@@ -279,7 +242,7 @@ def _layout_context(
 
     local = local_shard(dt)
     inner = _select(local)
-    actual_local_shape = _logical_shape(local, inner)
+    actual_local_shape = inner.logical_shape(local)
     if actual_local_shape != local_shape:
         raise ValueError(
             "DTensor merge computed a local shard shape that does not "
@@ -297,7 +260,7 @@ def _layout_context(
     )
 
 
-def _merge_context(target: torch.Tensor) -> _DTensorLoRAMergeContext:
+def _merge_context(target: torch.Tensor) -> _DTensorLayoutContext:
     """Validate a DTensor LoRA merge target before any weight mutation."""
     context = _layout_context(target)
     if len(context.global_shape) != 2:
@@ -305,30 +268,11 @@ def _merge_context(target: torch.Tensor) -> _DTensorLoRAMergeContext:
             "DTensor LoRA merge requires a rank-two weight, got global shape "
             f"{context.global_shape}."
         )
-    if not isinstance(context.inner, LoRAMergeTensorAdapter):
-        raise ValueError(
-            f"DTensor local shard adapter {adapter_name(context.inner)} does not support "
-            "LoRA merge."
-        )
-
-    return cast(_DTensorLoRAMergeContext, context)
-
-
-def _dense_merge_context(
-    target: torch.Tensor,
-) -> _DTensorDenseMergeContext:
-    """Validate dense-merge support on this rank's local shard."""
-    context = _layout_context(target)
-    if not isinstance(context.inner, DenseMergeTensorAdapter):
-        raise ValueError(
-            f"DTensor local shard adapter {adapter_name(context.inner)} does "
-            "not support dense parameter merge."
-        )
-    return cast(_DTensorDenseMergeContext, context)
+    return context
 
 
 def _local_dense_update(
-    context: _DTensorLayoutContext[Any],
+    context: _DTensorLayoutContext,
     update: torch.Tensor,
 ) -> torch.Tensor:
     """Accept a global or already-local dense update for this rank."""
@@ -350,7 +294,7 @@ def _local_dense_update(
 
 
 def _local_lora_factors(
-    context: _DTensorLoRAMergeContext,
+    context: _DTensorLayoutContext,
     b: torch.Tensor,
     a: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -414,15 +358,6 @@ def _source_tensor_data(
     return source_cpu.data
 
 
-def _inner_validation_representation(
-    inner_adapter: TensorAdapter[Any, Any],
-    inner_state: object,
-) -> torch.Tensor:
-    if isinstance(inner_adapter, ValidationRepresentationTensorAdapter):
-        return inner_adapter.validation_representation(inner_state)
-    return inner_adapter.cpu_param(inner_state).data
-
-
 def _validate_dtensor_wrapping(
     local: torch.Tensor,
     cpu_mesh: Any,  # noqa: ANN401
@@ -476,17 +411,16 @@ def _project_replicated_host(
     if resolved_shape != tuple(dt.shape):
         raise ValueError("DTensor projection source and target shapes must match.")
     target_local = local_shard(dt)
-    active_source = _inner_validation_representation(source_adapter, source_state)
+    active_source = source_adapter.validation_representation(source_state)
     inner_layout_signature = (
         _select(active_source).layout_signature(active_source)
         if source_layout_signature is None
         else source_layout_signature
     )
-    if not accepts_bind_target(
-        source_adapter,
+    if not source_adapter.accepts_bind_target(
         source_state,
-        inner_layout_signature,
         target_local,
+        layout_signature=inner_layout_signature,
     ):
         raise ValueError(
             "DTensor projection local target does not match the replicated source layout."
@@ -527,10 +461,6 @@ def _project_sharded_host(
     rank0_offsets: tuple[int, ...] | None = None,
 ) -> _DTensorHost:
     """Project a zero-copy view of a host parameter onto a sharded DTensor."""
-    if not isinstance(source_adapter, ShardProjectionTensorAdapter):
-        raise NotImplementedError(
-            f"DTensor shard projection is unsupported for {adapter_name(source_adapter)}."
-        )
     source_data = _source_tensor_data(
         source_adapter,
         source_state,
@@ -559,17 +489,16 @@ def _project_sharded_host(
         local_shape=local_shape,
     )
     target_local = local_shard(dt)
-    if not accepts_bind_target(
-        source_adapter,
+    if not source_adapter.accepts_bind_target(
         inner_state,
-        inner_layout_signature,
         target_local,
+        layout_signature=inner_layout_signature,
     ):
         raise ValueError(
             "DTensor projection local target does not match the projected shard layout."
         )
     cpu_mesh = cpu_mesh_for(dt.device_mesh)
-    active_source = _inner_validation_representation(source_adapter, source_state)
+    active_source = source_adapter.validation_representation(source_state)
     stride = active_source.stride()
     local_cpu = source_adapter.cpu_param(inner_state).data
     _validate_dtensor_wrapping(
@@ -579,7 +508,7 @@ def _project_sharded_host(
         dt.shape,
         stride,
         mode="Shard",
-        active_probe=_inner_validation_representation(source_adapter, inner_state),
+        active_probe=source_adapter.validation_representation(inner_state),
     )
     return _DTensorHost(
         inner=source_adapter,
@@ -593,15 +522,15 @@ def _project_sharded_host(
     )
 
 
-class DTensorAdapter:
+class DTensorAdapter(TensorAdapter[_DTensorHost, _DTensorGpu]):
     """Movement and shard-local additive merges for tensor-parallel weights."""
 
-    @staticmethod
-    def matches(t: torch.Tensor) -> bool:
+    @classmethod
+    def matches(cls, t: torch.Tensor) -> bool:
         return is_dtensor(t)
 
-    @staticmethod
-    def tensor_id(t: torch.Tensor) -> tuple:
+    @classmethod
+    def tensor_id(cls, t: torch.Tensor) -> tuple[object, ...]:
         # Include the GLOBAL shape/stride (matching layout_signature): two
         # DTensors can alias the same local shard yet carry different global
         # views, and tied-weight dedup reuses the first param's host state —
@@ -618,8 +547,8 @@ class DTensorAdapter:
             placements_key(dt.placements),
         )
 
-    @staticmethod
-    def layout_signature(t: torch.Tensor) -> tuple:
+    @classmethod
+    def layout_signature(cls, t: torch.Tensor) -> tuple[object, ...]:
         # Include the GLOBAL shape/stride: gpu_param replays them, and for
         # uneven shards the local shard layout alone doesn't pin them (two
         # different global shapes can share a local shape on a rank), so a
@@ -629,7 +558,7 @@ class DTensorAdapter:
         local = local_shard(dt)
         inner = _select(local)
         inner_type = (
-            local._adapter_cls
+            PiperQuantizedAdapter
             if isinstance(local, _ProjectedStructuredShard)
             else type(inner)
         )
@@ -643,7 +572,7 @@ class DTensorAdapter:
         )
 
     @staticmethod
-    def layout_signature_from_host(state: _DTensorHost) -> tuple:
+    def layout_signature_from_host(state: _DTensorHost) -> tuple[object, ...]:
         """Rebuild the target layout signature from captured or projected host state."""
         return (
             type(state.inner),
@@ -654,8 +583,8 @@ class DTensorAdapter:
             placements_key(state.placements),
         )
 
-    @staticmethod
-    def capture_host(t: torch.Tensor) -> _DTensorHost:
+    @classmethod
+    def capture_host(cls, t: torch.Tensor) -> _DTensorHost:
         dt = require_dtensor(t)
         local = local_shard(dt)
         if issubclass(type(local), nn.Parameter):
@@ -680,8 +609,9 @@ class DTensorAdapter:
             stride=dt.stride(),
         )
 
-    @staticmethod
+    @classmethod
     def accepts_bind_target(
+        cls,
         state: _DTensorHost,
         target: torch.Tensor,
         *,
@@ -699,11 +629,10 @@ class DTensorAdapter:
             or placements_key(dt.placements) != placements_key(state.placements)
         ):
             return False
-        return accepts_bind_target(
-            state.inner,
+        return state.inner.accepts_bind_target(
             state.inner_state,
-            state.inner_layout_signature,
             local_shard(dt),
+            layout_signature=state.inner_layout_signature,
         )
 
     @staticmethod
@@ -761,12 +690,12 @@ class DTensorAdapter:
             rank0_offsets=rank0_offsets,
         )
 
-    @staticmethod
-    def storage_tensors(state: _DTensorHost) -> tuple[HostSource, ...]:
+    @classmethod
+    def storage_tensors(cls, state: _DTensorHost) -> tuple[HostSource, ...]:
         return state.inner.storage_tensors(state.inner_state)
 
-    @staticmethod
-    def cpu_param(state: _DTensorHost) -> nn.Parameter:
+    @classmethod
+    def cpu_param(cls, state: _DTensorHost) -> nn.Parameter:
         # The resting weight stays a DTensor (so its adapter/layout matches the
         # store and a deactivated block is still a DTensor), using the cached
         # CPU mesh captured at construction so deactivation neither allocates
@@ -783,11 +712,11 @@ class DTensorAdapter:
             )
             return nn.Parameter(dt, requires_grad=False)
 
-    @staticmethod
-    def validation_representation(state: _DTensorHost) -> torch.Tensor:
+    @classmethod
+    def validation_representation(cls, state: _DTensorHost) -> torch.Tensor:
         """Return a CPU or ``meta`` DTensor representation for merge validation."""
         with torch.inference_mode(False):
-            local = _inner_validation_representation(state.inner, state.inner_state)
+            local = state.inner.validation_representation(state.inner_state)
             return rebuild_dtensor(
                 local,
                 state.cpu_mesh,
@@ -796,29 +725,19 @@ class DTensorAdapter:
                 state.stride,
             )
 
-    @staticmethod
+    @classmethod
     def materialize_cpu_param(
+        cls,
         state: _DTensorHost,
         *,
         clone: bool = False,
     ) -> nn.Parameter:
         """Materialize the local shard on CPU and replay the ``DTensor`` wrapper."""
         with torch.inference_mode(False):
-            if isinstance(state.inner, MaterializeCpuTensorAdapter):
-                local_param = state.inner.materialize_cpu_param(
-                    state.inner_state,
-                    clone=clone,
-                )
-            elif clone:
-                local_cpu = state.inner.cpu_param(state.inner_state)
-                cloned_inner = clone_host_state(
-                    state.inner,
-                    local_cpu.data,
-                    state.inner_state,
-                )
-                local_param = state.inner.cpu_param(cloned_inner)
-            else:
-                local_param = state.inner.cpu_param(state.inner_state)
+            local_param = state.inner.materialize_cpu_param(
+                state.inner_state,
+                clone=clone,
+            )
             dt = rebuild_dtensor(
                 local_param.data,
                 state.cpu_mesh,
@@ -828,12 +747,13 @@ class DTensorAdapter:
             )
             return nn.Parameter(dt, requires_grad=False)
 
-    @staticmethod
-    def alloc_gpu(state: _DTensorHost, device: torch.device) -> _DTensorGpu:
+    @classmethod
+    def alloc_gpu(cls, state: _DTensorHost, device: torch.device) -> _DTensorGpu:
         return _DTensorGpu(inner_gpu=state.inner.alloc_gpu(state.inner_state, device))
 
-    @staticmethod
+    @classmethod
     def gpu_param(
+        cls,
         host: _DTensorHost,
         gpu_state: _DTensorGpu,
     ) -> nn.Parameter:
@@ -846,26 +766,34 @@ class DTensorAdapter:
             dt = rebuild_dtensor(local, host.mesh, host.placements, host.shape, host.stride)
             return nn.Parameter(dt, requires_grad=False)
 
-    @staticmethod
-    def copy_to_gpu(src: _DTensorHost, dst: _DTensorGpu, *, non_blocking: bool = False) -> None:
+    @classmethod
+    def copy_to_gpu(
+        cls,
+        src: _DTensorHost,
+        dst: _DTensorGpu,
+        *,
+        non_blocking: bool = False,
+    ) -> None:
         # Pure local-shard DMA; never a collective.
         src.inner.copy_to_gpu(src.inner_state, dst.inner_gpu, non_blocking=non_blocking)
 
-    @staticmethod
-    def logical_shape(t: torch.Tensor) -> tuple[int, ...]:
+    @classmethod
+    def logical_shape(cls, t: torch.Tensor) -> tuple[int, ...]:
         """Return the DTensor's global logical shape."""
         return tuple(require_dtensor(t).shape)
 
-    @staticmethod
+    @classmethod
     def merge_local_shape_and_offsets(
+        cls,
         target: torch.Tensor,
     ) -> tuple[tuple[int, ...], tuple[int, ...]]:
         """Return this rank's local merge shape and global offsets."""
         context = _layout_context(target)
         return context.local_shape, context.offsets
 
-    @staticmethod
+    @classmethod
     def merge_rank0_local_shape_and_offsets(
+        cls,
         target: torch.Tensor,
     ) -> tuple[tuple[int, ...], tuple[int, ...]]:
         """Return rank-0's worst-case local merge shape and offsets for uniform validation."""
@@ -878,42 +806,43 @@ class DTensorAdapter:
             tuple(dt.placements),
         )
 
-    @staticmethod
+    @classmethod
     def validate_lora_merge(
+        cls,
         target: torch.Tensor,
         *,
         rounding_seed: int | None = None,
     ) -> None:
         """Validate both DTensor placement and inner shard merge operation."""
         context = _merge_context(target)
-        if isinstance(context.inner, LoRAMergeValidationTensorAdapter):
-            context.inner.validate_lora_merge(
-                context.local,
-                rounding_seed=_localize_rounding_seed(
-                    rounding_seed,
-                    context.offsets,
-                ),
-            )
+        context.inner.validate_lora_merge(
+            context.local,
+            rounding_seed=_localize_rounding_seed(
+                rounding_seed,
+                context.offsets,
+            ),
+        )
 
-    @staticmethod
+    @classmethod
     def validate_dense_merge(
+        cls,
         target: torch.Tensor,
         *,
         rounding_seed: int | None = None,
     ) -> None:
         """Validate placement and the local shard's dense merge operation."""
-        context = _dense_merge_context(target)
-        if isinstance(context.inner, DenseMergeValidationTensorAdapter):
-            context.inner.validate_dense_merge(
-                context.local,
-                rounding_seed=_localize_rounding_seed(
-                    rounding_seed,
-                    context.offsets,
-                ),
-            )
+        context = _layout_context(target)
+        context.inner.validate_dense_merge(
+            context.local,
+            rounding_seed=_localize_rounding_seed(
+                rounding_seed,
+                context.offsets,
+            ),
+        )
 
-    @staticmethod
+    @classmethod
     def merge_lora_(
+        cls,
         target: torch.Tensor,
         b: torch.Tensor,
         a: torch.Tensor,
@@ -944,8 +873,9 @@ class DTensorAdapter:
             ),
         )
 
-    @staticmethod
+    @classmethod
     def merge_dense_(
+        cls,
         target: torch.Tensor,
         update: torch.Tensor,
         alpha: float,
@@ -954,7 +884,7 @@ class DTensorAdapter:
         rounding_seed: int | None = None,
     ) -> None:
         """Merge a global or local full-rank update into this rank's shard."""
-        context = _dense_merge_context(target)
+        context = _layout_context(target)
         context.inner.merge_dense_(
             context.local,
             _local_dense_update(context, update),
@@ -966,36 +896,32 @@ class DTensorAdapter:
             ),
         )
 
-    @staticmethod
-    def compute_dtype(t: torch.Tensor) -> torch.dtype:
+    @classmethod
+    def compute_dtype(cls, t: torch.Tensor) -> torch.dtype:
         # HostParam.compute_dtype and callers inspecting active parameters may
         # pass a DTensor (on CPU or CUDA) or an already unwrapped local shard.
         local = local_shard(t)
         return _select(local).compute_dtype(local)
 
-    @staticmethod
-    def cache_bytes(state: _DTensorHost) -> int:
+    @classmethod
+    def cache_bytes(cls, state: _DTensorHost) -> int:
         # Local shard bytes only — the DTensor's global numel would
         # over-account host memory by the world size.
         return state.inner.cache_bytes(state.inner_state)
 
-    @staticmethod
-    def validate_cpu_activation(state: _DTensorHost) -> None:
-        if isinstance(state.inner, CpuActivationValidationTensorAdapter):
-            state.inner.validate_cpu_activation(state.inner_state)
+    @classmethod
+    def validate_cpu_activation(cls, state: _DTensorHost) -> None:
+        state.inner.validate_cpu_activation(state.inner_state)
 
-    @staticmethod
-    def validate_permanent_update(target: object = None) -> None:
+    @classmethod
+    def validate_permanent_update(cls, target: object = None) -> None:
         if isinstance(target, _DTensorHost):
-            if isinstance(target.inner, PermanentUpdateValidationTensorAdapter):
-                target.inner.validate_permanent_update(target.inner_state)
+            target.inner.validate_permanent_update(target.inner_state)
             return
         if isinstance(target, torch.Tensor) and is_dtensor(target):
             local = local_shard(target)
-            inner = _select(local)
-            if isinstance(inner, PermanentUpdateValidationTensorAdapter):
-                inner.validate_permanent_update(local)
+            _select(local).validate_permanent_update(local)
 
-    @staticmethod
-    def gpu_target_bytes(state: _DTensorHost) -> int:
-        return _gpu_target_bytes(state.inner, state.inner_state)
+    @classmethod
+    def gpu_target_bytes(cls, state: _DTensorHost) -> int:
+        return state.inner.gpu_target_bytes(state.inner_state)

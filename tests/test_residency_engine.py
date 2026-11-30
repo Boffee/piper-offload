@@ -1508,8 +1508,11 @@ class TestResidencyEngineCuda:
     def test_auto_offload_paths_estimates_packed_bytes_for_gguf_trellis_and_projected_shard(
         self,
     ) -> None:
-        from piper_offload.piper_quantized_adapter import PiperQuantizedAdapter, _PiperQuantizedMeta
-        from piper_offload.structured_adapter import StructuredHost, _ProjectedStructuredShard
+        from piper_offload.piper_quantized_adapter import (
+            StructuredHost,
+            _PiperQuantizedMeta,
+            _ProjectedStructuredShard,
+        )
 
         # 1. GGUF Q4_0 (64, 64): packed = 2304 B (vs dense BF16 = 8192 B)
         gguf_param = nn.Parameter(
@@ -1538,7 +1541,6 @@ class TestResidencyEngineCuda:
         # 3. _ProjectedStructuredShard: int8 qdata (4096 B) + float32 scale (256 B) = 4352 B
         #    (vs logical meta BF16 = 8192 B).
         proj_shard = _ProjectedStructuredShard(
-            PiperQuantizedAdapter,
             StructuredHost(
                 storage=(
                     torch.empty((64, 64), dtype=torch.int8),
@@ -1658,8 +1660,6 @@ class TestResidencyEngineCuda:
             offloader.deactivate()
 
     def test_auto_offload_paths_tolerates_custom_subclass_and_sparse_buffer(self) -> None:
-        from piper_offload import register_adapter
-
         class CustomPacked(torch.Tensor):
             @staticmethod
             def __new__(cls, packed: torch.Tensor) -> CustomPacked:
@@ -1681,61 +1681,15 @@ class TestResidencyEngineCuda:
                     return cls(args[0]._packed)
                 return NotImplemented
 
-        class CustomAdapter:
-            @staticmethod
-            def matches(t: torch.Tensor) -> bool:
-                return isinstance(t, CustomPacked)
-
-            @staticmethod
-            def tensor_id(t: torch.Tensor) -> tuple[object, ...]:
-                return ("custom", cast(Any, t)._packed.untyped_storage().data_ptr())
-
-            @staticmethod
-            def layout_signature(t: torch.Tensor) -> tuple[object, ...]:
-                return (tuple(t.shape),)
-
-            @staticmethod
-            def capture_host(t: torch.Tensor) -> torch.Tensor:
-                return cast(Any, t)._packed
-
-            @staticmethod
-            def storage_tensors(state: torch.Tensor) -> tuple[torch.Tensor, ...]:
-                return (state,)
-
-            @staticmethod
-            def cpu_param(state: torch.Tensor) -> nn.Parameter:
-                return nn.Parameter(CustomPacked(state), requires_grad=False)
-
-            @staticmethod
-            def alloc_gpu(state: torch.Tensor, device: torch.device) -> torch.Tensor:
-                return torch.empty_like(state, device=device)
-
-            @staticmethod
-            def gpu_param(_h: torch.Tensor, gpu_state: torch.Tensor) -> nn.Parameter:
-                return nn.Parameter(gpu_state, requires_grad=False)
-
-            @staticmethod
-            def copy_to_gpu(src: torch.Tensor, dst: torch.Tensor, *, non_blocking: bool = False) -> None:
-                dst.copy_(src, non_blocking=non_blocking)
-
-            @staticmethod
-            def compute_dtype(_t: torch.Tensor) -> torch.dtype:
-                return torch.bfloat16
-
-            @staticmethod
-            def cache_bytes(state: torch.Tensor) -> int:
-                return state.nbytes
-
-        remove = register_adapter(cast(Any, CustomAdapter))
-        try:
-            m = nn.Module()
-            m.custom = nn.Module()
-            m.custom.w = nn.Parameter(CustomPacked(torch.zeros((32, 32), dtype=torch.uint8)), requires_grad=False)
-            sparse = torch.sparse_coo_tensor(torch.tensor([[0], [0]]), torch.tensor([1.0]), (4, 4))
-            m.custom.register_buffer("sp", sparse)
-            assert auto_offload_paths(m, min_unit_bytes=1) == ("custom",)
-        finally:
-            remove()
+        m = nn.Module()
+        m.custom = nn.Module()
+        m.custom.w = nn.Parameter(
+            CustomPacked(torch.zeros((32, 32), dtype=torch.uint8)),
+            requires_grad=False,
+        )
+        sparse = torch.sparse_coo_tensor(torch.tensor([[0], [0]]), torch.tensor([1.0]), (4, 4))
+        m.custom.register_buffer("sp", sparse)
+        assert auto_offload_paths(m, min_unit_bytes=1) == ("custom",)
 
     def test_heterogeneous_store_bind_and_atomic_compile_failure(
         self,

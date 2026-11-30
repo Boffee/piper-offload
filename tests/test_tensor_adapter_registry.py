@@ -1,4 +1,4 @@
-"""Tests for public external tensor-adapter registration."""
+"""Tests for static tensor-adapter dispatch and package import hygiene."""
 
 import subprocess
 import sys
@@ -6,14 +6,21 @@ from typing import cast
 
 import pytest
 import torch
+from piper_kernels.weights.convrot.int8 import ConvRotInt8Tensor
+from piper_kernels.weights.gguf import GgufTensor
 
-from piper_offload import (
-    TensorAdapter,
-    register_adapter,
-)
+import piper_offload
 from piper_offload.dtensor_adapter import DTensorAdapter
+from piper_offload.piper_quantized_adapter import (
+    PiperQuantizedAdapter,
+    StructuredHost,
+    _PiperQuantizedMeta,
+    _ProjectedStructuredShard,
+    _ProjectedStructuredShardAdapter,
+)
 from piper_offload.tensor_adapter_registry import select_adapter, tensor_id
 from piper_offload.tensor_adapters import RegularAdapter
+from tests._gguf_helpers import packed_q4_0
 
 
 def test_package_import_does_not_require_triton() -> None:
@@ -80,141 +87,55 @@ def _external_tensor() -> _ExternalTensor:
     )
 
 
-class _ExternalAdapter(RegularAdapter):
-    @staticmethod
-    def capture_host(t: torch.Tensor):
-        return RegularAdapter.capture_host(t.as_subclass(torch.Tensor))
-
-    @staticmethod
-    def cpu_param(state):
-        return torch.nn.Parameter(state.data.as_subclass(_ExternalTensor), requires_grad=False)
-
-    @staticmethod
-    def gpu_param(host, gpu_state):
-        return torch.nn.Parameter(gpu_state.data.as_subclass(_ExternalTensor), requires_grad=False)
-
-    @staticmethod
-    def matches(t: torch.Tensor) -> bool:
-        return isinstance(t, _ExternalTensor)
-
-    @staticmethod
-    def tensor_id(t: torch.Tensor) -> tuple[object, ...]:
-        raw = t.as_subclass(torch.Tensor)
-        return (
-            "external",
-            raw.device,
-            raw.data_ptr(),
-            raw.dtype,
-            tuple(raw.shape),
-            raw.stride(),
-            raw.storage_offset(),
-        )
+def test_external_adapter_registration_is_not_public() -> None:
+    assert "register_adapter" not in piper_offload.__all__
+    assert "TensorAdapter" not in piper_offload.__all__
+    assert not hasattr(piper_offload, "register_adapter")
+    assert not hasattr(piper_offload, "TensorAdapter")
 
 
-class _PlainOverrideAdapter(RegularAdapter):
-    @staticmethod
-    def matches(t: torch.Tensor) -> bool:
-        return type(t) is torch.Tensor
+def test_static_adapter_dispatch_and_unsupported_rejection() -> None:
+    plain = torch.arange(4, dtype=torch.float32)
+    assert isinstance(select_adapter(plain), RegularAdapter)
+    assert tensor_id(plain)[0] == "regular"
 
-    @staticmethod
-    def tensor_id(t: torch.Tensor) -> tuple[object, ...]:
-        return ("external-plain", *RegularAdapter.tensor_id(t)[1:])
+    gguf = GgufTensor.from_quantized(packed_q4_0(8, 64), quant_type=2)
+    assert isinstance(select_adapter(gguf), PiperQuantizedAdapter)
+    assert tensor_id(gguf)[0] == PiperQuantizedAdapter._TAG
 
+    proj = _ProjectedStructuredShard(
+        StructuredHost(
+            storage=(
+                torch.empty((8, 64), dtype=torch.int8),
+                torch.empty((8, 1), dtype=torch.float32),
+            ),
+            meta=_PiperQuantizedMeta(
+                wrapper_type=ConvRotInt8Tensor,
+                storage_names=("qdata", "scale"),
+                metadata=(("dtype", torch.bfloat16), ("group_size", 64)),
+                active_type=ConvRotInt8Tensor,
+            ),
+            logical_shape=(8, 64),
+            target_shapes=((8, 64), (8, 1)),
+        ),
+        torch.empty((8, 64), dtype=torch.bfloat16, device="meta"),
+        ("proj",),
+    )
+    assert isinstance(select_adapter(proj), _ProjectedStructuredShardAdapter)
 
-class _OlderExternalAdapter(_ExternalAdapter):
-    pass
-
-
-class _NewerExternalAdapter(_ExternalAdapter):
-    pass
-
-
-def test_registers_custom_subclass_for_selection_and_identity() -> None:
-    tensor = _external_tensor()
-    with pytest.raises(NotImplementedError, match="register_adapter"):
-        select_adapter(tensor)
-
-    remove_adapter = register_adapter(_ExternalAdapter)
-    try:
-        assert isinstance(select_adapter(tensor), _ExternalAdapter)
-        assert tensor_id(tensor)[0] == "external"
-    finally:
-        remove_adapter()
-
-    with pytest.raises(NotImplementedError, match="register_adapter"):
-        select_adapter(tensor)
-
-
-def test_registered_adapter_precedes_builtin_match() -> None:
-    tensor = torch.arange(4, dtype=torch.float32)
-    assert isinstance(select_adapter(tensor), RegularAdapter)
-
-    remove_adapter = register_adapter(_PlainOverrideAdapter)
-    try:
-        assert isinstance(select_adapter(tensor), _PlainOverrideAdapter)
-        assert tensor_id(tensor)[0] == "external-plain"
-    finally:
-        remove_adapter()
-
-    assert isinstance(select_adapter(tensor), RegularAdapter)
+    with pytest.raises(NotImplementedError, match="Unsupported tensor type"):
+        select_adapter(_external_tensor())
 
 
-def test_newest_registration_wins_and_removal_reveals_previous() -> None:
-    tensor = _external_tensor()
-    remove_older = register_adapter(_OlderExternalAdapter)
-    try:
-        remove_newer = register_adapter(_NewerExternalAdapter)
-        try:
-            assert isinstance(select_adapter(tensor), _NewerExternalAdapter)
-        finally:
-            remove_newer()
-        assert isinstance(select_adapter(tensor), _OlderExternalAdapter)
-    finally:
-        remove_older()
-
-
-def test_removal_is_idempotent_and_allows_reregistration() -> None:
-    remove_adapter = register_adapter(_ExternalAdapter)
-    try:
-        with pytest.raises(ValueError, match="already registered"):
-            register_adapter(_ExternalAdapter)
-    finally:
-        remove_adapter()
-    remove_adapter()
-
-    remove_again = register_adapter(_ExternalAdapter)
-    remove_again()
-
-
-def test_rejects_builtin_and_incomplete_adapter_classes() -> None:
-    class IncompleteAdapter:
-        @staticmethod
-        def matches(t: torch.Tensor) -> bool:
-            return True
-
-    with pytest.raises(ValueError, match="already built in"):
-        register_adapter(RegularAdapter)
-    with pytest.raises(TypeError, match="TensorAdapter protocol"):
-        register_adapter(IncompleteAdapter)  # type: ignore[arg-type]
-
-
-def test_dtensor_outer_wrapper_precedes_external_adapters(
+def test_dtensor_outer_wrapper_precedes_inner_adapters(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(
         DTensorAdapter,
         "matches",
-        staticmethod(lambda _tensor: True),
+        classmethod(lambda _cls, _tensor: True),
     )
-    remove_adapter = register_adapter(_PlainOverrideAdapter)
-    try:
-        assert isinstance(select_adapter(torch.zeros(1)), DTensorAdapter)
-    finally:
-        remove_adapter()
-
-
-def test_tensor_adapter_contract_is_public() -> None:
-    assert isinstance(_ExternalAdapter(), TensorAdapter)
+    assert isinstance(select_adapter(torch.zeros(1)), DTensorAdapter)
 
 
 def test_removed_torchao_formats_are_not_matched() -> None:
@@ -246,5 +167,5 @@ def test_removed_torchao_formats_are_not_matched() -> None:
         NVFP4Tensor.to_nvfp4(torch.randn(16, 64, dtype=torch.bfloat16), is_swizzled_scales=False),
     ]
     for sample in samples:
-        with pytest.raises(NotImplementedError, match="register_adapter"):
+        with pytest.raises(NotImplementedError, match="Unsupported tensor type"):
             select_adapter(sample)

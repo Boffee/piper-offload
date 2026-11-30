@@ -18,14 +18,10 @@ from .pin_manager import HostSource
 from .seeding import derive_seed
 from .tensor_adapter_registry import param_representation, select_adapter
 from .tensor_adapters import (
-    BroadcastMergeTensorAdapter,
-    LoRAMergeTensorAdapter,
-    LoRAMergeValidationTensorAdapter,
-    MergeLocalityTensorAdapter,
     RegularAdapter,
+    TensorAdapter,
     adapter_name,
     transfer_,
-    validate_broadcast_merge,
 )
 
 type _FactorSource = torch.Tensor | FileTensor
@@ -502,7 +498,7 @@ def _pack_materialized_weight_factors(
 class _LoRAWeightPlan:
     """Validated, device-independent inputs for repeated weight merges."""
 
-    adapter: LoRAMergeTensorAdapter[Any, Any]
+    adapter: TensorAdapter[Any, Any]
     factors: tuple[_MaterializedWeightFactor, ...]
     compute_dtype: torch.dtype
 
@@ -571,8 +567,6 @@ class LoRATransform:
             )
         representation = host.validation_representation()
         adapter = select_adapter(representation)
-        if not isinstance(adapter, LoRAMergeTensorAdapter):
-            raise ValueError(f"{adapter_name(adapter)} does not support LoRA merge.")
         compute_dtype = host.compute_dtype
         if not compute_dtype.is_floating_point:
             raise ValueError(f"LoRA merge requires a floating-point compute dtype, got {compute_dtype}.")
@@ -580,17 +574,13 @@ class LoRATransform:
         rounding_seed = self._rounding_seed()
         _validate_factor_shapes(self._factors, logical_shape)
         if any(factor.produced_shape != logical_shape for factor in self._factors):
-            if not isinstance(adapter, BroadcastMergeTensorAdapter):
-                raise ValueError(
-                    f"{adapter_name(adapter)} does not support broadcast additive merges; "
-                    "updates must match the target's full logical shape."
-                )
             adapter.validate_broadcast_merge(representation)
-        factors = _materialize_weight_factors(self._factors)
-        if isinstance(adapter, MergeLocalityTensorAdapter):
-            factors = self._localize_weight_factors(representation, adapter, factors)
-        if isinstance(adapter, LoRAMergeValidationTensorAdapter):
-            adapter.validate_lora_merge(representation, rounding_seed=rounding_seed)
+        factors = self._localize_weight_factors(
+            representation,
+            adapter,
+            _materialize_weight_factors(self._factors),
+        )
+        adapter.validate_lora_merge(representation, rounding_seed=rounding_seed)
         return _LoRAWeightPlan(
             adapter,
             tuple(factors),
@@ -613,17 +603,16 @@ class LoRATransform:
             logical_shape,
         )
         if any(factor.produced_shape != logical_shape for factor in self._factors):
-            validate_broadcast_merge(adapter, representation)
+            adapter.validate_broadcast_merge(representation)
         factors = self._localize_weight_factors(
             representation,
             adapter,
             _materialize_weight_factors(self._factors),
         )
-        if isinstance(adapter, LoRAMergeValidationTensorAdapter):
-            adapter.validate_lora_merge(
-                representation,
-                rounding_seed=rounding_seed,
-            )
+        adapter.validate_lora_merge(
+            representation,
+            rounding_seed=rounding_seed,
+        )
         return _LoRAWeightPlan(
             adapter,
             tuple(factors),
@@ -669,14 +658,15 @@ class LoRATransform:
     @staticmethod
     def _localize_weight_factors(
         data: torch.Tensor,
-        adapter: LoRAMergeTensorAdapter[Any, Any],
+        adapter: TensorAdapter[Any, Any],
         factors: Sequence[_MaterializedWeightFactor],
     ) -> list[_MaterializedWeightFactor]:
         """Slice host-backed factors to an adapter-local merge region."""
-        if not isinstance(adapter, MergeLocalityTensorAdapter):
+        locality = adapter.merge_local_shape_and_offsets(data)
+        if locality is None:
             return list(factors)
 
-        local_shape, offsets = adapter.merge_local_shape_and_offsets(data)
+        local_shape, offsets = locality
         out_size, in_size = local_shape[-2:]
         out_offset, in_offset = offsets[-2:]
         return _localize_materialized_weight_factors(
@@ -735,17 +725,14 @@ def _validate_factor_shapes(
 
 def _select_lora_merge_adapter(
     data: torch.Tensor,
-) -> LoRAMergeTensorAdapter[Any, Any]:
+) -> TensorAdapter[Any, Any]:
     try:
         adapter = select_adapter(data)
     except NotImplementedError as exc:
         raise ValueError(
-            f"Tensor type {type(data).__name__} has no registered tensor adapter. "
-            "Merge requires a tensor adapter with LoRA merge support."
+            f"Tensor type {type(data).__name__} is unsupported. "
+            "Merge requires a supported tensor representation with LoRA merge support."
         ) from exc
-
-    if not isinstance(adapter, LoRAMergeTensorAdapter):
-        raise ValueError(f"{adapter_name(adapter)} does not support LoRA merge.")
 
     compute_dtype = adapter.compute_dtype(data)
     if not compute_dtype.is_floating_point:

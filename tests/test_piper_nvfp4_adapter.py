@@ -16,13 +16,6 @@ from piper_offload.host_param import HostParam
 from piper_offload.lora import LoRATransform
 from piper_offload.piper_quantized_adapter import PiperQuantizedAdapter
 from piper_offload.tensor_adapter_registry import select_adapter, tensor_id
-from piper_offload.tensor_adapters import (
-    DenseMergeTensorAdapter,
-    DenseMergeValidationTensorAdapter,
-    LoRAMergeTensorAdapter,
-    LoRAMergeValidationTensorAdapter,
-    ShardProjectionTensorAdapter,
-)
 from tests.conftest import activated_model
 
 _param_target_layout = HostParam.target_layout_for
@@ -394,13 +387,12 @@ class TestPiperNvfp4Adapter:
         torch.testing.assert_close(rebuilt.dequantize(), ref, rtol=0, atol=0)
 
     def test_advertises_expected_capabilities(self) -> None:
-        adapter = PiperQuantizedAdapter()
+        source, _ = _make_piper_nvfp4()
+        adapter = select_adapter(source)
 
-        assert isinstance(adapter, LoRAMergeTensorAdapter)
-        assert isinstance(adapter, LoRAMergeValidationTensorAdapter)
-        assert isinstance(adapter, DenseMergeTensorAdapter)
-        assert isinstance(adapter, DenseMergeValidationTensorAdapter)
-        assert isinstance(adapter, ShardProjectionTensorAdapter)
+        assert isinstance(adapter, PiperQuantizedAdapter)
+        adapter.validate_lora_merge(source)
+        adapter.validate_dense_merge(source)
 
     @SM120
     def test_model_offloader_cuda_forward_preserves_piper_nvfp4(self) -> None:

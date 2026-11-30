@@ -3,7 +3,7 @@
 from collections.abc import Mapping
 from dataclasses import dataclass
 from types import MappingProxyType
-from typing import Any, Self, cast
+from typing import Self, cast
 
 import torch
 
@@ -17,8 +17,7 @@ from .host_param import HostEntry, HostParam
 from .model_offloader import ModelOffloader
 from .model_partition import _bind_module_store, reserve_shell
 from .offload_config import OffloadConfig, resolve_offload_config
-from .piper_quantized_adapter import PiperQuantizedAdapter, _PiperQuantizedMeta
-from .structured_adapter import StructuredHost
+from .piper_quantized_adapter import PiperQuantizedAdapter, StructuredHost
 from .tensor_adapters import RegularAdapter, metadata_key, optional_tensor_id
 
 ModelEntry = HostEntry
@@ -45,7 +44,7 @@ def _representation_name(host: HostParam) -> str:
         return "meta"
     adapter = host.adapter
     if isinstance(adapter, PiperQuantizedAdapter):
-        meta = cast(_PiperQuantizedMeta, cast(StructuredHost[Any], host.host_state).meta)
+        meta = cast(StructuredHost, host.host_state).meta
         return meta.wrapper_type.__name__
     return _ADAPTER_REPRESENTATIONS.get(type(adapter), type(adapter).__name__)
 

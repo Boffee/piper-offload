@@ -7,6 +7,19 @@ All notable changes to Piper Offload are documented here. Versions follow the po
 
 ### Breaking
 
+- Collapsed the tensor-adapter hierarchy to a closed built-in set
+  (`RegularAdapter`, `PiperQuantizedAdapter`, `DTensorAdapter`):
+  - Removed public `register_adapter` and top-level `TensorAdapter` exports;
+    custom quantized formats integrate by implementing
+    `piper_kernels.weights.QuantizedWeight`.
+  - Replaced the 17 capability `Protocol` classes and unused arena/slicing
+    adapter helpers (`BufferSpec`, `GpuAllocator`, `ArenaBindableTensorAdapter`,
+    `SliceableTensorAdapter`, `RegularAdapter.{gpu_specs,bind_gpu,slice_host}`)
+    in `tensor_adapters.py` with a single concrete `TensorAdapter` ABC with
+    default optional methods.
+  - Folded `structured_adapter.py` (`StructuredHost`, `StructuredGpu`,
+    `_ProjectedStructuredShard`) directly into `piper_quantized_adapter.py`
+    and removed `StructuredTensorAdapter` and `StructuredSnapshot`.
 - Unified GGUF and Trellis offload onto `QuantizedEntry` and
   `PiperQuantizedAdapter` over `piper-kernels`' `QuantizedWeight` contract
   (`GgufTensor`, `ConvRotTrellisTensor`, `WeightCapabilities`,
