@@ -1,11 +1,9 @@
 # Applying adapters
 
 An `Adapter` is reusable host state containing LoRA factors, full-rank additive
-deltas, complete parameter values, or a combination. Construct one in memory with
-`Adapter.from_state_dict()`, or pass handle-free `FileBackedTensor` and structured
-entries (`QuantizedCheckpointTensor` or frozen PyTorch tensors, plain or structured,
-normalized to CPU) to `Adapter.from_state_dict()`
-without reading weight payloads from disk. Apply it for one model use through
+deltas, complete parameter values, or a combination. Pass a state dict of frozen PyTorch
+tensors, `FileBackedTensor` descriptors, or `QuantizedCheckpointTensor` descriptors
+to `Adapter.from_state_dict()`. Apply it for one model use through
 `ModelCache`, or permanently with `merge_adapter()`.
 
 This guide covers targeting and application. See [models](models.md) for cache
@@ -115,11 +113,10 @@ For activation-scoped adapters and permanent `merge_adapter()`, use one target n
 tied parameter across all active adapters. The update reaches every alias;
 targeting multiple names for that shared parameter raises.
 
-Outside the cache, construct adapters with `Adapter.from_state_dict()`;
-`Adapter.from_state_dict()` is the same constructor for in-memory state dicts,
-and `AdapterSpec` factories may return either. Validation of pairings, shapes,
-and `.alpha` bounds happens upfront; construction reads only small `.alpha`
-scalars up to 16 bytes and keeps factors, deltas, and values disk-backed.
+An `AdapterSpec` factory returns the same mapping that `Adapter.from_state_dict()`
+accepts. Construction validates pairings, shapes, and `.alpha` bounds up front.
+It reads only small `.alpha` scalars up to 16 bytes and keeps file-backed factors,
+deltas, and values on disk.
 `dtype=` casts in-memory tensors but requires an exact match on `FileBackedTensor`
 inputs and structured values rather than reading or decoding to cast. For
 parameter names that themselves end in reserved suffixes, construct

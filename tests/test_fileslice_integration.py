@@ -84,7 +84,7 @@ def _install_read_spy(monkeypatch: pytest.MonkeyPatch) -> list[tuple[int, int]]:
     return reads
 
 
-def _open_manifest_assert_no_handles(path: Path, monkeypatch: pytest.MonkeyPatch) -> LazyStateDict:
+def _open_state_dict_assert_no_handles(path: Path, monkeypatch: pytest.MonkeyPatch) -> LazyStateDict:
     if hasattr(os, "O_NONBLOCK"):
         opened_fds: list[int] = []
         closed_fds: set[int] = set()
@@ -109,7 +109,7 @@ def _open_manifest_assert_no_handles(path: Path, monkeypatch: pytest.MonkeyPatch
             patch.setattr(os, "open", tracking_os_open)
             patch.setattr(os, "close", tracking_os_close)
             patch.setattr(os, "fdopen", tracking_os_fdopen)
-            manifest = LazyStateDict.open(path)
+            state_dict = LazyStateDict.open(path)
 
         assert len(opened_fds) >= 1
         assert len(wrapped_streams) == len(opened_fds)
@@ -119,7 +119,7 @@ def _open_manifest_assert_no_handles(path: Path, monkeypatch: pytest.MonkeyPatch
                 with pytest.raises(OSError) as exc_info:  # noqa: PT011 - asserted via errno.EBADF
                     os.fstat(fd)
                 assert exc_info.value.errno == errno.EBADF
-        return manifest
+        return state_dict
 
     opened_files: list[object] = []
     orig_path_open = Path.open
@@ -131,11 +131,11 @@ def _open_manifest_assert_no_handles(path: Path, monkeypatch: pytest.MonkeyPatch
 
     with monkeypatch.context() as patch:
         patch.setattr(Path, "open", tracking_open)
-        manifest = LazyStateDict.open(path)
+        state_dict = LazyStateDict.open(path)
 
     assert len(opened_files) >= 1
     assert all(getattr(handle, "closed", False) for handle in opened_files)
-    return manifest
+    return state_dict
 
 
 def _assert_exact_transfer(actual: torch.Tensor, expected: torch.Tensor) -> None:
@@ -188,19 +188,19 @@ def _write_unaligned_single_safetensors(path: Path) -> dict[str, torch.Tensor]:
 
 
 @pytest.mark.parametrize("device_name", _DEVICES)
-def test_single_safetensors_manifest_pin_manager_and_transfer_lease(
+def test_single_safetensors_state_dict_pin_manager_and_transfer_lease(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     device_name: str,
 ) -> None:
     ckpt = tmp_path / "single.safetensors"
     tensors = _write_unaligned_single_safetensors(ckpt)
-    manifest = _open_manifest_assert_no_handles(ckpt, monkeypatch)
+    state_dict = _open_state_dict_assert_no_handles(ckpt, monkeypatch)
 
     selected_names = ("weight", "scalar", "empty")
     entries: dict[str, FileBackedTensor] = {}
     for name in selected_names:
-        entry = manifest[name]
+        entry = state_dict[name]
         assert isinstance(entry, FileBackedTensor)
         entries[name] = entry
 
@@ -259,7 +259,7 @@ def test_single_safetensors_manifest_pin_manager_and_transfer_lease(
             _assert_exact_transfer(out, tensors[name])
 
 
-def test_single_safetensors_manifest_releases_handles_for_os_replace(
+def test_single_safetensors_state_dict_releases_handles_for_os_replace(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -270,8 +270,8 @@ def test_single_safetensors_manifest_releases_handles_for_os_replace(
     _write_safetensors(repl, {"w": base + 100.0})
     assert orig.stat().st_size == repl.stat().st_size
 
-    manifest = _open_manifest_assert_no_handles(orig, monkeypatch)
-    entry = manifest["w"]
+    state_dict = _open_state_dict_assert_no_handles(orig, monkeypatch)
+    entry = state_dict["w"]
     assert isinstance(entry, FileBackedTensor)
 
     # Replacing immediately succeeds because LazyStateDict retains zero OS handles.
@@ -325,17 +325,17 @@ def _create_hf_hub_sharded_checkpoint(tmp_path: Path) -> tuple[Path, Path, Path,
 
 @POSIX_SYMLINK
 @pytest.mark.parametrize("device_name", _DEVICES)
-def test_sharded_hf_hub_symlink_manifest_pin_manager_and_transfer_lease(
+def test_sharded_hf_hub_symlink_state_dict_pin_manager_and_transfer_lease(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     device_name: str,
 ) -> None:
     snapshot_idx, blob_s1, blob_s2, tensors = _create_hf_hub_sharded_checkpoint(tmp_path)
-    manifest = _open_manifest_assert_no_handles(snapshot_idx, monkeypatch)
+    state_dict = _open_state_dict_assert_no_handles(snapshot_idx, monkeypatch)
 
     entries: dict[str, FileBackedTensor] = {}
     for name in tensors:
-        entry = manifest[name]
+        entry = state_dict[name]
         assert isinstance(entry, FileBackedTensor)
         entries[name] = entry
     assert entries["layer.0.weight"].file_ref.path == blob_s1.resolve()
@@ -387,10 +387,10 @@ def _prepare_gguf_slices(
 ) -> tuple[list[dict[str, FileBackedTensor]], list[tuple[torch.Tensor, torch.Tensor]]]:
     gguf_path = tmp_path / "weights.gguf"
     gguf_path.write_bytes(_GGUF_WEIGHTS_FIXTURE.read_bytes())
-    manifest = _open_manifest_assert_no_handles(gguf_path, monkeypatch)
+    state_dict = _open_state_dict_assert_no_handles(gguf_path, monkeypatch)
 
-    weight = manifest["weight"]
-    bias = manifest["bias"]
+    weight = state_dict["weight"]
+    bias = state_dict["bias"]
     assert isinstance(weight, QuantizedCheckpointTensor)
     assert isinstance(bias, FileBackedTensor)
 
@@ -426,7 +426,7 @@ def _assert_gguf_wave_matches(wave, expected: list[tuple[torch.Tensor, torch.Ten
 
 
 @pytest.mark.parametrize("device_name", _DEVICES)
-def test_gguf_manifest_slice_rows_pin_manager_and_transfer(
+def test_gguf_state_dict_slice_rows_pin_manager_and_transfer(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     device_name: str,
@@ -453,7 +453,7 @@ def test_gguf_manifest_slice_rows_pin_manager_and_transfer(
 
 
 @pytest.mark.parametrize("device_name", _DEVICES)
-def test_gguf_manifest_slice_rows_expert_slab_pool_lazy_waves(
+def test_gguf_state_dict_slice_rows_expert_slab_pool_lazy_waves(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     device_name: str,
@@ -564,9 +564,9 @@ def test_cuda_delayed_stream_async_buffered_fallback_exact(
         ckpt,
         {"pad": torch.tensor([3], dtype=torch.uint8), "medium": medium, "large": large},
     )
-    manifest = _open_manifest_assert_no_handles(ckpt, monkeypatch)
-    ft_med = manifest["medium"]
-    ft_large = manifest["large"]
+    state_dict = _open_state_dict_assert_no_handles(ckpt, monkeypatch)
+    ft_med = state_dict["medium"]
+    ft_large = state_dict["large"]
     assert isinstance(ft_med, FileBackedTensor)
     assert isinstance(ft_large, FileBackedTensor)
     assert ft_med.offset % 4096 != 0 and ft_med.offset % 4 != 0

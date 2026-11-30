@@ -125,16 +125,16 @@ Backing checkpoint files must remain unchanged while live `FileBackedTensor` or
 `QuantizedCheckpointTensor` descriptors exist; reads verify file identity and metadata before
 allocating host buffers or starting transfers.
 
-For a checkpoint whose keys match a `meta` model shell, pass manifest entries
+For a checkpoint whose keys match a `meta` model shell, pass the lazy state dict
 directly to `ModelStore.from_state_dict()` to keep weights lazy and handle-free on
 disk without reading weight payloads at load time:
 
 ```python
 from piper_offload import LazyStateDict, ModelStore
 
-manifest = LazyStateDict.open("model.safetensors")
+state_dict = LazyStateDict.open("model.safetensors")
 model = build_model_on_meta().eval().requires_grad_(False)
-store = ModelStore.from_state_dict({name: manifest[name] for name in manifest})
+store = ModelStore.from_state_dict(state_dict)
 offloader = store.bind(model)
 ```
 
@@ -200,8 +200,8 @@ pageable CPU sources use the optimal data path:
 import torch
 from piper_offload import LazyStateDict, host_pin_manager, transfer_
 
-manifest = LazyStateDict.open("model.safetensors")
-source = manifest["weight"]
+state_dict = LazyStateDict.open("model.safetensors")
+source = state_dict["weight"]
 target = torch.empty(source.shape, dtype=source.dtype, device="cuda")
 stream = torch.cuda.Stream()
 

@@ -164,10 +164,10 @@ preserve tied aliases, and leaves the model on MPS when deactivated. See its
 
 ## Share backing across models
 
-Capture flat host backing once with `ModelStore.from_module(model)` or assemble a
-handle-free entry store from `LazyStateDict`, `FileBackedTensor`,
-`QuantizedCheckpointTensor`, and plain CPU tensors with
-`ModelStore.from_state_dict(entries)` without eagerly reading weights from disk.
+Capture a frozen module with `ModelStore.from_module(model)`. If you already
+have a state dict, pass it directly to `ModelStore.from_state_dict(state_dict)`.
+A `LazyStateDict` keeps the weights on disk. A converted mapping can mix
+checkpoint descriptors and frozen PyTorch tensors.
 Inspect `store.entry_names` or `store.schema()` (mapping each entry key to an
 `EntrySchema(shape, dtype, cache_bytes, representation)`) to build compatible
 `meta` shells; entry-built stores classify parameters vs. buffers against the
@@ -220,11 +220,10 @@ and the first use binds `ModelStore.from_state_dict(state_dict_factory())` onto 
 ```python
 from piper_offload import LazyStateDict, ModelCache, ModelSpec
 
-manifest = LazyStateDict.open("model.safetensors")
 spec = ModelSpec(
     key="checkpoint-model",
     factory=lambda: build_model_on_meta().eval().requires_grad_(False),
-    state_dict_factory=lambda: {name: manifest[name] for name in manifest},
+    state_dict_factory=lambda: LazyStateDict.open("model.safetensors"),
 )
 with ModelCache().use(spec, device="cuda") as model:
     ...

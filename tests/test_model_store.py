@@ -1704,16 +1704,16 @@ def _load_tp_model_from_checkpoint(tmp_path: Path, ref: _TPSequenceModel) -> Mod
 
     ckpt_path = tmp_path / "tp_model.safetensors"
     _write_safetensors(ckpt_path, {k: v.clone() for k, v in ref.state_dict().items()})
-    manifest = LazyStateDict.open(ckpt_path)
+    state_dict = LazyStateDict.open(ckpt_path)
     with torch.device("meta"):
         proto = _TPSequenceModel(dim=8, num_blocks=2, device="meta", dtype=torch.bfloat16)
     for name, _p in list(proto.named_parameters()):
         parent = proto.get_submodule(name.rpartition(".")[0]) if "." in name else proto
         parent.register_parameter(
             name.rpartition(".")[2],
-            nn.Parameter(manifest[name].read_cpu(), requires_grad=False),
+            nn.Parameter(state_dict[name].read_cpu(), requires_grad=False),
         )
-    proto.register_buffer("scale", manifest["scale"].read_cpu().clone())
+    proto.register_buffer("scale", state_dict["scale"].read_cpu().clone())
     return ModelStore.from_module(proto)
 
 

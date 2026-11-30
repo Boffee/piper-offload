@@ -33,12 +33,12 @@ EXCLUDED_PREFIXES = ("token_refiner.", "condition_proj.", "context_embedder.")
 
 
 def _selected(path: Path) -> list[FileBackedTensor]:
-    manifest = LazyStateDict.open(path)
+    state_dict = LazyStateDict.open(path)
     selected: list[FileBackedTensor] = []
-    for name in manifest:
+    for name in state_dict:
         if name.startswith(EXCLUDED_PREFIXES):
             continue
-        entry = manifest[name]
+        entry = state_dict[name]
         selected.append(entry.data if isinstance(entry, GgufEntry) else entry)
     return selected
 

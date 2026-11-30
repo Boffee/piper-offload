@@ -7,11 +7,11 @@ All notable changes to Piper Offload are documented here. Versions follow the po
 
 ### Breaking
 
-- Renamed the public checkpoint mapping to `LazyStateDict` and its dense and packed descriptors to
-  `FileBackedTensor` and `QuantizedCheckpointTensor`. Both implement the `CheckpointTensor` protocol
-  for logical output-row splits. Use `ModelStore.from_state_dict`, `Adapter.from_state_dict`, and
-  `ModelSpec(state_dict_factory=...)` for capture.
-
+- Renamed `CheckpointManifest` to `LazyStateDict`, `FileTensor` to `FileBackedTensor`,
+  and `QuantizedEntry` to `QuantizedCheckpointTensor`. Both descriptors implement the
+  `CheckpointTensor` protocol for logical output-row splits. Use `from_state_dict`
+  in place of `from_entries` on `ModelStore` and `Adapter`, and pass
+  `state_dict_factory=...` in place of `entries=...` on `ModelSpec`.
 - Collapsed the tensor-adapter hierarchy to a closed built-in set
   (`RegularAdapter`, `PiperQuantizedAdapter`, `DTensorAdapter`):
   - Removed public `register_adapter` and top-level `TensorAdapter` exports;
@@ -25,21 +25,21 @@ All notable changes to Piper Offload are documented here. Versions follow the po
   - Folded `structured_adapter.py` (`StructuredHost`, `StructuredGpu`,
     `_ProjectedStructuredShard`) directly into `piper_quantized_adapter.py`
     and removed `StructuredTensorAdapter` and `StructuredSnapshot`.
-- Unified GGUF and Trellis offload onto `QuantizedEntry` and
+- Unified GGUF and Trellis offload onto `QuantizedCheckpointTensor` and
   `PiperQuantizedAdapter` over `piper-kernels`' `QuantizedWeight` contract
   (`GgufTensor`, `ConvRotTrellisTensor`, `WeightCapabilities`,
   `default_active_type`, `empty_active()`, `transcode_into()`,
   `row_slice_plan()`, `cpu_validated_slots` / `validate_cpu_slots()`):
   - Removed `GgufEntry`, `GgufParameter`, `GgufAdapter`, `TrellisEntry`,
     `TrellisParameter`, `TrellisAdapter`, and `_convrot_int8_source.py`.
-  - `CheckpointManifest.open("*.gguf")` now returns
-    `QuantizedEntry(GgufTensor, ...)` for quantized tensors (and `FileTensor`
-    for plain floats); `QuantizedEntry.slice_rows(start, end)` provides
-    generic zero-I/O row slicing for any `QuantizedWeight` implementing
-    `row_slice_plan()`.
-  - `QuantizedEntry(..., active_type=...)` enables storage-to-active GPU
+  - `LazyStateDict.open("*.gguf")` now returns
+    `QuantizedCheckpointTensor(GgufTensor, ...)` for quantized tensors (and `FileBackedTensor`
+    for plain floats); `QuantizedCheckpointTensor.slice_rows(start, end)` provides
+    logical row slicing for layouts supported by `row_slice_plan()`. Variable-row
+    Trellis reads its row widths to locate the packed byte ranges.
+  - `QuantizedCheckpointTensor(..., active_type=...)` enables storage-to-active GPU
     transcoding (e.g., `GgufTensor` defaulting to `ConvRotInt8Tensor`, or
-    opt-in `QuantizedEntry(ConvRotTrellisTensor, ..., active_type=ConvRotInt8Tensor)`
+    opt-in `QuantizedCheckpointTensor(ConvRotTrellisTensor, ..., active_type=ConvRotInt8Tensor)`
     for activation-time LoRA/dense merges), sharing VRAM pool slots across
     heterogeneous formats targeting the same active layout, and adding
     `Replicate` / `Shard(0)` DTensor projection for `GgufTensor` entries.
@@ -49,48 +49,48 @@ All notable changes to Piper Offload are documented here. Versions follow the po
 
 ### Added
 
-- Added entry-backed resource specs: `ModelSpec(entries=...)` binds
-  `ModelStore.from_entries(entries())` onto the shell returned by `factory`
-  under `config`, so a `ModelCache` can cache a `CheckpointManifest`-backed
+- Added entry-backed resource specs: `ModelSpec(state_dict_factory=...)` binds
+  `ModelStore.from_state_dict(state_dict_factory())` onto the shell returned by `factory`
+  under `config`, so a `ModelCache` can cache a `LazyStateDict`-backed
   runtime without a custom spec or reading weight payloads at build.
   `ModelStoreSpec` factories may return a flat entry mapping as well as a
   module, and `AdapterSpec` factories may return `AdapterEntry` mappings
-  (built with `Adapter.from_entries()`). Existing specs are unchanged.
-- Added handle-free store and adapter ingestion (`ModelStore.from_entries()`,
+  (built with `Adapter.from_state_dict()`). Existing specs are unchanged.
+- Added handle-free store and adapter ingestion (`ModelStore.from_state_dict()`,
   `ModelStore.entry_names`, `ModelStore.schema()`, `EntrySchema`,
-  `Adapter.from_entries()`, `AdapterEntry`, `LoRAFactor.from_entries()`,
+  `Adapter.from_state_dict()`, `AdapterEntry`, `LoRAFactor.from_entries()`,
   `ParameterDelta.from_entries()`, `ParameterValue.from_entry()`,
-  `QuantizedEntry`, and `HostParam`-driven activation planning):
-  `ModelStore.from_entries()` and `Adapter.from_entries()` construct reusable
-  stores and adapters directly from `FileTensor`, `QuantizedEntry`, and frozen
+  `QuantizedCheckpointTensor`, and `HostParam`-driven activation planning):
+  `ModelStore.from_state_dict()` and `Adapter.from_state_dict()` construct reusable
+  stores and adapters directly from `FileBackedTensor`, `QuantizedCheckpointTensor`, and frozen
   PyTorch tensor entries (plain or structured) without retaining open file
   handles or reading weight payloads at construction (reading only small
-  `<= 16`-byte `.alpha` scalars when present). `ModelStore.from_entries()`
+  `<= 16`-byte `.alpha` scalars when present). `ModelStore.from_state_dict()`
   classifies parameters vs. buffers at `bind()`, keeps file-backed base weights
   as lightweight resting `meta` shells while preserving partial LoRAs and
   `ParameterValue` rejection via `HostParam` availability checks, projects
-  handle-free `FileTensor` and `QuantizedEntry` weights onto all-`Replicate`
+  handle-free `FileBackedTensor` and `QuantizedCheckpointTensor` weights onto all-`Replicate`
   and contiguous `Shard(0)` `DTensor` shells without reading weight payloads at
   bind (including `GgufTensor` and variable-row `ConvRotTrellisTensor`
   `Shard(0)` via `row_widths`), validates file-backed `cpu_validated_slots`
   (such as `row_widths`) before GPU decoding, and supports session-owned CPU
   materialization with full rollback to resting `meta` on deactivation or
-  mid-install read errors. `Adapter.from_entries()` stages file-backed LoRA,
+  mid-install read errors. `Adapter.from_state_dict()` stages file-backed LoRA,
   dense delta, and value updates for CUDA activation (including contiguous
   `Shard(0)` and rank-1 `Shard(1)` `DTensor` localization) and permanent
   `merge_adapter()` (including broadcasts onto resting-`meta` file-backed
   bases). Also fixed `PinManager._transfer_uncached_file_tensor()` to honor
   destination inference mode across buffered and staged fallback copies.
-- Added handle-free checkpoint ingestion primitives `FileRef`, `FileTensor`,
-  and `CheckpointManifest` (exported from top-level `piper_offload`): `FileTensor(file, offset, dtype, shape)` describes a
+- Added handle-free checkpoint ingestion primitives `FileRef`, `FileBackedTensor`,
+  and `LazyStateDict` (exported from top-level `piper_offload`): `FileBackedTensor(file, offset, dtype, shape)` describes a
   contiguous payload at `offset` in a `FileRef`, deriving `nbytes` from its
-  shape and dtype and rejecting ranges outside `file.size`. `CheckpointManifest`
+  shape and dtype and rejecting ranges outside `file.size`. `LazyStateDict`
   parses single `.safetensors`, sharded `*.safetensors.index.json`
   (authoritative `weight_map`, per-shard `shard_metadata()`, and HuggingFace
   Hub snapshot symlink layouts), and non-mmap `.gguf` headers while closing
   file handles immediately and requiring explicit `max_bytes` bounds on
-  `FileTensor.read_bytes()`, `CheckpointManifest.read_bytes()`, and
-  `CheckpointManifest.read_tensor()`. Added `FileTensor` support in
+  `FileBackedTensor.read_bytes()`, `LazyStateDict.read_bytes()`, and
+  `LazyStateDict.read_tensor()`. Added `FileBackedTensor` support in
   `PinManager`, `transfer_()`, `TransferLease`, and `ExpertSlabPool` with a
   32-idle-handle streaming direct-I/O handle LRU, refcounted byte-range owners,
   and unconditional bounded buffered-read fallback.
@@ -211,23 +211,23 @@ All notable changes to Piper Offload are documented here. Versions follow the po
   `PinStats.pinned_bytes` once Tier 2a checkpoint copies became the only pinned
   `PinManager` storage. Read `stats.pinned_bytes` instead.
 - Breaking: Removed in-place host-pointer registration from `PinManager`. `PinManager`'s Tier 2a/2b slab arenas now pin and cache
-  `FileTensor` checkpoint spans exclusively, while plain CPU `torch.Tensor`
+  `FileBackedTensor` checkpoint spans exclusively, while plain CPU `torch.Tensor`
   inputs remain pageable on `PinLease` (`registered_bytes == 0`) and stream to
   CUDA through the sticky `PinnedBounceRing` via `transfer_()`. Callers that
   want Tier 2a pinned host caching across repeated transfers should load
-  checkpoints via `CheckpointManifest.open()` and `ModelStore.from_entries()` /
-  `Adapter.from_entries()`.
+  checkpoints via `LazyStateDict.open()` and `ModelStore.from_state_dict()` /
+  `Adapter.from_state_dict()`.
 - Breaking: Removed `MappedCheckpoint`, `TensorSlice`, `file_slice()`,
   `FileSlice` (from `piper_offload` and `piper_offload.checkpoint`), the
   internal `_mapped_file` provenance registry, and legacy `io.BufferedReader`
   backing on `DirectFileReader`. `PinManager`'s Tier 2a/2b file cache operates
-  exclusively on `FileTensor` descriptors. Describe a file-backed byte range
-  with `FileTensor(file, offset, dtype, shape)` (for raw bytes, use
+  exclusively on `FileBackedTensor` descriptors. Describe a file-backed byte range
+  with `FileBackedTensor(file, offset, dtype, shape)` (for raw bytes, use
   `dtype=torch.uint8, shape=(length,)`) instead of `FileSlice`. Callers migrating from
-  `MappedCheckpoint` should open checkpoints with `CheckpointManifest.open()`
-  and pass entries directly to `ModelStore.from_entries()` or
-  `Adapter.from_entries()` (or call `entry.read_cpu()` /
-  `manifest.read_tensor(name, max_bytes=...)` when explicit RAM tensors are
+  `MappedCheckpoint` should open checkpoints with `LazyStateDict.open()`
+  and pass entries directly to `ModelStore.from_state_dict()` or
+  `Adapter.from_state_dict()` (or call `entry.read_cpu()` /
+  `state_dict.read_tensor(name, max_bytes=...)` when explicit RAM tensors are
   needed).
 - Breaking: Replaced `PinManager`'s offered-memory overflow tier (removing the
   `PinManager(..., max_offered_bytes=...)` keyword argument,
@@ -331,12 +331,11 @@ All notable changes to Piper Offload are documented here. Versions follow the po
   `DenseMergeValidationTensorAdapter.validate_dense_merge` to target-only
   `(target, *, rounding_seed=None) -> None` preflight signatures (removing
   redundant factor staging during validation).
-- Breaking: `Adapter.from_state_dict()` is now the same constructor as
-  `Adapter.from_entries()`. It validates every target before capturing any,
+- Breaking: `Adapter.from_state_dict()` accepts both frozen PyTorch tensors and
+  checkpoint descriptors. It validates every target before capturing any,
   applies the entry checks to in-memory `.alpha` scalars (rejecting
   gradient-tracking, tensor-subclass, and boolean alphas, and raising
-  `ValueError` for meta, complex, and non-finite ones), accepts the same
-  handle-free entries, and raises `TypeError` instead of `ValueError` for
+  `ValueError` for meta, complex, and non-finite ones), and raises `TypeError` instead of `ValueError` for
   factor, delta, or value inputs of an unsupported type.
   `ModelEntry` and `AdapterEntry` are now the same type alias.
 

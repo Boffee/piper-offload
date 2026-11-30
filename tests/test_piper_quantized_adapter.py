@@ -939,15 +939,15 @@ class TestConvRotTrellisDTensorProjection:
         )
         original_file = ckpt_path.read_bytes()
         host_pin_manager.clear()
-        manifest = LazyStateDict.open(ckpt_path)
+        state_dict = LazyStateDict.open(ckpt_path)
         try:
             q_entry = QuantizedCheckpointTensor(
                 ConvRotTrellisTensor,
                 storage={
-                    "bitstreams": manifest["bitstreams"],
-                    "block_scales": manifest["block_scales"],
-                    "scale": manifest["scale"],
-                    "row_widths": manifest["row_widths"],
+                    "bitstreams": state_dict["bitstreams"],
+                    "block_scales": state_dict["block_scales"],
+                    "scale": state_dict["scale"],
+                    "row_widths": state_dict["row_widths"],
                 },
                 metadata={
                     "block_size": v_w.block_size,
@@ -990,13 +990,13 @@ class TestConvRotTrellisDTensorProjection:
                 )
 
             ram_w = ConvRotTrellisTensor.from_quantized(
-                manifest["bitstreams"].read_cpu(),
-                manifest["block_scales"].read_cpu(),
-                manifest["scale"].read_cpu(),
+                state_dict["bitstreams"].read_cpu(),
+                state_dict["block_scales"].read_cpu(),
+                state_dict["scale"].read_cpu(),
                 block_size=v_w.block_size,
                 group_size=v_w.group_size,
                 logical_dtype=v_w.dtype,
-                row_widths=manifest["row_widths"].read_cpu(),
+                row_widths=state_dict["row_widths"].read_cpu(),
             )
             s1, _ = PiperQuantizedAdapter.project_shard(
                 PiperQuantizedAdapter.capture_host(ram_w), offsets=(0, 64), local_shape=(32, 64)

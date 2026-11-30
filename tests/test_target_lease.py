@@ -25,9 +25,9 @@ CUDA = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 def _file_linear_plan(tmp_path: Path, name: str, weight: torch.Tensor) -> HostModuleLoadPlan:
     path = tmp_path / f"{name}.safetensors"
     _write_safetensors(path, {"weight": weight})
-    manifest = LazyStateDict.open(path)
+    state_dict = LazyStateDict.open(path)
     meta_module = nn.Linear(weight.shape[1], weight.shape[0], bias=False, device="meta").requires_grad_(False)
-    store = HostModuleStore(params={"weight": HostParam.from_entry(manifest["weight"])}, buffers={})
+    store = HostModuleStore(params={"weight": HostParam.from_entry(state_dict["weight"])}, buffers={})
     return store.bind(meta_module).resolve_load_plan()
 
 

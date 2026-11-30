@@ -215,9 +215,9 @@ class TestHostSlabArena:
         bf16 = torch.randn(7, 5, dtype=torch.bfloat16)
         _write_safetensors(st_path, {"base": base, "bf16": bf16})
 
-        manifest = LazyStateDict.open(st_path)
-        base_ft = manifest["base"]
-        bf16_ft = manifest["bf16"]
+        state_dict = LazyStateDict.open(st_path)
+        base_ft = state_dict["base"]
+        bf16_ft = state_dict["bf16"]
         assert isinstance(base_ft, FileBackedTensor) and isinstance(bf16_ft, FileBackedTensor)
         fs_base = base_ft._span()
         fs_bf16 = bf16_ft._span()
@@ -630,9 +630,9 @@ class TestPinnedBounceRing:
         t_large = torch.randn(192, 192, dtype=torch.float32)
         _write_safetensors(st_path, {"small": t_small, "large": t_large})
 
-        manifest = LazyStateDict.open(st_path)
-        small_ft = manifest["small"]
-        large_ft = manifest["large"]
+        state_dict = LazyStateDict.open(st_path)
+        small_ft = state_dict["small"]
+        large_ft = state_dict["large"]
         assert isinstance(small_ft, FileBackedTensor) and isinstance(large_ft, FileBackedTensor)
         fs_small = small_ft._span()
         fs_large = large_ft._span()
@@ -796,8 +796,8 @@ class TestPinnedBounceRing:
         st_path = tmp_path / "concurrent_stream.safetensors"
         tensor = torch.randn(192, 192, dtype=torch.float32)
         _write_safetensors(st_path, {"w": tensor})
-        manifest = LazyStateDict.open(st_path)
-        w_ft = manifest["w"]
+        state_dict = LazyStateDict.open(st_path)
+        w_ft = state_dict["w"]
         assert isinstance(w_ft, FileBackedTensor)
         fs = w_ft._span()
 
@@ -1136,8 +1136,8 @@ class TestPinnedBounceRingCudaRegressions:
         orig_copy = ring._copy_slot_to_cuda
         started, allow, finished, checkin_records, timers = self._install_pipelined_interrupt_hooks(ring)
         try:
-            manifest = LazyStateDict.open(st_path)
-            w_ft = manifest["w"]
+            state_dict = LazyStateDict.open(st_path)
+            w_ft = state_dict["w"]
             assert isinstance(w_ft, FileBackedTensor)
             fs = w_ft._span()
             with DirectFileReader() as reader:

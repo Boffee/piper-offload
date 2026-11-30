@@ -15,7 +15,9 @@ class CheckpointTensor(Protocol):
     @property
     def dtype(self) -> torch.dtype: ...
 
-    def split(self, sizes: tuple[int, ...], /, dim: Literal[0] = 0) -> Sequence[Self]: ...
+    def split(self, sizes: tuple[int, ...], /, dim: Literal[0] = 0) -> Sequence[Self]:
+        """Partition all logical rows in order at boundaries supported by the weight layout."""
+        ...
 
 
 def split_ranges(shape: Sequence[int], sizes: tuple[int, ...], dim: int) -> tuple[tuple[int, int], ...]:

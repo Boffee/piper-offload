@@ -33,7 +33,6 @@ from piper_offload import (
     transfer_,
 )
 from piper_offload.host_buffer import HostBuffer
-from piper_offload.model_store import ModelEntry
 from piper_offload.piper_quantized_adapter import PiperQuantizedAdapter
 from piper_offload.piper_quantized_adapter import _is_canonical_slot
 from piper_offload.tensor_adapters import contiguous_strides
@@ -102,15 +101,15 @@ def _save_storage_dict(prefix: str, weight: Any, out: dict[str, torch.Tensor]) -
     return mapping
 
 
-def _build_quant_entry_from_manifest(
-    manifest: LazyStateDict,
+def _build_quant_entry_from_state_dict(
+    state_dict: LazyStateDict,
     weight: Any,
     key_map: dict[str, str],
 ) -> QuantizedCheckpointTensor:
     tensors, meta = weight.as_storage()
     storage: dict[str, FileBackedTensor | torch.Tensor] = {}
     for slot_name in tensors:
-        storage[slot_name] = cast(FileBackedTensor, manifest[key_map[slot_name]])
+        storage[slot_name] = cast(FileBackedTensor, state_dict[key_map[slot_name]])
     return QuantizedCheckpointTensor(type(weight), storage, meta, tuple(weight.shape))
 
 
@@ -277,21 +276,21 @@ def _create_all_formats_fixture(tmp_path: Path) -> _AllFormatsFixture:
     )
 
 
-def _trellis_entry_from_manifest(
-    manifest: LazyStateDict,
+def _trellis_entry_from_state_dict(
+    state_dict: LazyStateDict,
     name: str,
     tp: ConvRotTrellisTensor,
     *,
     file_row_widths: bool = False,
 ) -> QuantizedCheckpointTensor:
     storage: dict[str, FileBackedTensor | torch.Tensor] = {
-        "bitstreams": cast(FileBackedTensor, manifest[f"{name}.bitstreams"]),
-        "block_scales": cast(FileBackedTensor, manifest[f"{name}.block_scales"]),
-        "scale": cast(FileBackedTensor, manifest[f"{name}.scale"]),
+        "bitstreams": cast(FileBackedTensor, state_dict[f"{name}.bitstreams"]),
+        "block_scales": cast(FileBackedTensor, state_dict[f"{name}.block_scales"]),
+        "scale": cast(FileBackedTensor, state_dict[f"{name}.scale"]),
     }
     if tp.row_widths is not None:
         storage["row_widths"] = (
-            cast(FileBackedTensor, manifest[f"{name}.row_widths"])
+            cast(FileBackedTensor, state_dict[f"{name}.row_widths"])
             if file_row_widths
             else tp.row_widths
         )
@@ -325,9 +324,9 @@ def _build_entry_map(
     }
     for name in ("nv_unswiz", "nv_swiz", "cr_int8", "cr_nv", "ct_uni", "ct_var"):
         w, km = fix.key_maps[name]
-        entries[f"blocks.{name}"] = _build_quant_entry_from_manifest(st, w, km)
+        entries[f"blocks.{name}"] = _build_quant_entry_from_state_dict(st, w, km)
     for name in ("tp_uni", "tp_var"):
-        entries[f"blocks.{name}"] = _trellis_entry_from_manifest(
+        entries[f"blocks.{name}"] = _trellis_entry_from_state_dict(
             st, name, fix.ram_weights[name], file_row_widths=True
         )
     return entries
@@ -379,8 +378,8 @@ def test_entry_validation_and_buffer_classification_rejections(tmp_path: Path) -
     st = LazyStateDict.open(fix.safetensors_path)
     gg = LazyStateDict.open(fix.gguf_path)
     w, km = fix.key_maps["nv_unswiz"]
-    q_entry = _build_quant_entry_from_manifest(st, w, km)
-    t_entry = _trellis_entry_from_manifest(st, "tp_uni", fix.ram_weights["tp_uni"])
+    q_entry = _build_quant_entry_from_state_dict(st, w, km)
+    t_entry = _trellis_entry_from_state_dict(st, "tp_uni", fix.ram_weights["tp_uni"])
 
     bad_rw = torch.ones((64,), dtype=torch.uint8)
     with pytest.raises(ValueError, match="variable-row|bitstreams"):
@@ -659,10 +658,10 @@ def test_builtin_quantized_entries_and_gguf_cuda_resident_and_streamed(
 
     entries: dict[str, Any] = {
         "head.dense": st["dense"],
-        "head.cr_int8": _build_quant_entry_from_manifest(st, *fix.key_maps["cr_int8"]),
-        "blocks.0.nv_unswiz": _build_quant_entry_from_manifest(st, *fix.key_maps["nv_unswiz"]),
-        "blocks.0.ct_uni": _build_quant_entry_from_manifest(st, *fix.key_maps["ct_uni"]),
-        "blocks.1.ct_var": _build_quant_entry_from_manifest(st, *fix.key_maps["ct_var"]),
+        "head.cr_int8": _build_quant_entry_from_state_dict(st, *fix.key_maps["cr_int8"]),
+        "blocks.0.nv_unswiz": _build_quant_entry_from_state_dict(st, *fix.key_maps["nv_unswiz"]),
+        "blocks.0.ct_uni": _build_quant_entry_from_state_dict(st, *fix.key_maps["ct_uni"]),
+        "blocks.1.ct_var": _build_quant_entry_from_state_dict(st, *fix.key_maps["ct_var"]),
         "blocks.1.gg": gg["weight"],
     }
     shell_file = _StackedFormatsModel(res_ram, b0_ram, b1_ram, meta=True).requires_grad_(False)
@@ -690,7 +689,7 @@ def test_swizzled_nvfp4_and_convrot_nvfp4_entries_cuda(tmp_path: Path) -> None:
     res_ram = {"nv_swiz": fix.ram_weights["nv_swiz"], "cr_nv": fix.ram_weights["cr_nv"]}
     ram_proto = _MixedBlock(res_ram, meta=False).requires_grad_(False)
     entries = {
-        name: _build_quant_entry_from_manifest(st, *fix.key_maps[name])
+        name: _build_quant_entry_from_state_dict(st, *fix.key_maps[name])
         for name in ("nv_swiz", "cr_nv")
     }
     shell_file = _MixedBlock(res_ram, meta=True).requires_grad_(False)
@@ -737,8 +736,8 @@ def test_trellis_entry_file_row_widths_and_gguf_lora_cuda(
     gg_ram = cast(QuantizedCheckpointTensor, gg["weight"]).read_cpu()
     ram_w = {"tp_uni": fix.ram_weights["tp_uni"], "tp_var": fix.ram_weights["tp_var"], "gg": gg_ram}
     entries = {
-        "tp_uni.weight": _trellis_entry_from_manifest(st, "tp_uni", fix.ram_weights["tp_uni"]),
-        "tp_var.weight": _trellis_entry_from_manifest(
+        "tp_uni.weight": _trellis_entry_from_state_dict(st, "tp_uni", fix.ram_weights["tp_uni"]),
+        "tp_var.weight": _trellis_entry_from_state_dict(
             st, "tp_var", fix.ram_weights["tp_var"], file_row_widths=True
         ),
         "gg.weight": gg["weight"],
@@ -859,7 +858,7 @@ def test_dtensor_file_backed_noncontiguous_and_source_bind_rejected(
     st = LazyStateDict.open(fix.safetensors_path)
     gg = LazyStateDict.open(fix.gguf_path)
     store_dense = ModelStore.from_state_dict({"w": st["dense"]})
-    store_nv = ModelStore.from_state_dict({"w": _build_quant_entry_from_manifest(st, *fix.key_maps["nv_swiz"])})
+    store_nv = ModelStore.from_state_dict({"w": _build_quant_entry_from_state_dict(st, *fix.key_maps["nv_swiz"])})
     store_gg = ModelStore.from_state_dict({"w": gg["weight"]})
 
     def check_rank(_rank: int) -> None:
@@ -1015,7 +1014,7 @@ def test_cpu_session_materialization_aliases_buffer_isolation_and_rollback(
         torch.testing.assert_close(active3.block.buf, b, rtol=0, atol=0)
 
 
-def test_model_store_from_entries_shared_plain_meta_across_units() -> None:
+def test_model_store_from_state_dict_shared_plain_meta_across_units() -> None:
     class _MetaLinearBlock(nn.Module):
         def __init__(self) -> None:
             super().__init__()
@@ -1062,7 +1061,7 @@ def _make_two_linear_meta_shell(in_features: int, out_features: int) -> nn.Modul
     return shell
 
 
-def test_from_entries_resolves_aliases_before_parameter_capture_mutation() -> None:
+def test_from_state_dict_resolves_aliases_before_parameter_capture_mutation() -> None:
     torch.manual_seed(11)
     raw = torch.randn(16, 8, dtype=torch.bfloat16)
     ref_weight = raw.t().contiguous()
@@ -1120,17 +1119,13 @@ def _write_linear_checkpoint(tmp_path: Path) -> tuple[LazyStateDict, torch.Tenso
     return LazyStateDict.open(path), weight, bias
 
 
-def _manifest_entries(manifest: LazyStateDict) -> dict[str, ModelEntry]:
-    return {name: manifest[name] for name in manifest}
-
-
-def test_model_store_spec_builds_from_module_or_entries(
+def test_model_store_spec_builds_from_module_or_state_dict(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    manifest, weight, _bias = _write_linear_checkpoint(tmp_path)
+    state_dict, weight, _bias = _write_linear_checkpoint(tmp_path)
 
-    entry_spec = ModelStoreSpec(key="entries", factory=lambda: _manifest_entries(manifest))
+    entry_spec = ModelStoreSpec(key="entries", factory=lambda: state_dict)
     with _spy_disk_reads(monkeypatch) as (buffered_reads, direct_reads):
         entry_store = entry_spec.build_store()
     assert buffered_reads == [] and direct_reads == []
@@ -1150,11 +1145,11 @@ def test_model_store_spec_builds_from_module_or_entries(
         bad_spec.build_store()
 
 
-def test_model_spec_entries_bind_factory_shell_without_reading_weights(
+def test_model_spec_state_dict_bind_factory_shell_without_reading_weights(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    manifest, weight, bias = _write_linear_checkpoint(tmp_path)
+    state_dict, weight, bias = _write_linear_checkpoint(tmp_path)
     shells: list[nn.Module] = []
 
     def make_shell() -> nn.Linear:
@@ -1162,7 +1157,7 @@ def test_model_spec_entries_bind_factory_shell_without_reading_weights(
         shells.append(shell)
         return shell
 
-    spec = ModelSpec(key="linear", factory=make_shell, state_dict_factory=lambda: _manifest_entries(manifest))
+    spec = ModelSpec(key="linear", factory=make_shell, state_dict_factory=lambda: state_dict)
     with _spy_disk_reads(monkeypatch) as (buffered_reads, direct_reads):
         offloader = spec.build_store()
     assert buffered_reads == [] and direct_reads == []
@@ -1182,10 +1177,10 @@ def test_model_spec_entries_bind_factory_shell_without_reading_weights(
         cache.clear()
 
 
-def test_model_spec_entries_rejects_mismatched_shell_before_install(tmp_path: Path) -> None:
-    manifest, _weight, _bias = _write_linear_checkpoint(tmp_path)
+def test_model_spec_state_dict_rejects_mismatched_shell_before_install(tmp_path: Path) -> None:
+    state_dict, _weight, _bias = _write_linear_checkpoint(tmp_path)
     shell = nn.Linear(4, 8, device="meta").eval().requires_grad_(False)
-    spec = ModelSpec(key="linear", factory=lambda: shell, state_dict_factory=lambda: _manifest_entries(manifest))
+    spec = ModelSpec(key="linear", factory=lambda: shell, state_dict_factory=lambda: state_dict)
     with pytest.raises(ValueError, match="layout mismatch"):
         spec.build_store()
     assert shell.weight.is_meta and tuple(shell.weight.shape) == (8, 4)

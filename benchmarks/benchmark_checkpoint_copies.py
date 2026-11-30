@@ -187,12 +187,12 @@ def _private_overflow_phases(
 
 
 def _run(path: Path, device: torch.device, private_gib: float) -> dict[str, object]:
-    manifest = LazyStateDict.open(path)
+    state_dict = LazyStateDict.open(path)
     tensors: list[FileBackedTensor] = []
-    for name in manifest:
+    for name in state_dict:
         if name.startswith(EXCLUDED_PREFIXES):
             continue
-        entry = manifest[name]
+        entry = state_dict[name]
         tensors.append(entry.data if isinstance(entry, GgufEntry) else entry)
     chunks = list(_chunks(tensors))
     expected_edges = _expected_chunk_edges(chunks)

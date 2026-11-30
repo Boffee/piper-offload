@@ -1399,11 +1399,11 @@ class TestPackedAndSwizzledShardProjection:
                 "nv_s": nv_w.scale,
             },
         )
-        manifest = LazyStateDict.open(ckpt_path)
+        state_dict = LazyStateDict.open(ckpt_path)
         try:
             nv_loaded = PiperNVFP4Tensor(
-                manifest["nv_q"].read_cpu(),
-                manifest["nv_s"].read_cpu(),
+                state_dict["nv_q"].read_cpu(),
+                state_dict["nv_s"].read_cpu(),
                 nv_w.block_size,
                 nv_w.dtype,
                 torch.tensor(0.5, dtype=torch.float32),

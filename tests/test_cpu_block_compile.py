@@ -38,13 +38,13 @@ def test_cpu_compilation_preserves_quantized_checkpoint_storage(
     with torch.inference_mode():
         expected = [ref(value) for value in inputs]
 
-    manifest = LazyStateDict.open(path)
+    state_dict = LazyStateDict.open(path)
     entries = {
         f"blocks.{index}.proj.weight": QuantizedCheckpointTensor(
             int8.ConvRotInt8Tensor,
             storage={
-                "qdata": manifest[f"{index}.qdata"],
-                "scale": manifest[f"{index}.scale"],
+                "qdata": state_dict[f"{index}.qdata"],
+                "scale": state_dict[f"{index}.scale"],
             },
             metadata={
                 "group_size": 16,

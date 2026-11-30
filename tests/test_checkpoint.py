@@ -1,4 +1,4 @@
-"""Handle-free checkpoint manifests: header validation, safetensors/sharded indices, and reads."""
+"""Handle-free checkpoint state dicts covering header validation, safetensors/sharded indices, and reads."""
 
 import ctypes
 import json
@@ -75,11 +75,11 @@ def test_matches_safetensors_reader(sample) -> None:
     safetensors = pytest.importorskip("safetensors")
     path, tensors = sample
     with safetensors.safe_open(str(path), framework="pt", device="cpu") as reference:
-        manifest = LazyStateDict.open(path)
-        assert list(manifest.keys()) == list(reference.keys())
-        assert manifest.metadata() == reference.metadata()
+        state_dict = LazyStateDict.open(path)
+        assert list(state_dict.keys()) == list(reference.keys())
+        assert state_dict.metadata() == reference.metadata()
         for name in tensors:
-            entry = manifest[name]
+            entry = state_dict[name]
             assert isinstance(entry, FileBackedTensor)
             torch.testing.assert_close(entry.read_cpu(), reference.get_tensor(name))
             assert _TAGS[entry.dtype] == reference.get_slice(name).get_dtype()
@@ -155,9 +155,9 @@ def test_empty_tensor_at_a_shared_offset_is_valid_in_either_header_order(tmp_pat
         }
         path = tmp_path / f"{'-'.join(order)}.safetensors"
         _write_raw(path, {name: entries[name] for name in order}, b"\0" * 8)
-        manifest = LazyStateDict.open(path)
-        assert manifest["e"].shape == (0,)
-        assert manifest["w"].shape == (2,)
+        state_dict = LazyStateDict.open(path)
+        assert state_dict["e"].shape == (0,)
+        assert state_dict["w"].shape == (2,)
 
 
 def test_header_must_be_strict_utf8_starting_at_the_brace(tmp_path: Path) -> None:
@@ -180,11 +180,11 @@ def test_scalars_and_empty_tensors(tmp_path: Path) -> None:
     path = tmp_path / "edge.safetensors"
     tensors = {"scalar": torch.tensor(3.0, dtype=torch.float64), "empty": torch.empty(0, dtype=torch.int64)}
     _write(path, tensors)
-    manifest = LazyStateDict.open(path)
-    scalar = manifest["scalar"]
+    state_dict = LazyStateDict.open(path)
+    scalar = state_dict["scalar"]
     assert isinstance(scalar, FileBackedTensor)
     assert scalar.shape == () and scalar.nbytes == 8 and scalar.read_cpu().item() == 3.0
-    empty = manifest["empty"]
+    empty = state_dict["empty"]
     assert isinstance(empty, FileBackedTensor)
     assert empty.shape == (0,) and empty.dtype == torch.int64 and empty.nbytes == 0
 
@@ -202,15 +202,15 @@ def test_every_supported_dtype_round_trips(tmp_path: Path) -> None:
             tensors[tag] = base.to(dtype)
     assert "F8_E8M0" in tensors
     _write(path, tensors)
-    manifest = LazyStateDict.open(path)
+    state_dict = LazyStateDict.open(path)
     for tag, expected in tensors.items():
-        actual = manifest[tag].read_cpu()
+        actual = state_dict[tag].read_cpu()
         assert actual.dtype == expected.dtype
         assert _raw_bytes(actual) == _raw_bytes(expected)
 
 
 # ---------------------------------------------------------------------------
-# LazyStateDict (handle-free raw manifest)
+# LazyStateDict (handle-free state dict)
 # ---------------------------------------------------------------------------
 
 
@@ -221,7 +221,7 @@ def _write_index(path: Path, weight_map: dict[str, str], *, extra: dict[str, obj
     path.write_text(json.dumps(payload), encoding="utf-8")
 
 
-def test_public_exports_include_manifest_and_exclude_legacy_mmap_symbols() -> None:
+def test_public_exports_include_state_dict_and_exclude_legacy_mmap_symbols() -> None:
     top_all = set(piper_offload.__all__)
     assert {
         "CheckpointError",
@@ -253,44 +253,44 @@ def test_public_exports_include_manifest_and_exclude_legacy_mmap_symbols() -> No
     assert piper_offload.QuantizedCheckpointTensor is QuantizedCheckpointTensor
 
 
-def test_manifest_single_safetensors_mapping_metadata_and_reads(sample) -> None:
+def test_state_dict_single_safetensors_mapping_metadata_and_reads(sample) -> None:
     path, tensors = sample
-    with LazyStateDict.open(str(path)) as manifest:
-        assert isinstance(manifest, Mapping)
-        assert manifest.path == path
-        assert len(manifest) == len(tensors)
-        assert list(manifest) == sorted(tensors)
-        assert list(manifest.keys()) == sorted(tensors)
-        assert "block.0.weight" in manifest
-        assert "missing" not in manifest
-        assert manifest.get("missing") is None
+    with LazyStateDict.open(str(path)) as state_dict:
+        assert isinstance(state_dict, Mapping)
+        assert state_dict.path == path
+        assert len(state_dict) == len(tensors)
+        assert list(state_dict) == sorted(tensors)
+        assert list(state_dict.keys()) == sorted(tensors)
+        assert "block.0.weight" in state_dict
+        assert "missing" not in state_dict
+        assert state_dict.get("missing") is None
 
-        meta = manifest.metadata()
+        meta = state_dict.metadata()
         assert meta == {"format": "pt", "note": "hand-written"}
         assert meta is not None
         meta["format"] = "mutated"
-        assert manifest.metadata() == {"format": "pt", "note": "hand-written"}
+        assert state_dict.metadata() == {"format": "pt", "note": "hand-written"}
 
-        shard_meta = manifest.shard_metadata()
+        shard_meta = state_dict.shard_metadata()
         assert list(shard_meta) == [path.resolve()]
         assert shard_meta[path.resolve()] == {"format": "pt", "note": "hand-written"}
         assert shard_meta[path.resolve()] is not None
         shard_meta[path.resolve()]["note"] = "mutated"  # type: ignore[index]
-        assert manifest.shard_metadata()[path.resolve()] == {"format": "pt", "note": "hand-written"}
+        assert state_dict.shard_metadata()[path.resolve()] == {"format": "pt", "note": "hand-written"}
 
         refs: set[FileRef] = set()
         for name, expected in tensors.items():
-            entry = manifest[name]
+            entry = state_dict[name]
             assert isinstance(entry, FileBackedTensor)
             assert entry.dtype == expected.dtype
             assert entry.shape == expected.shape
             assert entry.nbytes == expected.numel() * expected.element_size()
-            assert entry.file_ref.path in manifest.shard_metadata()
+            assert entry.file_ref.path in state_dict.shard_metadata()
             refs.add(entry.file_ref)
 
-            raw = manifest.read_bytes(name, max_bytes=entry.nbytes)
+            raw = state_dict.read_bytes(name, max_bytes=entry.nbytes)
             assert raw == _raw_bytes(expected)
-            actual = manifest.read_tensor(name, max_bytes=entry.nbytes)
+            actual = state_dict.read_tensor(name, max_bytes=entry.nbytes)
             assert isinstance(actual, torch.Tensor)
             assert actual.dtype == expected.dtype
             assert actual.shape == expected.shape
@@ -298,24 +298,24 @@ def test_manifest_single_safetensors_mapping_metadata_and_reads(sample) -> None:
 
         assert len(refs) == 1
         with pytest.raises(KeyError, match="no tensor 'missing'"):
-            _ = manifest["missing"]
+            _ = state_dict["missing"]
 
     # close() / __exit__ are no-ops because no handle is retained.
-    manifest.close()
+    state_dict.close()
     torch.testing.assert_close(
-        manifest.read_tensor("block.0.weight", max_bytes=tensors["block.0.weight"].nbytes),
+        state_dict.read_tensor("block.0.weight", max_bytes=tensors["block.0.weight"].nbytes),
         tensors["block.0.weight"],
     )
 
 
-def test_manifest_single_safetensors_scalars_empty_and_all_dtypes(tmp_path: Path) -> None:
+def test_state_dict_single_safetensors_scalars_empty_and_all_dtypes(tmp_path: Path) -> None:
     empty_ckpt = tmp_path / "empty_file.safetensors"
     _write_raw(empty_ckpt, {}, b"")
-    empty_manifest = LazyStateDict.open(empty_ckpt)
-    assert len(empty_manifest) == 0
-    assert list(empty_manifest) == []
-    assert empty_manifest.metadata() is None
-    assert empty_manifest.shard_metadata() == {empty_ckpt.resolve(): None}
+    empty_state_dict = LazyStateDict.open(empty_ckpt)
+    assert len(empty_state_dict) == 0
+    assert list(empty_state_dict) == []
+    assert empty_state_dict.metadata() is None
+    assert empty_state_dict.shard_metadata() == {empty_ckpt.resolve(): None}
 
     edge_ckpt = tmp_path / "edge.safetensors"
     tensors = {
@@ -324,24 +324,24 @@ def test_manifest_single_safetensors_scalars_empty_and_all_dtypes(tmp_path: Path
         "empty_1d": torch.empty(0, dtype=torch.int64),
     }
     _write(edge_ckpt, tensors)
-    manifest = LazyStateDict.open(edge_ckpt)
-    assert manifest.metadata() is None
+    state_dict = LazyStateDict.open(edge_ckpt)
+    assert state_dict.metadata() is None
 
-    scalar_entry = manifest["scalar"]
+    scalar_entry = state_dict["scalar"]
     assert isinstance(scalar_entry, FileBackedTensor)
     assert scalar_entry.shape == ()
     assert scalar_entry.ndim == 0
     assert scalar_entry.numel == 1
     assert scalar_entry.nbytes == 8
-    scalar_val = manifest.read_tensor("scalar", max_bytes=8)
+    scalar_val = state_dict.read_tensor("scalar", max_bytes=8)
     assert scalar_val.shape == () and scalar_val.item() == 3.5
 
-    empty_entry = manifest["empty_2d"]
+    empty_entry = state_dict["empty_2d"]
     assert isinstance(empty_entry, FileBackedTensor)
     assert empty_entry.shape == (0, 5)
     assert empty_entry.nbytes == 0
-    assert manifest.read_bytes("empty_2d", max_bytes=0) == b""
-    empty_val = manifest.read_tensor("empty_2d", max_bytes=0)
+    assert state_dict.read_bytes("empty_2d", max_bytes=0) == b""
+    empty_val = state_dict.read_tensor("empty_2d", max_bytes=0)
     assert empty_val.shape == (0, 5) and empty_val.dtype == torch.float16
 
     # All supported safetensors dtypes round-trip identically.
@@ -356,31 +356,31 @@ def test_manifest_single_safetensors_scalars_empty_and_all_dtypes(tmp_path: Path
         else:
             dtype_tensors[tag] = base.to(dtype)
     _write(dtype_ckpt, dtype_tensors)
-    dtype_manifest = LazyStateDict.open(dtype_ckpt)
+    dtype_state_dict = LazyStateDict.open(dtype_ckpt)
     for tag, expected in dtype_tensors.items():
-        actual = dtype_manifest.read_tensor(tag, max_bytes=expected.nbytes)
+        actual = dtype_state_dict.read_tensor(tag, max_bytes=expected.nbytes)
         assert actual.dtype == expected.dtype
         assert _raw_bytes(actual) == _raw_bytes(expected)
 
 
-def test_manifest_read_bytes_and_read_tensor_enforce_max_bytes_upfront(
+def test_state_dict_read_bytes_and_read_tensor_enforce_max_bytes_upfront(
     sample, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     path, tensors = sample
-    manifest = LazyStateDict.open(path)
+    state_dict = LazyStateDict.open(path)
     weight = tensors["block.0.weight"]
     assert weight.nbytes == 96
 
     # max_bytes is required and must be a non-negative int.
     with pytest.raises(TypeError):
-        manifest.read_bytes("block.0.weight")  # type: ignore[call-arg]
+        state_dict.read_bytes("block.0.weight")  # type: ignore[call-arg]
     with pytest.raises(TypeError):
-        manifest.read_tensor("block.0.weight")  # type: ignore[call-arg]
+        state_dict.read_tensor("block.0.weight")  # type: ignore[call-arg]
     for bad in (-1, True, None):
         with pytest.raises(ValueError, match="max_bytes"):
-            manifest.read_bytes("block.0.weight", max_bytes=bad)  # type: ignore[arg-type]
+            state_dict.read_bytes("block.0.weight", max_bytes=bad)  # type: ignore[arg-type]
         with pytest.raises(ValueError, match="max_bytes"):
-            manifest.read_tensor("block.0.weight", max_bytes=bad)  # type: ignore[arg-type]
+            state_dict.read_tensor("block.0.weight", max_bytes=bad)  # type: ignore[arg-type]
 
     # Over-cap calls fail BEFORE any disk read or allocation.
     def fail_io(*_args: object, **_kwargs: object) -> None:
@@ -390,17 +390,17 @@ def test_manifest_read_bytes_and_read_tensor_enforce_max_bytes_upfront(
         patch.setattr(file_tensor_module, "open_verified_file_ref", fail_io)
         patch.setattr(file_tensor_module, "_read_opened_exact", fail_io)
         with pytest.raises(ValueError, match="exceeding max_bytes=95"):
-            manifest.read_bytes("block.0.weight", max_bytes=95)
+            state_dict.read_bytes("block.0.weight", max_bytes=95)
         with pytest.raises(ValueError, match="exceeding max_bytes=0"):
-            manifest.read_tensor("block.0.weight", max_bytes=0)
+            state_dict.read_tensor("block.0.weight", max_bytes=0)
 
-    # Zero stateful manifest-wide counter: repeated bounded reads keep succeeding.
+    # Zero stateful state-dict-wide counter: repeated bounded reads keep succeeding.
     for _ in range(4):
-        assert len(manifest.read_bytes("block.0.weight", max_bytes=96)) == 96
-        torch.testing.assert_close(manifest.read_tensor("block.0.weight", max_bytes=96), weight)
+        assert len(state_dict.read_bytes("block.0.weight", max_bytes=96)) == 96
+        torch.testing.assert_close(state_dict.read_tensor("block.0.weight", max_bytes=96), weight)
 
 
-def test_manifest_single_safetensors_allows_immediate_os_replace_and_detects_replacement(
+def test_state_dict_single_safetensors_allows_immediate_os_replace_and_detects_replacement(
     tmp_path: Path,
 ) -> None:
     def make_pair(stem: str) -> tuple[Path, Path]:
@@ -439,14 +439,14 @@ def test_manifest_single_safetensors_allows_immediate_os_replace_and_detects_rep
 
 
 @pytest.mark.parametrize(("header", "data", "message"), _BAD_HEADERS)
-def test_manifest_rejects_malformed_safetensors_headers(tmp_path: Path, header, data, message) -> None:
+def test_state_dict_rejects_malformed_safetensors_headers(tmp_path: Path, header, data, message) -> None:
     path = tmp_path / "bad.safetensors"
     _write_raw(path, header, data)
     with pytest.raises(CheckpointError, match=message):
         LazyStateDict.open(path)
 
 
-def test_manifest_sharded_index_authoritative_weight_map_and_metadata(
+def test_state_dict_sharded_index_authoritative_weight_map_and_metadata(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     shard1 = tmp_path / "model-00001-of-00002.safetensors"
@@ -505,25 +505,25 @@ def test_manifest_sharded_index_authoritative_weight_map_and_metadata(
 
     monkeypatch.setattr(checkpoint_module, "_read_safetensors_file", tracked_read)
 
-    manifest = LazyStateDict.open(index_path)
+    state_dict = LazyStateDict.open(index_path)
     assert open_counts == {shard1.resolve(): 1, shard2.resolve(): 1}
-    assert list(manifest) == ["a", "b", "empty", "scalar"]
-    assert "unindexed_only_1" not in manifest
-    assert "unindexed_only_2" not in manifest
+    assert list(state_dict) == ["a", "b", "empty", "scalar"]
+    assert "unindexed_only_1" not in state_dict
+    assert "unindexed_only_2" not in state_dict
 
     # "b" comes strictly from shard2 despite existing as an unindexed duplicate in shard1.
-    assert manifest["a"].file_ref.path == shard1.resolve()
-    assert manifest["scalar"].file_ref.path == shard1.resolve()
-    assert manifest["b"].file_ref.path == shard2.resolve()
-    assert manifest["empty"].file_ref.path == shard2.resolve()
-    torch.testing.assert_close(manifest.read_tensor("a", max_bytes=w1.nbytes), w1)
-    torch.testing.assert_close(manifest.read_tensor("b", max_bytes=w2.nbytes), w2)
-    assert manifest.read_tensor("scalar", max_bytes=8).item() == 7.0
-    assert manifest.read_tensor("empty", max_bytes=0).shape == (0, 4)
+    assert state_dict["a"].file_ref.path == shard1.resolve()
+    assert state_dict["scalar"].file_ref.path == shard1.resolve()
+    assert state_dict["b"].file_ref.path == shard2.resolve()
+    assert state_dict["empty"].file_ref.path == shard2.resolve()
+    torch.testing.assert_close(state_dict.read_tensor("a", max_bytes=w1.nbytes), w1)
+    torch.testing.assert_close(state_dict.read_tensor("b", max_bytes=w2.nbytes), w2)
+    assert state_dict.read_tensor("scalar", max_bytes=8).item() == 7.0
+    assert state_dict.read_tensor("empty", max_bytes=0).shape == (0, 4)
 
     # Shards have differing __metadata__, so shard_metadata() records each while metadata() returns None.
-    assert manifest.metadata() is None
-    assert manifest.shard_metadata() == {
+    assert state_dict.metadata() is None
+    assert state_dict.shard_metadata() == {
         shard1.resolve(): {"format": "pt", "shard": "1"},
         shard2.resolve(): {"format": "pt", "shard": "2"},
     }
@@ -532,12 +532,12 @@ def test_manifest_sharded_index_authoritative_weight_map_and_metadata(
     repl1 = tmp_path / "repl1.safetensors"
     _write(repl1, {"a": w1 + 5.0, "scalar": scalar + 1.0}, {"format": "pt"})
     repl1.replace(shard1)
-    torch.testing.assert_close(manifest.read_tensor("b", max_bytes=w2.nbytes), w2)
+    torch.testing.assert_close(state_dict.read_tensor("b", max_bytes=w2.nbytes), w2)
     with pytest.raises(OSError, match="changed since FileRef was captured"):
-        manifest.read_tensor("a", max_bytes=w1.nbytes)
+        state_dict.read_tensor("a", max_bytes=w1.nbytes)
 
 
-def test_manifest_sharded_metadata_consistency_cases(tmp_path: Path) -> None:
+def test_state_dict_sharded_metadata_consistency_cases(tmp_path: Path) -> None:
     s1 = tmp_path / "s1.safetensors"
     s2 = tmp_path / "s2.safetensors"
     idx = tmp_path / "model.safetensors.index.json"
@@ -563,7 +563,7 @@ def test_manifest_sharded_metadata_consistency_cases(tmp_path: Path) -> None:
     assert m_none.shard_metadata() == {s1.resolve(): None, s2.resolve(): None}
 
 
-def test_manifest_sharded_rejects_key_missing_from_assigned_shard_even_if_in_another(tmp_path: Path) -> None:
+def test_state_dict_sharded_rejects_key_missing_from_assigned_shard_even_if_in_another(tmp_path: Path) -> None:
     shard1 = tmp_path / "shard1.safetensors"
     shard2 = tmp_path / "shard2.safetensors"
     _write(shard1, {"a": torch.ones(2), "b": torch.ones(2)})
@@ -592,14 +592,14 @@ def test_manifest_sharded_rejects_key_missing_from_assigned_shard_even_if_in_ano
         (b'{"weight_map": {"a": ""}}', "non-empty shard path string"),
     ],
 )
-def test_manifest_sharded_rejects_malformed_index_json(tmp_path: Path, raw_bytes: bytes, match: str) -> None:
+def test_state_dict_sharded_rejects_malformed_index_json(tmp_path: Path, raw_bytes: bytes, match: str) -> None:
     idx = tmp_path / "bad.safetensors.index.json"
     idx.write_bytes(raw_bytes)
     with pytest.raises(CheckpointError, match=match):
         LazyStateDict.open(idx)
 
 
-def test_manifest_sharded_rejects_path_traversal_absolute_and_bad_targets(
+def test_state_dict_sharded_rejects_path_traversal_absolute_and_bad_targets(
     tmp_path: Path,
 ) -> None:
     outside = tmp_path / "outside.safetensors"
@@ -660,7 +660,7 @@ def test_manifest_sharded_rejects_path_traversal_absolute_and_bad_targets(
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX relative symlink layout")
-def test_manifest_sharded_supports_hf_hub_snapshot_symlink_layout(tmp_path: Path) -> None:
+def test_state_dict_sharded_supports_hf_hub_snapshot_symlink_layout(tmp_path: Path) -> None:
     blobs = tmp_path / "cache" / "blobs"
     snapshot = tmp_path / "cache" / "snapshots" / "rev1"
     blobs.mkdir(parents=True)
@@ -689,22 +689,22 @@ def test_manifest_sharded_supports_hf_hub_snapshot_symlink_layout(tmp_path: Path
     snapshot_s1.symlink_to(Path("../../blobs/1111aaaa"))
     snapshot_s2.symlink_to(Path("../../blobs/2222bbbb"))
 
-    manifest = LazyStateDict.open(snapshot_idx)
-    assert list(manifest) == ["a", "b"]
-    assert manifest["a"].file_ref.path == blob_s1.resolve()
-    assert manifest["b"].file_ref.path == blob_s2.resolve()
-    torch.testing.assert_close(manifest.read_tensor("a", max_bytes=w1.nbytes), w1)
-    torch.testing.assert_close(manifest.read_tensor("b", max_bytes=w2.nbytes), w2)
-    assert manifest.read_bytes("a", max_bytes=w1.nbytes) == _raw_bytes(w1)
-    assert manifest.metadata() is None
-    assert manifest.shard_metadata() == {
+    state_dict = LazyStateDict.open(snapshot_idx)
+    assert list(state_dict) == ["a", "b"]
+    assert state_dict["a"].file_ref.path == blob_s1.resolve()
+    assert state_dict["b"].file_ref.path == blob_s2.resolve()
+    torch.testing.assert_close(state_dict.read_tensor("a", max_bytes=w1.nbytes), w1)
+    torch.testing.assert_close(state_dict.read_tensor("b", max_bytes=w2.nbytes), w2)
+    assert state_dict.read_bytes("a", max_bytes=w1.nbytes) == _raw_bytes(w1)
+    assert state_dict.metadata() is None
+    assert state_dict.shard_metadata() == {
         blob_s1.resolve(): {"format": "pt", "shard": "1"},
         blob_s2.resolve(): {"format": "pt", "shard": "2"},
     }
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX mkfifo required")
-def test_manifest_rejects_posix_fifo_without_blocking(tmp_path: Path) -> None:
+def test_state_dict_rejects_posix_fifo_without_blocking(tmp_path: Path) -> None:
     fifo_ckpt = tmp_path / "model.safetensors"
     fifo_idx = tmp_path / "model.safetensors.index.json"
     fifo_gguf = tmp_path / "model.gguf"

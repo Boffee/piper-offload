@@ -58,14 +58,10 @@ _INPUT_SUFFIXES: tuple[tuple[str, str, _InputPart], ...] = (
 class Adapter:
     """Reusable immutable host-backed model adapter resource.
 
-    Build once with :meth:`from_state_dict` from frozen PyTorch tensors and/or
-    handle-free checkpoint entries (``FileBackedTensor`` and ``QuantizedCheckpointTensor``)
-    without reading weight payloads at capture
-    time; :meth:`from_state_dict` is the same constructor for in-memory state
-    dicts. Exact
+    :meth:`from_state_dict` accepts frozen PyTorch tensors, :class:`FileBackedTensor`
+    descriptors, and :class:`QuantizedCheckpointTensor` descriptors in one mapping.
     LoRA and delta suffixes identify low-rank factors and full-rank additive
-    updates; every other key is the complete value for an exact-name meta
-    parameter.
+    updates. Every other key supplies the complete value for a meta parameter.
     CPU inputs are validated and captured into host storage without copying
     compatible complete allocations or non-empty views into non-resizable
     storage; device tensors and incompatible CPU layouts are copied. File-backed
@@ -88,7 +84,7 @@ class Adapter:
     Merge application can combine one value with deltas from other adapters,
     validating their arithmetic against the supplied representation.
 
-    ``state_dict`` and ``entries`` keys must already use model parameter paths.
+    State dict keys must already use model parameter paths.
     Any key remapping and removal of non-adapter metadata are the caller's
     responsibility.
 

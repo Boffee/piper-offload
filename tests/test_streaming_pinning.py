@@ -78,8 +78,8 @@ def _make_file_offloader(
 ) -> tuple[ModelOffloader, _BlockModel]:
     ckpt_path = tmp_path / name
     _write_safetensors(ckpt_path, {k: v.detach().cpu() for k, v in model.state_dict().items()})
-    manifest = LazyStateDict.open(ckpt_path)
-    store = ModelStore.from_state_dict({k: manifest[k] for k in manifest})
+    state_dict = LazyStateDict.open(ckpt_path)
+    store = ModelStore.from_state_dict({k: state_dict[k] for k in state_dict})
     shell = _BlockModel(
         num_blocks=len(model.blocks),
         width=model.blocks[0].proj.in_features,
@@ -317,10 +317,10 @@ def test_quantized_replacements_pin_payload_and_metadata_without_conversion(
     }
     ckpt_path = tmp_path / f"{kind}.safetensors"
     _write_safetensors(ckpt_path, raw_tensors)
-    manifest = LazyStateDict.open(ckpt_path)
+    state_dict = LazyStateDict.open(ckpt_path)
     q_entry = QuantizedCheckpointTensor(
         host_state.meta.wrapper_type,
-        storage={name: manifest[name] for name in raw_tensors},
+        storage={name: state_dict[name] for name in raw_tensors},
         metadata=dict(host_state.meta.metadata),
     )
     backing = ParameterValue.from_entry(q_entry).backing
@@ -497,8 +497,8 @@ def _resident_engine(model: nn.Module, mode: str):
 def _resident_file_engine(tmp_path: Path, model: _BlockModel, mode: str):
     ckpt_path = tmp_path / f"resident_{mode}.safetensors"
     _write_safetensors(ckpt_path, {k: v.detach().cpu() for k, v in model.state_dict().items()})
-    manifest = LazyStateDict.open(ckpt_path)
-    store = ModelStore.from_state_dict({k: manifest[k] for k in manifest})
+    state_dict = LazyStateDict.open(ckpt_path)
+    store = ModelStore.from_state_dict({k: state_dict[k] for k in state_dict})
     shell = _BlockModel(
         num_blocks=len(model.blocks),
         width=model.blocks[0].proj.in_features,
@@ -644,8 +644,8 @@ def test_file_tensor_checkpoint_streams_from_owned_copies(compiled, pins, tmp_pa
     expected = ref(inputs)
     path = tmp_path / "model.safetensors"
     _write_safetensors(Path(path), ref.state_dict())
-    manifest = LazyStateDict.open(path)
-    entries = {name: manifest[name] for name in manifest}
+    state_dict = LazyStateDict.open(path)
+    entries = {name: state_dict[name] for name in state_dict}
     with torch.device("meta"):
         model = _BlockModel(width=64)
     store = ModelStore.from_state_dict(entries)
@@ -695,8 +695,8 @@ def _sample_lora_adapter(tmp_path: Path) -> Adapter:
         state[f"blocks.{index}.proj.lora_B.weight"] = torch.randn(8, 2)
     path = tmp_path / "lora.safetensors"
     _write_safetensors(path, state)
-    manifest = LazyStateDict.open(path)
-    return Adapter.from_state_dict({name: manifest[name] for name in manifest})
+    state_dict = LazyStateDict.open(path)
+    return Adapter.from_state_dict({name: state_dict[name] for name in state_dict})
 
 
 def _factor_tensors(adapter: Adapter):
@@ -790,8 +790,8 @@ def test_rotating_file_tensor_models_promotes_between_tier2a_and_tier2b(tmp_path
         expected = ref(inputs)
         path = tmp_path / f"{name}.safetensors"
         _write_safetensors(Path(path), ref.state_dict())
-        manifest = LazyStateDict.open(path)
-        entries = {key: manifest[key] for key in manifest}
+        state_dict = LazyStateDict.open(path)
+        entries = {key: state_dict[key] for key in state_dict}
         with torch.device("meta"):
             shell = _BlockModel(num_blocks=2, width=64)
         store = ModelStore.from_state_dict(entries)

@@ -1,4 +1,4 @@
-"""Handle-free quantized entry descriptors backed by :class:`FileBackedTensor` and CPU scalars."""
+"""Quantized checkpoint tensors backed by file ranges or frozen CPU tensors."""
 
 from __future__ import annotations
 

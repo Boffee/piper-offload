@@ -127,14 +127,14 @@ def _save_quant_slots(
     return weight, key_map
 
 
-def _quant_entry_from_manifest(
-    manifest: LazyStateDict,
+def _quant_entry_from_state_dict(
+    state_dict: LazyStateDict,
     weight: QuantizedWeight,
     key_map: dict[str, str],
 ) -> QuantizedCheckpointTensor:
     _, meta = weight.as_storage()
     storage: dict[str, FileBackedTensor | torch.Tensor] = {
-        slot: cast(FileBackedTensor, manifest[key]) for slot, key in key_map.items()
+        slot: cast(FileBackedTensor, state_dict[key]) for slot, key in key_map.items()
     }
     return QuantizedCheckpointTensor(type(weight), storage, meta, tuple(weight.shape))
 
@@ -280,17 +280,17 @@ def _create_multi_format_dtensor_fixture(tmp_path: Path) -> tuple[
     }
     ckpt = tmp_path / "dtensor_formats.safetensors"
     _write_safetensors(ckpt, raw)
-    manifest = LazyStateDict.open(ckpt)
+    state_dict = LazyStateDict.open(ckpt)
     entries: dict[str, QuantizedCheckpointTensor | FileBackedTensor] = {
-        "dense": cast(FileBackedTensor, manifest["dense"]),
+        "dense": cast(FileBackedTensor, state_dict["dense"]),
     }
     refs: dict[str, torch.Tensor] = {"dense": dense}
     shapes: dict[str, tuple[int, ...]] = {"dense": tuple(dense.shape)}
     for name, (weight, key_map) in quant_specs.items():
-        entries[name] = _quant_entry_from_manifest(manifest, weight, key_map)
+        entries[name] = _quant_entry_from_state_dict(state_dict, weight, key_map)
         refs[name] = _dequantize_cpu(weight)
         shapes[name] = tuple(weight.shape)
-    return manifest, refs, entries, shapes
+    return state_dict, refs, entries, shapes
 
 
 def _bind_multi_shell(
@@ -501,7 +501,7 @@ def test_dtensor_variable_row_convrot_trellis_entry_shard0_cpu_and_shard1_zero_r
     ckpt = tmp_path / "var128.safetensors"
     _write_safetensors(ckpt, raw)
     st = LazyStateDict.open(ckpt)
-    store = ModelStore.from_state_dict({"w": _quant_entry_from_manifest(st, w, km)})
+    store = ModelStore.from_state_dict({"w": _quant_entry_from_state_dict(st, w, km)})
 
     def run_s0(rank: int) -> bool:
         mesh = DeviceMesh("cpu", [0, 1])
@@ -549,7 +549,7 @@ def test_dtensor_variable_row_convrot_trellis_entry_shard0_cuda(tmp_path: Path) 
     _, km = _save_quant_slots("var_cu", w, raw)
     ckpt = tmp_path / "var_cu.safetensors"
     _write_safetensors(ckpt, raw)
-    file_store = ModelStore.from_state_dict({"w": _quant_entry_from_manifest(LazyStateDict.open(ckpt), w, km)})
+    file_store = ModelStore.from_state_dict({"w": _quant_entry_from_state_dict(LazyStateDict.open(ckpt), w, km)})
     ram_store = ModelStore.from_state_dict({"w": w})
     x = torch.randn(2, 128, dtype=torch.bfloat16, device="cuda:0")
 
@@ -591,16 +591,16 @@ def test_dtensor_file_entries_noncontiguous_and_source_rejections_zero_reads(
     from torch.distributed.device_mesh import DeviceMesh
     from torch.distributed.tensor import Shard
 
-    manifest, _, entries, shapes = _create_multi_format_dtensor_fixture(tmp_path)
+    state_dict, _, entries, shapes = _create_multi_format_dtensor_fixture(tmp_path)
     gguf_path = tmp_path / "weights.gguf"
     gguf_path.write_bytes(_GGUF_FIXTURE.read_bytes())
     gg_entry = LazyStateDict.open(gguf_path)["weight"]
     tr_entry = QuantizedCheckpointTensor(
         ConvRotTrellisTensor,
         storage={
-            "bitstreams": cast(FileBackedTensor, manifest["tr_unif.bitstreams"]),
-            "block_scales": cast(FileBackedTensor, manifest["tr_unif.block_scales"]),
-            "scale": cast(FileBackedTensor, manifest["tr_unif.scale"]),
+            "bitstreams": cast(FileBackedTensor, state_dict["tr_unif.bitstreams"]),
+            "block_scales": cast(FileBackedTensor, state_dict["tr_unif.block_scales"]),
+            "scale": cast(FileBackedTensor, state_dict["tr_unif.scale"]),
         },
         metadata={"block_size": 16, "group_size": 64, "dtype": torch.bfloat16},
         active_type=ConvRotInt8Tensor,
@@ -757,7 +757,7 @@ def test_dtensor_uneven_multirank_consistency(tmp_path: Path) -> None:
     st_4x1, st_3x64 = ModelStore.from_state_dict({"w": m["t_4x1"]}), ModelStore.from_state_dict({"w": m["t_3x64"]})
     st_4x3, st_3x6 = ModelStore.from_state_dict({"w": m["t_4x3"]}), ModelStore.from_state_dict({"w": m["t_3x6"]})
     st_2x6 = ModelStore.from_state_dict({"w": m["t_2x6"]})
-    st_moe3 = ModelStore.from_state_dict({"w": _quant_entry_from_manifest(m, nv_moe3, km_moe3)})
+    st_moe3 = ModelStore.from_state_dict({"w": _quant_entry_from_state_dict(m, nv_moe3, km_moe3)})
     st_3x6_ram = ModelStore.from_state_dict({"w": t_3x6})
     delta_3x6 = ParameterDelta.from_entries(dense=cast(FileBackedTensor, m["t_3x6"])).scaled(1.0)
 
@@ -921,7 +921,7 @@ def test_dtensor_nvfp4_swizzled_tail_block_shard0(tmp_path: Path) -> None:
     ckpt = tmp_path / "tail.safetensors"
     _write_safetensors(ckpt, raw)
     m_tail = LazyStateDict.open(ckpt)
-    st_tail = ModelStore.from_state_dict({"tail": _quant_entry_from_manifest(m_tail, nv_tail, km_tail)})
+    st_tail = ModelStore.from_state_dict({"tail": _quant_entry_from_state_dict(m_tail, nv_tail, km_tail)})
     tail_ref = nv_tail.dequantize()
 
     def check_tail(_rank: int) -> None:
@@ -984,10 +984,10 @@ def test_dtensor_nvfp4_per_expert_scale_scalar_and_misaligned_precedence(tmp_pat
     m = LazyStateDict.open(ckpt)
 
     st_main = ModelStore.from_state_dict({
-        "moe": _quant_entry_from_manifest(m, nv_moe_3d_scale, km_moe),
+        "moe": _quant_entry_from_state_dict(m, nv_moe_3d_scale, km_moe),
         "scalar": m["scalar"],
     })
-    crnv_host = HostParam.from_entry(_quant_entry_from_manifest(m, cr_nv, km_crnv))
+    crnv_host = HostParam.from_entry(_quant_entry_from_state_dict(m, cr_nv, km_crnv))
     moe_ref = nv_moe_3d_scale.dequantize()
 
     def check_rank2(rank: int) -> None:

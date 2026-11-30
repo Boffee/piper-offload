@@ -158,8 +158,8 @@ class TestDirectFileReaderPosix:
             t0 = torch.randn(31, 47, dtype=torch.bfloat16)
             t1 = torch.randint(0, 255, (19, 13), dtype=torch.uint8)
             _write_safetensors(st_path, {"a": t0, "b": t1})
-            manifest = LazyStateDict.open(st_path)
-            a_ft, b_ft = manifest["a"], manifest["b"]
+            state_dict = LazyStateDict.open(st_path)
+            a_ft, b_ft = state_dict["a"], state_dict["b"]
             assert isinstance(a_ft, FileBackedTensor) and isinstance(b_ft, FileBackedTensor)
             fs_a = a_ft._span()
             fs_b = b_ft._span()

@@ -267,8 +267,8 @@ def test_prepared_local_sources_reuse_host_views(tmp_path, monkeypatch):
     }
     path = tmp_path / "delta.safetensors"
     _write_safetensors(Path(path), sources)
-    manifest = LazyStateDict.open(path)
-    loaded = {name: manifest[name].read_cpu() for name in sources}
+    state_dict = LazyStateDict.open(path)
+    loaded = {name: state_dict[name].read_cpu() for name in sources}
     delta = ParameterDelta.from_tensors(**loaded)
     transform = build_parameter_transform(
         [delta.scaled(0.25)],
@@ -371,8 +371,8 @@ def test_broadcast_activation_restores_file_model_and_sources(
     path = tmp_path / "model-and-adapter.safetensors"
     _write_safetensors(Path(path), base | sources)
     original_bytes = path.read_bytes()
-    manifest = LazyStateDict.open(path)
-    entries = {name: manifest[name] for name in base | sources}
+    state_dict = LazyStateDict.open(path)
+    entries = {name: state_dict[name] for name in base | sources}
     with torch.device("meta"):
         model = _StackedModel()
     store = ModelStore.from_state_dict({name: entries[name] for name in base})

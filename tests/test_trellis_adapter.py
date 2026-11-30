@@ -616,14 +616,14 @@ class TestTrellisActivation:
                 "row_widths": bad_widths,
             },
         )
-        manifest = LazyStateDict.open(st_path)
+        state_dict = LazyStateDict.open(st_path)
         entry = QuantizedCheckpointTensor(
             ConvRotTrellisTensor,
             storage={
-                "bitstreams": manifest["bitstreams"],
-                "block_scales": manifest["block_scales"],
-                "scale": manifest["scale"],
-                "row_widths": manifest["row_widths"],
+                "bitstreams": state_dict["bitstreams"],
+                "block_scales": state_dict["block_scales"],
+                "scale": state_dict["scale"],
+                "row_widths": state_dict["row_widths"],
             },
             metadata={"block_size": BLOCK_SIZE, "group_size": GROUP_SIZE, "dtype": torch.bfloat16},
             active_type=ConvRotInt8Tensor,

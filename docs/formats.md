@@ -113,31 +113,40 @@ handles every `piper_kernels.weights.QuantizedWeight` subclass uniformly via the
   any `cpu_validated_slots` (such as variable-row trellis `row_widths`) are
   validated before GPU transcoding or CPU extraction.
 
+Use the `CheckpointTensor` protocol in converters that need a weight's logical
+`shape`, `dtype`, and `split(sizes, dim=0)`. For example,
+`q, k, v = weight.split((q_rows, k_rows, v_rows), dim=0)` works with a dense
+PyTorch tensor or either checkpoint descriptor. The sizes must cover all rows.
+For packed weights, the format's row layout determines which boundaries are
+valid. Swizzled NVFP4, for example, requires 128-row alignment at interior cuts.
+A split preserves the packed representation and may read small layout fields
+such as Trellis row widths.
+
 ## Load a GGUF checkpoint
 
 `LazyStateDict.open()` reads little-endian GGUF versions 2 and 3 without
 creating memory mappings or retaining open file descriptors. Iterate or call
-`keys()` to list names, including entries whose encoding Offload cannot load.
-Request only the names your model needs: accessing an unsupported entry raises
-`CheckpointError`. GGUF `metadata()` returns `None`.
+`keys()` to list every name. Looking up an unsupported encoding or a valid packed
+layout with the wrong rank or zero columns raises `CheckpointError`. Other
+weights in the file remain accessible. GGUF `metadata()` returns `None`.
 
 To inspect a supported weight without loading its bytes into RAM:
 
 ```python
 from piper_offload import LazyStateDict
 
-manifest = LazyStateDict.open("model.gguf")
-weight = manifest["weight"]
+state_dict = LazyStateDict.open("model.gguf")
+weight = state_dict["weight"]
 print(weight.shape, weight.nbytes)
 ```
 
-For a quantized entry, `manifest[name]` returns a `QuantizedCheckpointTensor` backed by
+For a quantized weight, `state_dict[name]` returns a `QuantizedCheckpointTensor` backed by
 `piper_kernels.weights.gguf.GgufTensor` whose `shape` (`logical_shape`)
 describes the logical weight, `nbytes` measures its packed checkpoint storage,
 and `storage["packed"]` is the handle-free `FileBackedTensor` of packed bytes.
 Plain F32, F16, and BF16 entries return `FileBackedTensor` descriptors. Pass entries
 directly to `ModelStore.from_state_dict()` to keep weights handle-free and lazy
-on disk, or call `entry.read_cpu()` / `manifest.read_tensor(name, max_bytes=...)`
+on disk, or call `weight.read_cpu()` / `state_dict.read_tensor(name, max_bytes=...)`
 when you need an explicit CPU `GgufTensor` or tensor. Encoded rows must remain
 intact when splitting or regrouping weights; `QuantizedCheckpointTensor.slice_rows(start, end)`
 slices contiguous rows in metadata without reading disk. See [memory](memory.md)

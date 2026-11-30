@@ -110,9 +110,9 @@ def _make_trellis_param(rows: int = 32, cols: int = 64, *, seed: int = 13) -> Co
 
 @dataclass
 class _AdapterDiskFixture:
-    base_manifest: LazyStateDict
-    adapter_manifest: LazyStateDict
-    gguf_manifest: LazyStateDict
+    base_state_dict: LazyStateDict
+    adapter_state_dict: LazyStateDict
+    gguf_state_dict: LazyStateDict
     base_dense: torch.Tensor
     bcast_base: torch.Tensor
     opt_dense: torch.Tensor
@@ -190,9 +190,9 @@ def _build_disk_fixture(tmp_path: Path) -> _AdapterDiskFixture:
     gguf_path.write_bytes(_GGUF_FIXTURE.read_bytes())
 
     return _AdapterDiskFixture(
-        base_manifest=LazyStateDict.open(base_path),
-        adapter_manifest=LazyStateDict.open(adapter_path),
-        gguf_manifest=LazyStateDict.open(gguf_path),
+        base_state_dict=LazyStateDict.open(base_path),
+        adapter_state_dict=LazyStateDict.open(adapter_path),
+        gguf_state_dict=LazyStateDict.open(gguf_path),
         base_dense=base_dense,
         bcast_base=bcast_base,
         opt_dense=opt_dense,
@@ -213,17 +213,17 @@ def _build_disk_fixture(tmp_path: Path) -> _AdapterDiskFixture:
     )
 
 
-def _cr_entry_from_manifest(fix: _AdapterDiskFixture) -> QuantizedCheckpointTensor:
+def _cr_entry_from_state_dict(fix: _AdapterDiskFixture) -> QuantizedCheckpointTensor:
     tensors, meta = fix.opt_cr.as_storage()
     storage: dict[str, FileBackedTensor | torch.Tensor] = {
-        slot: cast(FileBackedTensor, fix.adapter_manifest[f"opt_cr.{slot}"])
+        slot: cast(FileBackedTensor, fix.adapter_state_dict[f"opt_cr.{slot}"])
         for slot in tensors
     }
     return QuantizedCheckpointTensor(ConvRotInt8Tensor, storage, meta, tuple(fix.opt_cr.shape))
 
 
-def _trellis_entry_from_manifest(fix: _AdapterDiskFixture) -> QuantizedCheckpointTensor:
-    am = fix.adapter_manifest
+def _trellis_entry_from_state_dict(fix: _AdapterDiskFixture) -> QuantizedCheckpointTensor:
+    am = fix.adapter_state_dict
     return QuantizedCheckpointTensor(
         ConvRotTrellisTensor,
         storage={
@@ -245,7 +245,7 @@ def _assert_invalid_entries_fail_without_disk_reads(
     monkeypatch: pytest.MonkeyPatch,
     fix: _AdapterDiskFixture,
 ) -> None:
-    am = fix.adapter_manifest
+    am = fix.adapter_state_dict
     alpha_ref = cast(FileBackedTensor, am["l1.alpha"]).file_ref
     complex_alpha = FileBackedTensor(alpha_ref, 0, torch.complex64, (1,))
 
@@ -313,17 +313,17 @@ def _assert_invalid_entries_fail_without_disk_reads(
         })
 
 
-def test_adapter_from_entries_validation_and_bounded_alpha(
+def test_adapter_from_state_dict_validation_and_bounded_alpha(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     fix = _build_disk_fixture(tmp_path)
     _assert_invalid_entries_fail_without_disk_reads(monkeypatch, fix)
 
-    am = fix.adapter_manifest
-    cr_entry = _cr_entry_from_manifest(fix)
-    tr_entry = _trellis_entry_from_manifest(fix)
-    gg_entry = cast(QuantizedCheckpointTensor, fix.gguf_manifest["weight"])
+    am = fix.adapter_state_dict
+    cr_entry = _cr_entry_from_state_dict(fix)
+    tr_entry = _trellis_entry_from_state_dict(fix)
+    gg_entry = cast(QuantizedCheckpointTensor, fix.gguf_state_dict["weight"])
     entries: dict[str, AdapterEntry] = {
         "base.lora_A.weight": cast(FileBackedTensor, am["l1.a"]),
         "base.lora_B.weight": cast(FileBackedTensor, am["l1.b"]),
@@ -362,12 +362,12 @@ def test_direct_entry_factories_and_from_tensors_compat(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     fix = _build_disk_fixture(tmp_path)
-    am = fix.adapter_manifest
+    am = fix.adapter_state_dict
     ft_a = cast(FileBackedTensor, am["l1.a"])
     ft_b = cast(FileBackedTensor, am["l1.b"])
     ft_dense = cast(FileBackedTensor, am["l1.dense"])
     ft_val = cast(FileBackedTensor, am["opt.dense"])
-    cr_entry = _cr_entry_from_manifest(fix)
+    cr_entry = _cr_entry_from_state_dict(fix)
 
     with _spy_disk_reads(monkeypatch) as (buf_reads, dir_reads):
         lora = LoRAFactor.from_entries(ft_a, ft_b, alpha=4.0)
@@ -408,9 +408,9 @@ def test_direct_constructors_reject_bool_structured_and_integer_hosts(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     fix = _build_disk_fixture(tmp_path)
-    am = fix.adapter_manifest
+    am = fix.adapter_state_dict
     ft_a, ft_b = cast(FileBackedTensor, am["l1.a"]), cast(FileBackedTensor, am["l1.b"])
-    cr_host = HostParam.from_entry(_cr_entry_from_manifest(fix))
+    cr_host = HostParam.from_entry(_cr_entry_from_state_dict(fix))
     u8_host = HostParam.from_entry(cast(FileBackedTensor, am["bad_u8"]))
 
     with _spy_disk_reads(monkeypatch) as (buf_reads, dir_reads):
@@ -431,12 +431,12 @@ def test_direct_constructors_reject_bool_structured_and_integer_hosts(
     assert not buf_reads and not dir_reads
 
 
-def test_from_entries_rejects_invalid_in_memory_before_alpha_reads(
+def test_from_state_dict_rejects_invalid_in_memory_before_alpha_reads(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     fix = _build_disk_fixture(tmp_path)
-    am = fix.adapter_manifest
+    am = fix.adapter_state_dict
     first_target: dict[str, AdapterEntry] = {
         "a.lora_A.weight": cast(FileBackedTensor, am["l1.a"]),
         "a.lora_B.weight": cast(FileBackedTensor, am["l1.b"]),
@@ -614,10 +614,10 @@ def test_file_adapter_cuda_activation_resident_and_streamed(
     streamed: bool,
 ) -> None:
     fix = _build_disk_fixture(tmp_path)
-    bm, am = fix.base_manifest, fix.adapter_manifest
-    gg_entry = cast(QuantizedCheckpointTensor, fix.gguf_manifest["weight"])
+    bm, am = fix.base_state_dict, fix.adapter_state_dict
+    gg_entry = cast(QuantizedCheckpointTensor, fix.gguf_state_dict["weight"])
     gg_ram = gg_entry.read_cpu()
-    cr_entry = _cr_entry_from_manifest(fix)
+    cr_entry = _cr_entry_from_state_dict(fix)
 
     file_store = ModelStore.from_state_dict({
         "unit.base.weight": bm["base.weight"],
@@ -727,7 +727,7 @@ def test_file_adapter_cuda_activation_resident_and_streamed(
 @TRELLIS_CUDA
 def test_file_adapter_trellis_entry_value_cuda(tmp_path: Path) -> None:
     fix = _build_disk_fixture(tmp_path)
-    tr_entry = _trellis_entry_from_manifest(fix)
+    tr_entry = _trellis_entry_from_state_dict(fix)
 
     def make_shell(meta: bool, weight: Any = None) -> nn.Module:
         m = nn.Linear(64, 64, bias=False).requires_grad_(False)
@@ -772,7 +772,7 @@ def _make_merge_target_module(*, base: torch.Tensor, cr_target: Any, meta_target
 
 def test_file_adapter_merge_adapter_cpu_and_reuse(tmp_path: Path) -> None:
     fix = _build_disk_fixture(tmp_path)
-    am = fix.adapter_manifest
+    am = fix.adapter_state_dict
     adapter_file_1 = Adapter.from_state_dict({
         "dense.lora_A.weight": cast(FileBackedTensor, am["l1.a"]),
         "dense.lora_B.weight": cast(FileBackedTensor, am["l1.b"]),
@@ -815,7 +815,7 @@ def test_file_adapter_merge_adapter_cpu_and_reuse(tmp_path: Path) -> None:
 @CUDA
 def test_file_adapter_merge_adapter_cuda(tmp_path: Path) -> None:
     fix = _build_disk_fixture(tmp_path)
-    am = fix.adapter_manifest
+    am = fix.adapter_state_dict
     adapter_file = Adapter.from_state_dict({
         "dense.lora_A.weight": cast(FileBackedTensor, am["l1.a"]),
         "dense.lora_B.weight": cast(FileBackedTensor, am["l1.b"]),
@@ -911,10 +911,10 @@ def test_file_adapter_merge_adapter_entry_values_and_rejections(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     fix = _build_disk_fixture(tmp_path)
-    am = fix.adapter_manifest
-    cr_entry = _cr_entry_from_manifest(fix)
-    tr_entry = _trellis_entry_from_manifest(fix)
-    gg_entry = cast(QuantizedCheckpointTensor, fix.gguf_manifest["weight"])
+    am = fix.adapter_state_dict
+    cr_entry = _cr_entry_from_state_dict(fix)
+    tr_entry = _trellis_entry_from_state_dict(fix)
+    gg_entry = cast(QuantizedCheckpointTensor, fix.gguf_state_dict["weight"])
     fp8_path = tmp_path / "fp8.safetensors"
     _write_safetensors(fp8_path, {"w": torch.randn(32, 64, dtype=torch.bfloat16).to(torch.float8_e4m3fn)})
     fp8_ft = cast(FileBackedTensor, LazyStateDict.open(fp8_path)["w"])
@@ -967,7 +967,7 @@ def test_file_adapter_merge_adapter_entry_values_and_rejections(
 @CUDA
 def test_file_adapter_pin_leases_and_tier2a_reuse_cuda(tmp_path: Path) -> None:
     fix = _build_disk_fixture(tmp_path)
-    bm, am = fix.base_manifest, fix.adapter_manifest
+    bm, am = fix.base_state_dict, fix.adapter_state_dict
     file_store = ModelStore.from_state_dict({"unit.weight": bm["base.weight"]})
     ad_file = Adapter.from_state_dict({
         "unit.lora_A.weight": cast(FileBackedTensor, am["l1.a"]),
@@ -1030,7 +1030,7 @@ def test_empty_shard_file_localization_zero_disk_reads(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     fix = _build_disk_fixture(tmp_path)
-    am = fix.adapter_manifest
+    am = fix.adapter_state_dict
     ft_a = cast(FileBackedTensor, am["l1.a"])
     ft_b = cast(FileBackedTensor, am["l1.b"])
     ft_dense = cast(FileBackedTensor, am["l1.dense"])
@@ -1126,7 +1126,7 @@ def test_file_adapter_dtensor_replicate_and_sharded_guard(tmp_path: Path) -> Non
     from torch.distributed.tensor import Replicate, Shard
 
     fix = _build_disk_fixture(tmp_path)
-    am = fix.adapter_manifest
+    am = fix.adapter_state_dict
     ft_a, ft_b, ft_dense = (
         cast(FileBackedTensor, am["l1.a"]),
         cast(FileBackedTensor, am["l1.b"]),
@@ -1214,7 +1214,7 @@ def test_adapter_spec_builds_handle_free_entries_reading_only_alpha(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     fix = _build_disk_fixture(tmp_path)
-    am = fix.adapter_manifest
+    am = fix.adapter_state_dict
     spec = AdapterSpec(
         key="file-adapter",
         factory=lambda: {

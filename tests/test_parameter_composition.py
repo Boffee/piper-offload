@@ -627,9 +627,9 @@ def test_permanent_composition_preserves_file_value_and_delta(tmp_path):
     dense = torch.full((2, 3), 0.25)
     _write_safetensors(Path(path), {"value": source, "delta": dense})
     before = path.read_bytes()
-    manifest = LazyStateDict.open(path)
-    file_value = manifest["value"]
-    file_delta = manifest["delta"]
+    state_dict = LazyStateDict.open(path)
+    file_value = state_dict["value"]
+    file_delta = state_dict["delta"]
     assert isinstance(file_value, FileBackedTensor)
     assert isinstance(file_delta, FileBackedTensor)
     value = Adapter.from_state_dict({"weight": file_value}, scale_parameter_values=True)

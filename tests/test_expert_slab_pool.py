@@ -821,11 +821,11 @@ def test_file_tensor_host_inputs_cpu_and_cleanup(tmp_path: Path) -> None:
     _write_safetensors(ckpt_path, {"e0.up": up0, "e0.down": down0, "e0.scale": scale0})
 
     schema = SlotSchema({"up": 256, "down": 128}, {"scale": (torch.float32, (4,))})
-    manifest = LazyStateDict.open(ckpt_path)
+    state_dict = LazyStateDict.open(ckpt_path)
     e0_file = {
-        "up": manifest["e0.up"],
-        "down": manifest["e0.down"],
-        "scale": manifest["e0.scale"],
+        "up": state_dict["e0.up"],
+        "down": state_dict["e0.down"],
+        "scale": state_dict["e0.scale"],
     }
     with (
         Uint8DualArena(2048, device="cpu", alignment=256) as arena,
@@ -869,17 +869,17 @@ def test_cuda_file_tensor_bypass_and_decode_pinning(tmp_path: Path) -> None:
     schema = SlotSchema({"up": 256, "down": 128}, {"scale": (torch.float32, (4,))})
     pin_mgr = PinManager(max_pinned_bytes=64 * 1024 * 1024, max_private_bytes=0)
     try:
-        manifest = LazyStateDict.open(ckpt_path)
+        state_dict = LazyStateDict.open(ckpt_path)
         experts = [
             {
-                "up": manifest["e0.up"],
-                "down": manifest["e0.down"],
-                "scale": manifest["e0.scale"],
+                "up": state_dict["e0.up"],
+                "down": state_dict["e0.down"],
+                "scale": state_dict["e0.scale"],
             },
             {
-                "up": manifest["e1.up"],
-                "down": manifest["e1.down"],
-                "scale": manifest["e1.scale"],
+                "up": state_dict["e1.up"],
+                "down": state_dict["e1.down"],
+                "scale": state_dict["e1.scale"],
             },
         ]
         with (
@@ -953,9 +953,9 @@ def test_cuda_non_default_stream_prefetch_overlap_and_d2d(tmp_path: Path) -> Non
             for field, tensor in expert.items()
         },
     )
-    manifest = LazyStateDict.open(ckpt_path)
+    state_dict = LazyStateDict.open(ckpt_path)
     file_experts = [
-        {field: manifest[f"e{i}.{field}"] for field in ("up", "down", "scale")}
+        {field: state_dict[f"e{i}.{field}"] for field in ("up", "down", "scale")}
         for i in range(6)
     ]
     work_stream = torch.cuda.Stream(device=device)

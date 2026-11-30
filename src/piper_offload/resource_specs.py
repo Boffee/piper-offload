@@ -30,11 +30,10 @@ class ModelSpec[M: nn.Module]:
     transfers compatible pageable CPU storage to the cached runtime,
     preserving checkpoint-backed mappings.
 
-    With ``state_dict_factory``, the runtime's weights come from handle-free entries
-    instead: ``state_dict_factory`` returns the flat parameter/buffer mapping (for
-    example, from a :class:`~piper_offload.LazyStateDict`) and
-    ``factory`` returns a frozen shell, typically on ``meta``, whose names
-    match it. The spec builds
+    When supplied, ``state_dict_factory`` returns the runtime's flat mapping of
+    parameter and buffer names to tensors, such as a :class:`~piper_offload.LazyStateDict`.
+    The model ``factory`` then returns a frozen shell with matching names,
+    typically on ``meta``. The spec builds
     ``ModelStore.from_state_dict(state_dict_factory()).bind(factory(), config)`` without
     reading weight payloads. File-backed weights rest on ``meta`` until
     activation.
@@ -63,10 +62,10 @@ class ModelSpec[M: nn.Module]:
 
 @dataclass(frozen=True, kw_only=True, slots=True)
 class ModelStoreSpec:
-    """Reusable host-backing store resource built from a model or entry factory.
+    """Reusable host-backing store resource built from a frozen module or a state dict.
 
     ``factory`` runs once and returns either a frozen model, captured with
-    :meth:`ModelStore.from_module`, or a flat parameter/buffer entry mapping,
+    :meth:`ModelStore.from_module`, or a flat state dict,
     captured handle-free with :meth:`ModelStore.from_state_dict`. The resulting
     :class:`ModelStore` can be bound across multiple target models or offload
     configurations via :meth:`ModelStore.bind`.
@@ -90,10 +89,10 @@ class ModelStoreSpec:
 
 @dataclass(frozen=True, kw_only=True, slots=True)
 class AdapterSpec:
-    """Adapter resource built from a state-dict or entry factory.
+    """Adapter resource built from a state dict.
 
-    The factory returns tensors and/or handle-free entries forwarded to
-    :meth:`Adapter.from_state_dict`, together with ``dtype``; matching the
+    The factory returns a mapping of PyTorch tensors or checkpoint descriptors
+    for :meth:`Adapter.from_state_dict`. Matching ``dtype`` to the
     model's compute dtype avoids conversion work during merge staging.
     Compatible complete pageable CPU allocations and non-empty views into
     non-resizable storage transfer to the resource, so the caller must not

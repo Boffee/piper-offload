@@ -1,4 +1,4 @@
-"""Handle-free checkpoint manifests for safetensors, sharded indices, and GGUF.
+"""Lazy checkpoint state dicts for safetensors, sharded indices, and GGUF.
 
 ``LazyStateDict`` validates safetensors, sharded safetensors index, and
 GGUF v2/v3 headers, captures immutable :class:`FileRef` fingerprints, and
@@ -56,7 +56,7 @@ class CheckpointError(ValueError):
 
 
 @dataclass(frozen=True, slots=True)
-class _TensorEntry:
+class _TensorLayout:
     """Logical descriptor and byte layout parsed from a checkpoint header."""
 
     storage_dtype: torch.dtype
@@ -69,24 +69,17 @@ class _TensorEntry:
 
 
 @dataclass(frozen=True, slots=True)
-class _UnsupportedTensor:
-    """A GGUF tensor in an encoding Piper Kernels cannot convert; requesting it raises."""
+class _UnsupportedGgufTensor:
+    """Keep the key enumerable and report the reason when its value is requested."""
 
-    quant_type: int
-
-
-@dataclass(frozen=True, slots=True)
-class _UnsupportedGgufShape:
-    """A quantized GGUF tensor whose rank is not 2-D; requesting it raises."""
-
-    shape: tuple[int, ...]
+    reason: str
 
 
-type _StoredManifestEntry = FileBackedTensor | QuantizedCheckpointTensor | _UnsupportedTensor | _UnsupportedGgufShape
+type _StoredValue = FileBackedTensor | QuantizedCheckpointTensor | _UnsupportedGgufTensor
 
 
 class LazyStateDict(Mapping[str, FileBackedTensor | QuantizedCheckpointTensor]):
-    """Handle-free, raw manifest of tensors in a safetensors, sharded index, or GGUF checkpoint.
+    """Read-only mapping from checkpoint keys to handle-free tensor descriptors.
 
     :meth:`open` validates checkpoint headers, captures immutable
     :class:`FileRef` fingerprints, and closes every OS file descriptor before
@@ -103,8 +96,8 @@ class LazyStateDict(Mapping[str, FileBackedTensor | QuantizedCheckpointTensor]):
       ``mmap.mmap``), skip tokenizer metadata, emit :class:`FileBackedTensor` for
       plain floats (``F32``, ``F16``, ``BF16``) and :class:`QuantizedCheckpointTensor`
       (wrapping :class:`~piper_kernels.weights.gguf.GgufTensor`) for supported
-      2-D quantized matrices, and defer unsupported encodings or non-matrix
-      quantized shapes until entry access so selective loads can skip them.
+      2-D quantized matrices, and defer unsupported encodings or otherwise valid packed shapes
+      with the wrong rank or zero columns until lookup.
 
     Bounded inspection reads (:meth:`read_bytes` and :meth:`read_tensor`)
     always require an explicit ``max_bytes`` cap enforced before allocation,
@@ -116,11 +109,11 @@ class LazyStateDict(Mapping[str, FileBackedTensor | QuantizedCheckpointTensor]):
         self,
         *,
         path: Path,
-        entries: Mapping[str, _StoredManifestEntry],
+        entries: Mapping[str, _StoredValue],
         shard_metadata: Mapping[Path, dict[str, str] | None],
     ) -> None:
         self._path = path
-        self._entries: dict[str, _StoredManifestEntry] = dict(entries)
+        self._entries: dict[str, _StoredValue] = dict(entries)
         self._shard_metadata: dict[Path, dict[str, str] | None] = {
             shard: dict(meta) if meta is not None else None
             for shard, meta in shard_metadata.items()
@@ -128,7 +121,7 @@ class LazyStateDict(Mapping[str, FileBackedTensor | QuantizedCheckpointTensor]):
 
     @classmethod
     def open(cls, path: str | Path) -> Self:
-        """Open ``path``, validate its header(s), close all handles, and return a manifest."""
+        """Open ``path``, validate its header(s), close all file handles, and return a lazy state dict."""
         raw_path = Path(path)
         suffix = raw_path.suffix.lower()
         if suffix == ".json":
@@ -140,7 +133,7 @@ class LazyStateDict(Mapping[str, FileBackedTensor | QuantizedCheckpointTensor]):
     @classmethod
     def _open_safetensors(cls, raw_path: Path) -> Self:
         ref, raw_entries, metadata = _read_safetensors_file(raw_path)
-        entries: dict[str, _StoredManifestEntry] = {
+        entries = {
             name: FileBackedTensor(
                 file=ref,
                 offset=entry.offset,
@@ -203,8 +196,7 @@ class LazyStateDict(Mapping[str, FileBackedTensor | QuantizedCheckpointTensor]):
                 )
             shard_metadata[ref.path] = dict(shard_meta) if shard_meta is not None else None
 
-        sorted_entries: dict[str, _StoredManifestEntry] = dict(sorted(built_entries.items()))
-        return cls(path=raw_path, entries=sorted_entries, shard_metadata=shard_metadata)
+        return cls(path=raw_path, entries=dict(sorted(built_entries.items())), shard_metadata=shard_metadata)
 
     @classmethod
     def _open_gguf(cls, raw_path: Path) -> Self:
@@ -214,30 +206,27 @@ class LazyStateDict(Mapping[str, FileBackedTensor | QuantizedCheckpointTensor]):
             raw_entries = _read_gguf_header(file, ref.size)
             ref.verify_fd(fd)
 
-        entries: dict[str, _StoredManifestEntry] = {}
+        entries: dict[str, _StoredValue] = {}
         for name, raw in sorted(raw_entries.items()):
-            if isinstance(raw, _UnsupportedTensor):
+            if isinstance(raw, _UnsupportedGgufTensor):
                 entries[name] = raw
             elif raw.quant_type is not None:
-                if len(raw.shape) != 2 or raw.shape[1] == 0:
-                    entries[name] = _UnsupportedGgufShape(raw.shape)
-                else:
-                    assert raw.packed_shape is not None
-                    packed = FileBackedTensor(
-                        file=ref,
-                        offset=raw.offset,
-                        dtype=torch.uint8,
-                        shape=raw.packed_shape,
-                    )
-                    entries[name] = QuantizedCheckpointTensor(
-                        GgufTensor,
-                        storage={"packed": packed},
-                        metadata={
-                            "quant_type": GGUFQuantizationType(raw.quant_type),
-                            "dtype": torch.bfloat16,
-                        },
-                        logical_shape=(raw.shape[0], raw.shape[1]),
-                    )
+                assert raw.packed_shape is not None
+                packed = FileBackedTensor(
+                    file=ref,
+                    offset=raw.offset,
+                    dtype=torch.uint8,
+                    shape=raw.packed_shape,
+                )
+                entries[name] = QuantizedCheckpointTensor(
+                    GgufTensor,
+                    storage={"packed": packed},
+                    metadata={
+                        "quant_type": GGUFQuantizationType(raw.quant_type),
+                        "dtype": torch.bfloat16,
+                    },
+                    logical_shape=(raw.shape[0], raw.shape[1]),
+                )
             else:
                 entries[name] = FileBackedTensor(
                     file=ref,
@@ -249,7 +238,7 @@ class LazyStateDict(Mapping[str, FileBackedTensor | QuantizedCheckpointTensor]):
 
     @property
     def path(self) -> Path:
-        """Path to the checkpoint file or sharded index that produced this manifest."""
+        """Path to the checkpoint file or sharded index that backs this state dict."""
         return self._path
 
     def __enter__(self) -> Self:
@@ -266,14 +255,8 @@ class LazyStateDict(Mapping[str, FileBackedTensor | QuantizedCheckpointTensor]):
             entry = self._entries[name]
         except KeyError:
             raise KeyError(f"{self._path} has no tensor {name!r}") from None
-        if isinstance(entry, _UnsupportedTensor):
-            raise CheckpointError(f"unsupported GGUF quantization type {entry.quant_type!r} for {name!r}")
-        if isinstance(entry, _UnsupportedGgufShape):
-            if len(entry.shape) == 2 and entry.shape[1] == 0:
-                raise CheckpointError(
-                    f"quantized GGUF tensor {name!r} must have non-zero columns, got {entry.shape}"
-                )
-            raise CheckpointError(f"quantized GGUF tensor {name!r} must be a matrix, got {entry.shape}")
+        if isinstance(entry, _UnsupportedGgufTensor):
+            raise CheckpointError(entry.reason)
         return entry
 
     def __iter__(self) -> Iterator[str]:
@@ -487,7 +470,7 @@ class _GgufReader:
         self.skip(length)
 
 
-def _read_gguf_header(file: io.BufferedReader, size: int) -> dict[str, _TensorEntry | _UnsupportedTensor]:
+def _read_gguf_header(file: io.BufferedReader, size: int) -> dict[str, _TensorLayout | _UnsupportedGgufTensor]:
     """Tensor entries from a little-endian GGUF v2 or v3 header via buffered file reads.
 
     Reads the counts, the ``general.alignment`` value and each tensor's info
@@ -547,7 +530,7 @@ def _read_gguf_tensor_infos(reader: _GgufReader, tensor_count: int) -> list[tupl
     return infos
 
 
-def _parse_gguf_header(reader: _GgufReader, size: int) -> dict[str, _TensorEntry | _UnsupportedTensor]:
+def _parse_gguf_header(reader: _GgufReader, size: int) -> dict[str, _TensorLayout | _UnsupportedGgufTensor]:
     magic, version, tensor_count, metadata_count = _GGUF_PREFIX.unpack(reader.read_exact(_GGUF_PREFIX.size))
     if magic != b"GGUF":
         raise CheckpointError("not a GGUF file: it does not begin with 'GGUF'")
@@ -558,7 +541,7 @@ def _parse_gguf_header(reader: _GgufReader, size: int) -> dict[str, _TensorEntry
     alignment = _read_gguf_metadata_alignment(reader, metadata_count)
     infos = _read_gguf_tensor_infos(reader, tensor_count)
     data_start = -(-reader.pos // alignment) * alignment
-    entries: dict[str, _TensorEntry | _UnsupportedTensor] = {}
+    entries: dict[str, _TensorLayout | _UnsupportedGgufTensor] = {}
     for name, shape, quant_type, offset in infos:
         if name in entries:
             raise CheckpointError(f"duplicate GGUF tensor {name!r}")
@@ -600,7 +583,7 @@ def _skip_gguf_value(reader: _GgufReader, value_type: int, depth: int = 0) -> No
 
 def _gguf_entry(
     name: str, shape: tuple[int, ...], quant_type: int, offset: int, size: int,
-) -> _TensorEntry | _UnsupportedTensor:
+) -> _TensorLayout | _UnsupportedGgufTensor:
     if quant_type in _GGUF_PLAIN_TAGS:
         tag = _GGUF_PLAIN_TAGS[quant_type]
         dtype = _DTYPES[tag]
@@ -608,7 +591,7 @@ def _gguf_entry(
             meta = torch.empty(shape, dtype=dtype, device="meta")
         except (RuntimeError, TypeError, OverflowError) as error:
             raise CheckpointError(f"GGUF tensor {name!r} has a shape PyTorch cannot represent: {error}") from None
-        entry = _TensorEntry(dtype, tag, shape, offset, meta.numel() * meta.element_size())
+        entry = _TensorLayout(dtype, tag, shape, offset, meta.numel() * meta.element_size())
     elif quant_type in GGUF_QUANT_SIZES:
         block_size, type_size = GGUF_QUANT_SIZES[GGUFQuantizationType(quant_type)]
         if not shape or shape[-1] % block_size:
@@ -619,14 +602,19 @@ def _gguf_entry(
             packed_meta = torch.empty(packed_shape, dtype=torch.uint8, device="meta")
         except (RuntimeError, TypeError, OverflowError) as error:
             raise CheckpointError(f"GGUF tensor {name!r} has a shape PyTorch cannot represent: {error}") from None
-        entry = _TensorEntry(
+        entry = _TensorLayout(
             torch.uint8, "BF16", shape, offset, packed_meta.numel(),
             quant_type=quant_type, packed_shape=packed_shape,
         )
     else:
-        return _UnsupportedTensor(quant_type)
+        return _UnsupportedGgufTensor(f"unsupported GGUF quantization type {quant_type!r} for {name!r}")
     if offset + entry.length > size:
         raise CheckpointError(f"GGUF tensor {name!r} extends outside the checkpoint")
+    if entry.quant_type is not None:
+        if len(shape) != 2:
+            return _UnsupportedGgufTensor(f"quantized GGUF tensor {name!r} must be a matrix, got {shape}")
+        if shape[1] == 0:
+            return _UnsupportedGgufTensor(f"quantized GGUF tensor {name!r} must have non-zero columns, got {shape}")
     return entry
 
 
@@ -678,7 +666,7 @@ def _read_safetensors_file(
     path: Path,
     *,
     missing_error: str | None = None,
-) -> tuple[FileRef, dict[str, _TensorEntry], dict[str, str] | None]:
+) -> tuple[FileRef, dict[str, _TensorLayout], dict[str, str] | None]:
     with _open_regular_file(path, missing_error=missing_error) as file:
         fd = file.fileno()
         ref = FileRef.from_fd(path, fd)
@@ -733,7 +721,7 @@ def _resolve_shard_path(index_dir: Path, shard_name: str) -> Path:
     return candidate
 
 
-def _read_header(file: io.BufferedReader, size: int) -> tuple[dict[str, _TensorEntry], dict[str, str] | None]:
+def _read_header(file: io.BufferedReader, size: int) -> tuple[dict[str, _TensorLayout], dict[str, str] | None]:
     if size < 8:
         raise CheckpointError("not a safetensors file: shorter than its 8-byte header length")
     prefix = file.read(8)
@@ -776,7 +764,7 @@ def _read_header(file: io.BufferedReader, size: int) -> tuple[dict[str, _TensorE
     return entries, metadata
 
 
-def _parse_entry(name: str, raw: object, data_start: int, data_size: int) -> _TensorEntry:
+def _parse_entry(name: str, raw: object, data_start: int, data_size: int) -> _TensorLayout:
     if not isinstance(raw, dict):
         raise CheckpointError(f"tensor {name!r} must be a JSON object")
     tag, shape, offsets = raw.get("dtype"), raw.get("shape"), raw.get("data_offsets")
@@ -798,7 +786,7 @@ def _parse_entry(name: str, raw: object, data_start: int, data_size: int) -> _Te
     start, end = offsets
     if end - start != meta.numel() * meta.element_size():
         raise CheckpointError(f"tensor {name!r} holds {end - start} bytes but its shape and dtype need {meta.nbytes}")
-    return _TensorEntry(dtype, tag, tuple(shape), data_start + start, end - start)
+    return _TensorLayout(dtype, tag, tuple(shape), data_start + start, end - start)
 
 
 def _is_integer_list(value: object) -> TypeGuard[list[int]]:
