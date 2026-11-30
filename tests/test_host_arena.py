@@ -470,6 +470,51 @@ class TestHostSlabArena:
         assert arena.stats.slab_count == 0
         assert not backend.registered
 
+    def test_contiguous_view_validation_and_dtypes(self) -> None:
+        backend = _FakeBackend()
+        arena = HostSlabArena(pinned=True, slab_bytes=4 * PAGE, backend=backend)
+        a1 = arena.allocate(PAGE)
+        a2 = arena.allocate(PAGE)
+        assert a1 is not None and a2 is not None and a2.offset > 0
+
+        # Rejects negative dims, bool dims, and oversized requests.
+        with pytest.raises(ValueError, match="shape dimension"):
+            a2.contiguous_view((-1, 4), torch.float32)
+        with pytest.raises(ValueError, match="shape dimension"):
+            a2.contiguous_view((True, 4), torch.float32)
+        with pytest.raises(ValueError, match="exceeding"):
+            a2.contiguous_view((PAGE + 1,), torch.uint8)
+
+        # Supports scalar, empty, non-leading-zero, and multi-byte/bool/complex dtypes.
+        for shape, dtype in (
+            ((), torch.float32),
+            ((0,), torch.float32),
+            ((4, 0, 8), torch.bfloat16),
+            ((4, 8), torch.float16),
+            ((3, 5), torch.bool),
+            ((2, 4), torch.complex128),
+        ):
+            view = a2.contiguous_view(shape, dtype)
+            assert view.shape == shape
+            assert view.dtype is dtype
+            assert view.is_contiguous()
+            assert view.stride() == torch.empty(shape, dtype=dtype).stride()
+            if view.numel() > 0:
+                assert view.data_ptr() == a2.pointer
+            del view
+
+        # Released allocation raises RuntimeError even for oversized or negative shapes.
+        a1.release()
+        with pytest.raises(RuntimeError, match="released"):
+            a1.contiguous_view((PAGE * 10,), torch.uint8)
+        with pytest.raises(RuntimeError, match="released"):
+            a1.contiguous_view((-1, 4), torch.float32)
+
+        a2.release()
+        arena.close()
+        assert arena.stats.slab_count == 0
+        assert not backend.registered
+
     def test_close_waits_for_inflight_creation_and_gc_unregisters(self) -> None:
         backend = _FakeBackend()
         alloc_entered = threading.Event()

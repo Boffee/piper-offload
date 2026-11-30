@@ -18,7 +18,6 @@ from piper_offload._host_weights import (
     logical_shape,
     merge_dense_,
     param_representation,
-    tensor_compute_dtype,
     validate_dense_merge,
 )
 from tests.conftest import activated_model
@@ -165,7 +164,7 @@ def test_scaled_native_dense_merge_preserves_storage_calibration_and_seed(kind, 
     source.act_per_tensor_scale = torch.tensor(0.75, device=device)
     before = _to_dense(source).float()
     update = torch.linspace(-2, 2, before.numel(), device=device).reshape(before.shape)
-    update = update.to(tensor_compute_dtype(source))
+    update = update.to(compute_dtype(source))
     expected = before * -0.5 + update.float() * 0.25
     encodings = []
     for _ in range(2):

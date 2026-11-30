@@ -62,7 +62,7 @@ def test_background_large_contiguous_copy_chunks_and_yields_mid_tensor(monkeypat
         with background_transfers():
             copy_host_to_device(dst, src)
 
-    with register_foreground_producer(["cpu"]):
+    with register_foreground_producer():
         worker = threading.Thread(target=run_bg, args=(dst_2d, src_2d))
         with foreground_transfer("cpu"):
             worker.start()
@@ -134,7 +134,7 @@ def test_background_non_chunkable_copies_use_single_transfer(monkeypatch):
         (grad_dst, torch.arange(8, dtype=torch.float32)),
         (torch.zeros(8, dtype=torch.float32), SubTensor(torch.arange(8, dtype=torch.float32))),
     ]
-    with register_foreground_producer(["cpu"]), torch.no_grad(), background_transfers():
+    with register_foreground_producer(), torch.no_grad(), background_transfers():
         for dst, src in cases:
             stream.syncs = 0
             copy_host_to_device(dst, src)
@@ -322,7 +322,7 @@ def test_cuda_background_copy_yields_mid_tensor(monkeypatch):
         with background_transfers():
             copy_host_to_device(dst, src)
 
-    with register_foreground_producer([destination.device]):
+    with register_foreground_producer():
         worker = threading.Thread(target=_run_bg, args=(destination, source))
         worker.start()
         assert chunk_boundary.wait(30)
@@ -368,7 +368,7 @@ def test_foreground_transfer_does_not_stall_background_copy_on_other_gpu():
         finally:
             flag.set()
 
-    with register_foreground_producer(["cuda:0", "cuda:1"]):
+    with register_foreground_producer():
         w0 = threading.Thread(target=copy_to, args=(dst0, copied0))
         w1 = threading.Thread(target=copy_to, args=(dst1, copied1))
         try:
@@ -423,34 +423,7 @@ def test_register_foreground_producer_controls_should_yield() -> None:
         with first:
             pass
 
-
-def test_scoped_foreground_producer_limits_yielding_to_canonical_devices() -> None:
-    # Scoped producers only enable yielding for their canonical deduplicated devices.
-    scoped = register_foreground_producer(["cuda:0", torch.device("cuda:0")])
-    try:
-        assert should_yield("cuda:0")
-        assert not should_yield("cuda:1")
-        assert not should_yield("cpu")
-    finally:
-        scoped.close()
-    assert not should_yield("cuda:0")
-
-    # Empty device list is a no-op producer handle.
-    empty = register_foreground_producer(())
-    try:
-        assert not empty.closed
-        assert not should_yield("cpu")
-        assert not should_yield("cuda:0")
-    finally:
-        empty.close()
-    assert empty.closed
-
-    # Invalid device rolls back any earlier devices in the same registration call.
-    with pytest.raises(RuntimeError):
-        register_foreground_producer(["cpu", "invalid_device_xyz"])
-    assert not should_yield("cpu")
-
-    dropped = register_foreground_producer(["cuda:0"])
+    dropped = register_foreground_producer()
     assert should_yield("cuda:0")
     del dropped
     gc.collect()
@@ -463,8 +436,7 @@ def test_foreground_producer_init_rollback_avoids_double_decrement(
     import weakref
 
     dev0 = transfer_priority.canonical_device("cuda:0")
-    dev1 = transfer_priority.canonical_device("cuda:1")
-    keeper = register_foreground_producer([dev0])
+    keeper = register_foreground_producer()
     try:
         detached_calls = 0
 
@@ -500,37 +472,15 @@ def test_foreground_producer_init_rollback_avoids_double_decrement(
         with monkeypatch.context() as patch:
             patch.setattr(weakref, "finalize", failing_finalize)
             with pytest.raises(BaseException, match="interrupted"):
-                register_foreground_producer([dev0])
+                register_foreground_producer()
         gc.collect()
         assert detached_calls == 1
         assert should_yield(dev0)
-        assert transfer_priority._foreground.device_producers == {dev0: 1}
-
-        class PartialFailureMap(dict[torch.device, int]):
-            def __setitem__(self, key: torch.device, value: int) -> None:
-                if key == dev1:
-                    raise BaseException("interrupted mid-registration")
-                super().__setitem__(key, value)
-
-        with transfer_priority._foreground.condition:
-            original_map = transfer_priority._foreground.device_producers
-            failing_map = PartialFailureMap(original_map)
-            transfer_priority._foreground.device_producers = failing_map
-        try:
-            with pytest.raises(BaseException, match="mid-registration"):
-                register_foreground_producer([dev0, dev1])
-        finally:
-            with transfer_priority._foreground.condition:
-                retained = dict(failing_map)
-                transfer_priority._foreground.device_producers = retained
-        gc.collect()
-        assert should_yield(dev0)
-        assert not should_yield(dev1)
-        assert transfer_priority._foreground.device_producers == {dev0: 1}
+        assert transfer_priority._foreground.producers == 1
     finally:
         keeper.close()
     assert not should_yield(dev0)
-    assert transfer_priority._foreground.device_producers == {}
+    assert transfer_priority._foreground.producers == 0
 
 
 @CUDA
@@ -592,9 +542,7 @@ def test_single_gpu_streaming_lookahead_skips_chunk_syncs_without_foreground_pro
         return stream_syncs, event_syncs
 
     assert run_pass() == (0, 0)
-    with register_foreground_producer(["cpu"]):
-        assert run_pass() == (0, 0)
-    with register_foreground_producer(["cuda"]):
+    with register_foreground_producer():
         s_syncs, e_syncs = run_pass()
         assert s_syncs == 0
         assert e_syncs > 0
@@ -665,7 +613,7 @@ def test_mid_block_foreground_transfer_yields_lookahead_with_producer(
     )
     x = torch.randn(2, 256, device="cuda")
 
-    with register_foreground_producer([x.device]):
+    with register_foreground_producer():
         with activated_model(offloader, "cuda"), torch.inference_mode():
             try:
                 out = model(x)
@@ -684,7 +632,7 @@ def test_wait_for_foreground_if_background_and_yield_chunk_bytes() -> None:
         transfer_priority.wait_for_foreground_if_background(dev0)
         assert transfer_priority.background_yield_chunk_bytes(dev0) is None
 
-    with transfer_priority.register_foreground_producer([dev0]):
+    with transfer_priority.register_foreground_producer():
         with transfer_priority.background_transfers():
             assert (
                 transfer_priority.background_yield_chunk_bytes(dev0)
@@ -696,9 +644,6 @@ def test_wait_for_foreground_if_background_and_yield_chunk_bytes() -> None:
     cuda0 = torch.device("cuda", 0)
     with transfer_priority.background_transfers():
         assert transfer_priority.background_yield_chunk_bytes(dev0) is None
-    with transfer_priority.register_foreground_producer([cuda0]):
-        with transfer_priority.background_transfers():
-            assert transfer_priority.background_yield_chunk_bytes(dev0) is None
     with transfer_priority.foreground_transfer(cuda0):
         bg_other_done = threading.Event()
 

@@ -708,7 +708,7 @@ def test_record_stream_orders_distinct_stream_after_ready_event_once(
 
 
 @CUDA
-def test_allocate_honors_stream_pool_buffer_names_and_default_stream(
+def test_allocate_honors_stream_pool_and_default_stream(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     module = nn.Linear(16, 16, bias=True).requires_grad_(False)
@@ -716,28 +716,21 @@ def test_allocate_honors_stream_pool_buffer_names_and_default_stream(
     plan = HostModuleStore.from_module(module).bind(module).resolve_load_plan()
     device = torch.device("cuda")
     custom_stream = torch.cuda.Stream(device=device)
-    observed: list[tuple[torch.cuda.Stream, object]] = []
+    observed: list[torch.cuda.Stream] = []
     original_allocate = HostModuleLoadPlan.allocate_target
 
     def wrapped_allocate(
         self_plan: HostModuleLoadPlan,
         dev: torch.device,
-        *,
-        buffer_names: object = None,
     ) -> HostModuleTarget:
-        observed.append((torch.cuda.current_stream(dev), buffer_names))
-        return original_allocate(
-            self_plan,
-            dev,
-            buffer_names=cast(object, buffer_names),  # type: ignore[arg-type]
-        )
+        observed.append(torch.cuda.current_stream(dev))
+        return original_allocate(self_plan, dev)
 
     monkeypatch.setattr(HostModuleLoadPlan, "allocate_target", wrapped_allocate)
     lease = CudaTargetLease.allocate(
         plan,
         device,
         allocation_stream=custom_stream,
-        buffer_names=("scale_buf",),
     )
     try:
         assert lease.allocation_stream is custom_stream
@@ -753,6 +746,6 @@ def test_allocate_honors_stream_pool_buffer_names_and_default_stream(
             default_lease.close()
 
     assert observed == [
-        (custom_stream, ("scale_buf",)),
-        (torch.cuda.default_stream(device), None),
+        custom_stream,
+        torch.cuda.default_stream(device),
     ]

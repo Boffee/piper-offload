@@ -11,7 +11,7 @@ from piper_kernels.weights.gguf import GgufTensor
 import piper_offload
 from piper_offload._host_weights import (
     requires_activation,
-    target_layout_for_tensor,
+    target_layout,
     tensor_id,
 )
 from tests._gguf_helpers import packed_q4_0
@@ -89,7 +89,7 @@ def test_external_adapter_registration_is_not_public() -> None:
 def test_static_adapter_dispatch_and_unsupported_rejection() -> None:
     plain = torch.arange(4, dtype=torch.float32)
     assert tensor_id(plain)[0] == "regular"
-    assert target_layout_for_tensor(plain)[0] == "regular"
+    assert target_layout(plain)[0] == "regular"
     assert not requires_activation(plain)
 
     gguf = GgufTensor.from_quantized(packed_q4_0(8, 64), quant_type=2)
@@ -100,7 +100,7 @@ def test_static_adapter_dispatch_and_unsupported_rejection() -> None:
     with pytest.raises(NotImplementedError, match="Unsupported tensor type"):
         tensor_id(ext)
     with pytest.raises(NotImplementedError, match="Unsupported tensor type"):
-        target_layout_for_tensor(ext)
+        target_layout(ext)
 
 
 def test_removed_torchao_formats_are_not_matched() -> None:
@@ -135,4 +135,4 @@ def test_removed_torchao_formats_are_not_matched() -> None:
         with pytest.raises(NotImplementedError, match="Unsupported tensor type"):
             tensor_id(sample)
         with pytest.raises(NotImplementedError, match="Unsupported tensor type"):
-            target_layout_for_tensor(sample)
+            target_layout(sample)

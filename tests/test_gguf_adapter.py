@@ -24,18 +24,18 @@ from piper_offload._host_weights import (
     HostWeight,
     alloc_gpu_target,
     capture_host_param,
+    compute_dtype,
     copy_to_gpu,
+    logical_shape,
     make_cpu_param,
     param_representation,
     storage_sources,
-    target_layout_for_tensor,
-    tensor_compute_dtype,
+    target_layout,
     tensor_id,
-    tensor_logical_shape,
     weight_cache_bytes,
 )
-from piper_offload._parameter_update import build_parameter_transform
-from piper_offload.lora import LoRATransform, ScaledLoRAFactor
+from piper_offload._parameter_update import ParameterUpdate, build_parameter_transform
+from piper_offload.lora import ScaledLoRAFactor
 from piper_offload.parameter_delta import ParameterDelta
 from tests._gguf_helpers import packed_q4_0, packed_q8_0
 
@@ -88,8 +88,8 @@ class TestGGUFSource:
     def test_adapter_derives_logical_layout(self, w: nn.Parameter) -> None:
         rep = param_representation(w)
         assert isinstance(rep, GgufTensor)
-        assert tensor_logical_shape(rep) == (4, 64)
-        assert tensor_compute_dtype(rep) is torch.bfloat16
+        assert logical_shape(rep) == (4, 64)
+        assert compute_dtype(rep) is torch.bfloat16
         assert requires_activation(w)
 
         state = capture_host_param(w, repoint_plain=False)
@@ -150,9 +150,9 @@ class TestGGUFSource:
             param_representation(wider),
         )
         assert tensor_id(q4_rep) != tensor_id(q8_rep)
-        assert target_layout_for_tensor(q4_rep) == target_layout_for_tensor(q8_rep)
-        assert target_layout_for_tensor(q4_rep) == target_layout_for_tensor(native_int8)
-        assert target_layout_for_tensor(q4_rep) != target_layout_for_tensor(wider_rep)
+        assert target_layout(q4_rep) == target_layout(q8_rep)
+        assert target_layout(q4_rep) == target_layout(native_int8)
+        assert target_layout(q4_rep) != target_layout(wider_rep)
 
     def test_model_store_bind_accepts_differing_quant_types_and_rejects_shape_mismatch(self) -> None:
         def _shell(weight: nn.Parameter) -> nn.Linear:
@@ -338,7 +338,7 @@ class TestDirectConversion:
         a = torch.randn(rank, 64)
         b = torch.randn(64, rank)
         strength = 0.25
-        transform = LoRATransform([ScaledLoRAFactor.from_tensors(a, b, strength)])
+        transform = ParameterUpdate(lora_factors=[ScaledLoRAFactor.from_tensors(a, b, strength)])
         transform.validate_host_param(backing)
         target = alloc_gpu_target(backing, torch.device("cuda"))
         active = target.param

@@ -328,9 +328,9 @@ class QuantizedCheckpointTensor:
     _resolved_active_type: type[torch.Tensor] = field(init=False, repr=False)
     _compute_dtype: torch.dtype = field(init=False, repr=False)
     _storage_names: tuple[str, ...] = field(init=False, repr=False)
-    _canonical_metadata: tuple[tuple[str, Any], ...] = field(init=False, repr=False)
     _target_layout: tuple[str, tuple[object, ...]] = field(init=False, repr=False)
     _gpu_target_bytes: int = field(init=False, repr=False)
+    _active_capabilities: WeightCapabilities | None = field(init=False, repr=False)
 
     def __post_init__(self) -> None:
         wt = self.wrapper_type
@@ -353,7 +353,7 @@ class QuantizedCheckpointTensor:
                 for key, val in validated_storage.items()
             }
             probe = wt.from_storage(meta_tensors, dict(validated_meta))
-            canonical_tensors, canonical_meta = probe.as_storage()
+            canonical_tensors, _ = probe.as_storage()
 
         if set(canonical_tensors.keys()) != set(validated_storage.keys()):
             raise ValueError(
@@ -392,9 +392,13 @@ class QuantizedCheckpointTensor:
             )
 
         storage_names = tuple(canonical_tensors.keys())
-        canonical_meta_tuple = tuple(sorted(canonical_meta.items()))
         target_layout = active_pool_layout(active_probe)
         gpu_target_bytes = active_probe_bytes(active_probe)
+        active_capabilities = (
+            weight_capabilities(active_probe)
+            if isinstance(active_probe, QuantizedWeight)
+            else None
+        )
 
         object.__setattr__(self, "storage", MappingProxyType(validated_storage))
         object.__setattr__(self, "metadata", MappingProxyType(validated_meta))
@@ -402,9 +406,9 @@ class QuantizedCheckpointTensor:
         object.__setattr__(self, "_resolved_active_type", resolved_active_type)
         object.__setattr__(self, "_compute_dtype", active_probe.dtype)
         object.__setattr__(self, "_storage_names", storage_names)
-        object.__setattr__(self, "_canonical_metadata", canonical_meta_tuple)
         object.__setattr__(self, "_target_layout", target_layout)
         object.__setattr__(self, "_gpu_target_bytes", gpu_target_bytes)
+        object.__setattr__(self, "_active_capabilities", active_capabilities)
 
     def _meta_probe(self) -> QuantizedWeight:
         with torch.inference_mode(False):

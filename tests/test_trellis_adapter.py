@@ -25,7 +25,8 @@ from piper_offload._host_weights import (
     target_layout,
     weight_cache_bytes,
 )
-from piper_offload.lora import LoRATransform, ScaledLoRAFactor
+from piper_offload._parameter_update import ParameterUpdate
+from piper_offload.lora import ScaledLoRAFactor
 from tests.conftest import resident_instance
 from tests.test_checkpoint import _write as _write_safetensors
 
@@ -338,7 +339,7 @@ class TestTrellisActivation:
         entry = _trellis_entry(10)
         backing = capture_host_value(entry)
         a, b, strength = torch.randn(4, BLOCK_SIZE), torch.randn(ROWS, 4), 0.25
-        transform = LoRATransform([ScaledLoRAFactor.from_tensors(a, b, strength)])
+        transform = ParameterUpdate(lora_factors=[ScaledLoRAFactor.from_tensors(a, b, strength)])
         transform.validate_host_param(backing)
         target = alloc_gpu_target(backing, torch.device("cuda"))
         active = target.param

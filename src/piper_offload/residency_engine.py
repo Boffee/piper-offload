@@ -261,6 +261,49 @@ class _LookaheadTask:
     future: Future[None]
 
 
+def _validate_activation_resources(
+    device: torch.device | str | None,
+    *,
+    vram_budget_bytes: int | _UseConfigBudget | None,
+    default_budget_bytes: int | None = None,
+    vram_budget: VramBudget | None,
+    transfer_context: DeviceTransferContext | None,
+    device_resolver: Callable[[torch.device | str | None], torch.device] | None = None,
+) -> tuple[torch.device, int | None]:
+    """Validate device, budget, and transfer-context arguments for an activation."""
+    session_budget = (
+        default_budget_bytes
+        if isinstance(vram_budget_bytes, _UseConfigBudget)
+        else validate_vram_budget(vram_budget_bytes)
+    )
+    if vram_budget is not None and not isinstance(vram_budget, VramBudget):
+        raise TypeError(
+            f"vram_budget must be a VramBudget or None; got {type(vram_budget).__name__}."
+        )
+    if transfer_context is not None and not isinstance(
+        transfer_context, DeviceTransferContext
+    ):
+        raise TypeError(
+            "transfer_context must be a DeviceTransferContext or None; "
+            f"got {type(transfer_context).__name__}."
+        )
+    if device_resolver is not None:
+        active_device = device_resolver(device)
+    else:
+        assert device is not None
+        active_device = canonical_device(device)
+        if active_device.type not in ("cpu", "cuda"):
+            raise ValueError(
+                f"ResidencyEngine supports CUDA or CPU; got {active_device}."
+            )
+    if transfer_context is not None and transfer_context.device != active_device:
+        raise ValueError(
+            f"transfer_context device {transfer_context.device} does not match "
+            f"activation device {active_device}."
+        )
+    return active_device, session_budget
+
+
 class ResidencyEngine:
     """Manages host and dynamic CUDA residency for partitioned model instances.
 
@@ -706,32 +749,13 @@ class ResidencyEngine:
         if self._active_device is not None:
             raise RuntimeError("ResidencyEngine is already active; call deactivate() first.")
 
-        session_budget = (
-            self._default_budget_bytes
-            if isinstance(vram_budget_bytes, _UseConfigBudget)
-            else validate_vram_budget(vram_budget_bytes)
+        active_device, session_budget = _validate_activation_resources(
+            device,
+            vram_budget_bytes=vram_budget_bytes,
+            default_budget_bytes=self._default_budget_bytes,
+            vram_budget=vram_budget,
+            transfer_context=transfer_context,
         )
-        if vram_budget is not None and not isinstance(vram_budget, VramBudget):
-            raise TypeError(
-                f"vram_budget must be a VramBudget or None; got {type(vram_budget).__name__}."
-            )
-        if transfer_context is not None and not isinstance(
-            transfer_context, DeviceTransferContext
-        ):
-            raise TypeError(
-                "transfer_context must be a DeviceTransferContext or None; "
-                f"got {type(transfer_context).__name__}."
-            )
-        active_device = canonical_device(device)
-        if active_device.type not in ("cpu", "cuda"):
-            raise ValueError(
-                f"ResidencyEngine supports CUDA or CPU; got {active_device}."
-            )
-        if transfer_context is not None and transfer_context.device != active_device:
-            raise ValueError(
-                f"transfer_context device {transfer_context.device} does not match "
-                f"activation device {active_device}."
-            )
 
         per_unit_overrides = (
             (None,) * len(self._units)

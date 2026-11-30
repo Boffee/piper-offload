@@ -498,6 +498,51 @@ def test_device_transfer_context_rejects_mismatched_device() -> None:
         ctx.close()
 
 
+def test_device_transfer_context_close_propagates_keyboard_interrupt_after_join(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import piper_offload.device_transfer as dt_mod
+
+    sync_calls = 0
+
+    class _FakeStream:
+        def __init__(self, *, device: object, priority: int) -> None:
+            self.device = device
+            self.priority = priority
+
+        def synchronize(self) -> None:
+            nonlocal sync_calls
+            sync_calls += 1
+
+    monkeypatch.setattr(torch.cuda, "Stream", _FakeStream)
+
+    ctx = DeviceTransferContext("cuda:0")
+    ctx.submit(lambda: None).result()
+    executor = ctx.executor
+    assert executor is not None
+    shutdown_calls = 0
+    original_shutdown = executor.shutdown
+
+    def interrupting_shutdown(wait: bool = True, *, cancel_futures: bool = False) -> None:
+        nonlocal shutdown_calls
+        shutdown_calls += 1
+        if shutdown_calls == 1:
+            raise KeyboardInterrupt("injected interrupt during shutdown")
+        original_shutdown(wait=wait, cancel_futures=cancel_futures)
+
+    monkeypatch.setattr(executor, "shutdown", interrupting_shutdown)
+    with pytest.raises(KeyboardInterrupt, match="injected interrupt"):
+        ctx.close()
+    # Deferred interrupt waited for worker shutdown to finish, propagated, and left close retryable.
+    assert shutdown_calls == 2
+    assert sync_calls == 0
+    assert not ctx.is_closed
+    ctx.close()
+    assert sync_calls == 1
+    assert ctx.is_closed
+    assert dt_mod._State.CLOSED is ctx._state
+
+
 @CUDA
 def test_device_transfer_context_shared_and_refuses_close_while_borrowed() -> None:
     torch.manual_seed(0)
@@ -822,9 +867,8 @@ def _setup_fake_elastic_pools(
         _device: object,
         *,
         allocation_stream: object = None,
-        buffer_names: object = None,
     ) -> _FakeLease:
-        del allocation_stream, buffer_names
+        del allocation_stream
         time.sleep(0.01)
         return _FakeLease(cast(_FakePlan, plan).nbytes)
 

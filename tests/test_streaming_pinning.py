@@ -35,9 +35,8 @@ from piper_offload._host_weights import (
     param_representation,
     storage_sources,
 )
-from piper_offload._parameter_update import build_parameter_transform
+from piper_offload._parameter_update import ParameterUpdate, build_parameter_transform
 from piper_offload.host_module import HostModuleStore, ParameterOverride
-from piper_offload.lora import LoRATransform
 from piper_offload.target_lease import CudaTargetLease
 from tests._block_compile_helpers import _BlockModel, _make_offloader
 from tests.conftest import CallbackParameterTransform, activated_model, residency_engine
@@ -279,7 +278,7 @@ def test_transfer_sources_include_parameter_transform_backing() -> None:
     )
     cases = (
         (
-            LoRATransform([factor]),
+            ParameterUpdate(lora_factors=[factor]),
             (factor.a, factor.b),
         ),
         (
@@ -663,14 +662,14 @@ def test_file_tensor_checkpoint_streams_from_owned_copies(compiled, pins, tmp_pa
         ),
     )
     resolved_pointers: list[int] = []
-    original_view = ArenaAllocation.tensor_view
+    original_view = ArenaAllocation.contiguous_view
 
-    def recording(alloc: ArenaAllocation, tensor: torch.Tensor) -> torch.Tensor:
-        view = original_view(alloc, tensor)
+    def recording(alloc: ArenaAllocation, shape: tuple[int, ...], dtype: torch.dtype) -> torch.Tensor:
+        view = original_view(alloc, shape, dtype)
         resolved_pointers.append(view.untyped_storage().data_ptr())
         return view
 
-    monkeypatch.setattr(ArenaAllocation, "tensor_view", recording)
+    monkeypatch.setattr(ArenaAllocation, "contiguous_view", recording)
     try:
         with activated_model(offloader, "cuda"), torch.inference_mode():
             actual = offloader.value(inputs.cuda()).cpu()
@@ -747,8 +746,8 @@ def test_permanent_merge_leases_sources_during_apply(tmp_path: Path, pins, monke
     with manager.acquire(factors):
         pass
     assert manager.stats.registrations == len(factors)
-    original_validate = LoRATransform.validate_parameter
-    original_apply = LoRATransform.apply_parameter
+    original_validate = ParameterUpdate.validate_parameter
+    original_apply = ParameterUpdate.apply_parameter
     staged: list[int] = []
     leases_seen: list[tuple[str, int]] = []
 
@@ -767,8 +766,8 @@ def test_permanent_merge_leases_sources_during_apply(tmp_path: Path, pins, monke
             )
             staged.append(id(tensor))
 
-    monkeypatch.setattr(LoRATransform, "validate_parameter", tracking_validate)
-    monkeypatch.setattr(LoRATransform, "apply_parameter", staging_apply)
+    monkeypatch.setattr(ParameterUpdate, "validate_parameter", tracking_validate)
+    monkeypatch.setattr(ParameterUpdate, "apply_parameter", staging_apply)
     model = _BlockModel().cuda()
     assert merge_adapter(model, [(adapter, 0.5)]) == 2
     assert ("validate", 0) in leases_seen

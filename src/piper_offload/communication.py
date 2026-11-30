@@ -1,8 +1,8 @@
 """Experimental host-relay process group for multi-GPU inference.
 
 Call ``register_relay_backend()`` in each worker before initializing a
-``piper_relay`` process group. The application supplies its launcher, device
-mesh, and sharding. With ``local_rank`` provided by the launcher::
+``piper_relay`` process group. The application supplies its launcher and rank
+layout. With ``local_rank`` provided by the launcher::
 
     import torch
     import torch.distributed as dist

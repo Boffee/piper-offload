@@ -2087,14 +2087,14 @@ def test_leased_async_transfer_reuses_preresolved_view_without_manager_lock(
     as_i16 = FileBackedTensor(ckpt.file, ckpt.offset, torch.int16, (ckpt.nbytes // 2,))
     manager = PinManager(4 * PAGE, backend=backend)
     view_calls = 0
-    original_view = ArenaAllocation.tensor_view
+    original_view = ArenaAllocation.contiguous_view
 
-    def counting_view(self: ArenaAllocation, tensor: torch.Tensor) -> torch.Tensor:
+    def counting_view(self: ArenaAllocation, shape: tuple[int, ...], dtype: torch.dtype) -> torch.Tensor:
         nonlocal view_calls
         view_calls += 1
-        return original_view(self, tensor)
+        return original_view(self, shape, dtype)
 
-    monkeypatch.setattr(ArenaAllocation, "tensor_view", counting_view)
+    monkeypatch.setattr(ArenaAllocation, "contiguous_view", counting_view)
 
     transferred: list[tuple[int, torch.Tensor]] = []
     errors: list[BaseException] = []
@@ -2115,7 +2115,7 @@ def test_leased_async_transfer_reuses_preresolved_view_without_manager_lock(
         with manager.acquire([ckpt]) as lease:
             assert lease.registered_bytes == 2 * PAGE
             assert view_calls == 1
-            reg_ptr = manager._file_cache.entries[_file_range_key(ckpt)].registered
+            reg_ptr = manager._file_cache.entries[_file_range_key(ckpt)].alloc.pointer
             slab_ptr, slab_size = backend.register_calls[0]
             assert slab_ptr <= reg_ptr < slab_ptr + slab_size
             # Hold _lock on main thread while worker runs repeated async transfers.
@@ -2130,7 +2130,7 @@ def test_leased_async_transfer_reuses_preresolved_view_without_manager_lock(
             assert len(transferred) == 5
             assert all(ptr == reg_ptr and torch.equal(out, expected_ckpt) for ptr, out in transferred)
 
-            # Synchronous leased copy also reuses the pre-resolved view without re-calling tensor_view.
+            # Synchronous leased copy also reuses the pre-resolved view without re-calling contiguous_view.
             cpu_dst = torch.empty(ckpt.shape, dtype=ckpt.dtype)
             manager.transfer(cpu_dst, ckpt, non_blocking=False)
             assert view_calls == 1
@@ -2183,16 +2183,16 @@ def test_open_lease_view_failure_rolls_back_cleanly(
     second = _checkpoint(tmp_path, 2 * PAGE, "second")
     manager = PinManager(8 * PAGE, slab_bytes=2 * PAGE, backend=backend)
     calls = 0
-    original_view = ArenaAllocation.tensor_view
+    original_view = ArenaAllocation.contiguous_view
 
-    def fail_second_view(self: ArenaAllocation, tensor: torch.Tensor) -> torch.Tensor:
+    def fail_second_view(self: ArenaAllocation, shape: tuple[int, ...], dtype: torch.dtype) -> torch.Tensor:
         nonlocal calls
         calls += 1
         if calls == 2:
             raise RuntimeError("injected view failure")
-        return original_view(self, tensor)
+        return original_view(self, shape, dtype)
 
-    monkeypatch.setattr(ArenaAllocation, "tensor_view", fail_second_view)
+    monkeypatch.setattr(ArenaAllocation, "contiguous_view", fail_second_view)
     try:
         with caplog.at_level(logging.WARNING, logger="piper_offload"), pytest.raises(
             RuntimeError, match="injected view failure",
@@ -2218,7 +2218,7 @@ def test_open_lease_pin_lease_init_failure_preserves_shared_lease(
     manager = PinManager(4 * PAGE, slab_bytes=2 * PAGE, backend=backend)
     lease1 = manager.acquire([ckpt])
     try:
-        reg_ptr = manager._file_cache.entries[key].registered
+        reg_ptr = manager._file_cache.entries[key].alloc.pointer
         real_finalize = weakref.finalize
 
         class FailingAtExitFinalizer:
@@ -2344,7 +2344,7 @@ def test_open_lease_failure_rolls_back_created_and_promoted_cleanly(
 
     priv_entry = manager._file_cache.entries[_file_range_key(ckpt)]
     orig_u8 = ArenaAllocation.as_uint8_tensor
-    original_view = ArenaAllocation.tensor_view
+    original_view = ArenaAllocation.contiguous_view
     entered, proceed, worker_done = threading.Event(), threading.Event(), threading.Event()
     calls = 0
 
@@ -2354,15 +2354,17 @@ def test_open_lease_failure_rolls_back_created_and_promoted_cleanly(
             assert proceed.wait(5)
         return orig_u8(self)
 
-    def fail_on_first_promotion_view(self: ArenaAllocation, tensor: torch.Tensor) -> torch.Tensor:
+    def fail_on_first_promotion_view(
+        self: ArenaAllocation, shape: tuple[int, ...], dtype: torch.dtype
+    ) -> torch.Tensor:
         nonlocal calls
         calls += 1
         if calls == 1:
             raise RuntimeError("injected promotion view failure")
-        return original_view(self, tensor)
+        return original_view(self, shape, dtype)
 
     monkeypatch.setattr(ArenaAllocation, "as_uint8_tensor", pause_during_promotion_copy)
-    monkeypatch.setattr(ArenaAllocation, "tensor_view", fail_on_first_promotion_view)
+    monkeypatch.setattr(ArenaAllocation, "contiguous_view", fail_on_first_promotion_view)
     waiter_result: list[int] = []
     worker_blocked: list[bool] = []
 
@@ -2650,18 +2652,18 @@ def test_rollback_acquire_preserves_registration_leased_by_another_thread(
         other_leases.append(manager.acquire([first_ckpt]))
         orig_read_into(requests)
 
-    orig_view = ArenaAllocation.tensor_view
+    orig_view = ArenaAllocation.contiguous_view
     fail_view_calls = 0
 
-    def fail_second_view(self: ArenaAllocation, tensor: torch.Tensor) -> torch.Tensor:
+    def fail_second_view(self: ArenaAllocation, shape: tuple[int, ...], dtype: torch.dtype) -> torch.Tensor:
         nonlocal fail_view_calls
         fail_view_calls += 1
         if fail_view_calls >= 3:
             raise RuntimeError("injected view failure after hijack")
-        return orig_view(self, tensor)
+        return orig_view(self, shape, dtype)
 
     monkeypatch.setattr(manager._reader, "read_into", hijack_first_during_fill)
-    monkeypatch.setattr(ArenaAllocation, "tensor_view", fail_second_view)
+    monkeypatch.setattr(ArenaAllocation, "contiguous_view", fail_second_view)
     with pytest.raises(RuntimeError, match="injected view failure after hijack"):
         manager.acquire([first_ckpt, second_ckpt])
 

@@ -29,7 +29,6 @@ from piper_offload._host_weights import (
 )
 from piper_offload.host_module import (
     ParameterOverride,
-    HostBufferTarget,
     HostModuleInstance,
     HostModuleStore,
     HostModuleTarget,
@@ -154,92 +153,6 @@ class TestHostModuleStore:
         assert module.running.data_ptr() == store.buffers["running"].data_ptr()
         assert store.cache_bytes == store.buffers["running"].nbytes
 
-    def test_can_exclude_buffers(self) -> None:
-        module = nn.Module()
-        module.weight = nn.Parameter(torch.randn(2, 2), requires_grad=False)
-        module.register_buffer("running", torch.randn(2))
-
-        store = HostModuleStore.from_module(module, include_buffer_names=set())
-
-        assert set(store.params) == {"weight"}
-        assert store.buffers == {}
-        assert store.cache_bytes == weight_cache_bytes(store.params["weight"])
-
-    @pytest.mark.parametrize("shared_storage", [False, True], ids=["distinct", "shared"])
-    def test_can_include_params_by_name(self, shared_storage: bool) -> None:
-        module = nn.Module()
-        data = torch.randn(2, 2)
-        module.keep = nn.Parameter(data, requires_grad=False)
-        module.skip = nn.Parameter(
-            data if shared_storage else data.clone(), requires_grad=False
-        )
-        skipped_param = module.skip
-
-        store = HostModuleStore.from_module(
-            module,
-            include_param_names={"keep"},
-        )
-
-        assert set(store.params) == {"keep"}
-        assert module.keep.data_ptr() == make_cpu_param(store.params["keep"]).data_ptr()
-        assert module.skip is skipped_param
-
-    def test_empty_include_name_sets_pin_nothing(self) -> None:
-        module = nn.Module()
-        param = nn.Parameter(torch.randn(2, 2), requires_grad=False)
-        buffer = torch.randn(2)
-        module.weight = param
-        module.register_buffer("running", buffer)
-
-        store = HostModuleStore.from_module(
-            module,
-            include_param_names=set(),
-            include_buffer_names=set(),
-        )
-
-        assert store.params == {}
-        assert store.buffers == {}
-        assert module.weight is param
-        assert module.running is buffer
-
-    def test_rejects_unknown_param_include_names(self) -> None:
-        module = nn.Module()
-        module.weight = nn.Parameter(torch.randn(2, 2), requires_grad=False)
-
-        with pytest.raises(ValueError, match="unknown names: 'missing'"):
-            HostModuleStore.from_module(
-                module,
-                include_param_names={"missing"},
-            )
-
-    @pytest.mark.parametrize("shared_storage", [False, True], ids=["distinct", "shared"])
-    def test_can_include_buffers_by_name(self, shared_storage: bool) -> None:
-        module = nn.Module()
-        data = torch.randn(2)
-        skipped_buffer = data if shared_storage else data.clone()
-        module.register_buffer("keep", data)
-        module.register_buffer("skip", skipped_buffer)
-
-        store = HostModuleStore.from_module(
-            module,
-            include_buffer_names={"keep"},
-        )
-
-        assert store.params == {}
-        assert set(store.buffers) == {"keep"}
-        assert module.keep is store.buffers["keep"]
-        assert module.skip is skipped_buffer
-
-    def test_rejects_unknown_buffer_include_names(self) -> None:
-        module = nn.Module()
-        module.register_buffer("running", torch.randn(2))
-
-        with pytest.raises(ValueError, match="unknown names: 'missing'"):
-            HostModuleStore.from_module(
-                module,
-                include_buffer_names={"missing"},
-            )
-
 
 class TestHostModuleInstance:
     def test_allocate_target_dedupes_alias_backings(
@@ -310,7 +223,7 @@ class TestHostModuleInstance:
         assert plan.loads["weight"].source is source
         assert plan.loads["weight"].update is None
 
-    def test_load_to_target_copies_and_updates_once_for_aliases(
+    def test_copy_and_install_target_copies_and_updates_once_for_aliases(
         self,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
@@ -344,7 +257,8 @@ class TestHostModuleInstance:
             {"left.weight": ParameterOverride(update=transform)}
         )
         target = plan.allocate_target(torch.device("cuda"))
-        plan.load_to_target(target)
+        plan.copy_to_target(target)
+        instance.install_target(target)
 
         target_param = target.param_targets["left.weight"].param
         assert counts["copied"] == 1
@@ -407,7 +321,8 @@ class TestHostModuleInstance:
             plan.loads["weight"] = object()  # type: ignore[index, assignment]
 
         target = plan.allocate_target(torch.device("cuda"))
-        plan.load_to_target(target)
+        plan.copy_to_target(target)
+        instance.install_target(target)
 
         target_param = target.param_targets["weight"].param
         assert plan.loads["weight"].source is host
@@ -415,7 +330,7 @@ class TestHostModuleInstance:
         assert module.weight is target_param
         torch.testing.assert_close(target_param, torch.ones(2))
 
-    def test_load_to_target_copies_buffers_and_preserves_persistence(self) -> None:
+    def test_copy_and_install_target_copies_buffers_and_preserves_persistence(self) -> None:
         prototype = nn.Module()
         shared = torch.tensor([1.0, 2.0])
         prototype.register_buffer("running", shared)
@@ -433,16 +348,16 @@ class TestHostModuleInstance:
         assert "running_alias" in module._non_persistent_buffers_set
 
         target_tensor = torch.empty_like(running_buf)
-        buffer_target = HostBufferTarget(target_tensor)
         target = HostModuleTarget(
             param_targets={},
             buffer_targets={
-                "running": buffer_target,
-                "running_alias": buffer_target,
+                "running": target_tensor,
+                "running_alias": target_tensor,
             },
         )
 
-        instance.resolve_load_plan().load_to_target(target)
+        instance.resolve_load_plan().copy_to_target(target)
+        instance.install_target(target)
 
         torch.testing.assert_close(target_tensor, running_buf)
         assert module.running is target_tensor
@@ -450,7 +365,7 @@ class TestHostModuleInstance:
         assert "running" in module._non_persistent_buffers_set
         assert "running_alias" in module._non_persistent_buffers_set
 
-    def test_load_to_target_rejects_unknown_param_targets_before_copying(
+    def test_copy_to_target_rejects_unknown_param_targets_before_copying(
         self,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
@@ -480,12 +395,12 @@ class TestHostModuleInstance:
         )
 
         with pytest.raises(ValueError, match="entries outside the store.*'extra'"):
-            instance.resolve_load_plan().load_to_target(target)
+            instance.resolve_load_plan().copy_to_target(target)
 
         assert counts["copied"] == 0
         assert module.weight is original
 
-    def test_load_to_target_rejects_unknown_buffer_targets_before_copying(self) -> None:
+    def test_copy_to_target_rejects_unknown_buffer_targets_before_copying(self) -> None:
         module = nn.Module()
         module.register_buffer("running", torch.zeros(2))
         original = module.running
@@ -502,13 +417,13 @@ class TestHostModuleInstance:
         target = HostModuleTarget(
             param_targets={},
             buffer_targets={
-                "running": HostBufferTarget(torch.empty_like(host)),
-                "extra": HostBufferTarget(torch.empty(2)),
+                "running": torch.empty_like(host),
+                "extra": torch.empty(2),
             },
         )
 
         with pytest.raises(ValueError, match="entries outside the store.*'extra'"):
-            instance.resolve_load_plan().load_to_target(target)
+            instance.resolve_load_plan().copy_to_target(target)
 
         assert module.running is original
         assert "extra" not in module._buffers
@@ -1253,7 +1168,7 @@ def test_host_module_instance_caches_slots_and_host_wrappers_across_switches(
             "attn.right": shared_target,
         },
         buffer_targets={
-            "attn.inv_freq": HostBufferTarget(torch.zeros(2)),
+            "attn.inv_freq": torch.zeros(2),
         },
     )
 
@@ -1278,7 +1193,7 @@ def test_host_module_instance_caches_slots_and_host_wrappers_across_switches(
     for _ in range(4):
         inst1.install_target(target)
         assert m1.attn.left is target.param_targets["attn.left"].param
-        assert m1.attn.inv_freq is target.buffer_targets["attn.inv_freq"].tensor
+        assert m1.attn.inv_freq is target.buffer_targets["attn.inv_freq"]
         inst1.install_host()
         assert m1.attn.left is first_left
         assert m1.attn.right is first_left
@@ -1339,7 +1254,7 @@ def test_install_raises_if_cached_param_or_buffer_slot_is_removed() -> None:
             ),
         },
         buffer_targets={
-            "running": HostBufferTarget(torch.zeros(2)),
+            "running": torch.zeros(2),
         },
     )
 

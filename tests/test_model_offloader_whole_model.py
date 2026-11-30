@@ -74,11 +74,7 @@ class TestResidencyEngineResident:
         module.weight = nn.Parameter(torch.randn(2, 2), requires_grad=False)
         module.register_buffer("running", torch.randn(2))
 
-        store = HostModuleStore.from_module(
-            module,
-            include_param_names=set(),
-            include_buffer_names=set(),
-        )
+        store = HostModuleStore(params={}, buffers={})
 
         assert store.cache_bytes == 0
         assert not store.params

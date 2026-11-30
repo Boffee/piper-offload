@@ -94,9 +94,7 @@ def _file_range_key(tensor: FileBackedTensor) -> tuple[FileRef, int, int]:
 
 
 def _alloc_view_for_source(alloc: ArenaAllocation, source: FileBackedTensor) -> torch.Tensor:
-    with torch.inference_mode(False):
-        template = torch.empty(source.shape, dtype=source.dtype, device="meta")
-    return alloc.tensor_view(template)
+    return alloc.contiguous_view(source.shape, source.dtype)
 
 
 class Tier(Enum):
@@ -117,12 +115,6 @@ class _FileEntry:
     leases: int = 0
     pin_leases: int = 0
     drop_on_idle: bool = False
-
-    @property
-    def registered(self) -> int:
-        if self.tier is not Tier.PINNED:
-            raise RuntimeError("Tier 2b private copy has no pinned registration pointer")
-        return self.alloc.pointer
 
 
 @dataclass(slots=True)
@@ -148,7 +140,6 @@ class _FileCache:
     ) -> None:
         self.entries: dict[FileKey, _FileEntry] = {}
         self.pinned_count = 0
-        self.private_count = 0
         self.reader = DirectFileReader()
         self.tier2a = HostSlabArena(
             pinned=True,
@@ -179,8 +170,6 @@ class _FileCache:
         self.entries[key] = entry
         if tier is Tier.PINNED:
             self.pinned_count += 1
-        else:
-            self.private_count += 1
         return entry
 
     def set_tier_locked(self, entry: _FileEntry, new_tier: Tier) -> None:
@@ -188,9 +177,7 @@ class _FileCache:
             return
         if entry.tier is Tier.PINNED:
             self.pinned_count -= 1
-            self.private_count += 1
         else:
-            self.private_count -= 1
             self.pinned_count += 1
         entry.tier = new_tier
 
@@ -200,8 +187,6 @@ class _FileCache:
         del self.entries[entry.key]
         if entry.tier is Tier.PINNED:
             self.pinned_count -= 1
-        else:
-            self.private_count -= 1
         return entry.alloc
 
     def demote_to_private_alloc(

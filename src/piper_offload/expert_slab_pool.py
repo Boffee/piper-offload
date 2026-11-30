@@ -337,7 +337,7 @@ def _capture_arena_field(
         )
     if isinstance(source, FileBackedTensor):
         return source if source.ndim == 1 else source.reshape((-1,))
-    captured = capture_host_tensor(source, memory_format=torch.contiguous_format)
+    captured = capture_host_tensor(source)
     return captured if captured.ndim == 1 else captured.reshape(-1)
 
 
@@ -361,7 +361,7 @@ def _capture_side_field(
         )
     if isinstance(source, FileBackedTensor):
         return source
-    return capture_host_tensor(source, memory_format=torch.contiguous_format)
+    return capture_host_tensor(source)
 
 
 def _validate_and_capture_expert(

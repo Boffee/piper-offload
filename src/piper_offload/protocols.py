@@ -27,9 +27,9 @@ backing directly.
 Lifecycle
 ---------
 Backing state is set up before cache admission so store ``cache_bytes``
-is final immediately. Tensor-backed stores report logical representation bytes
-through their adapters; this is not a measurement of allocation capacity,
-checkpoint file size, or mmap pages currently resident in RAM.
+is final immediately. Tensor-backed stores report logical representation bytes;
+this is not a measurement of allocation capacity, checkpoint file size, or mmap
+pages currently resident in RAM.
 :class:`~piper_offload.ResourceCache` keeps stores cached and protects them
 with reference-counted leases. A finite cache uses the logical byte count for
 admission; an unbounded cache retains stores until explicit eviction. A store

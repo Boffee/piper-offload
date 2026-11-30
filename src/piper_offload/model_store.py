@@ -1,6 +1,6 @@
 """Reusable topology-free host backing store for frozen models."""
 
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Self
@@ -167,34 +167,22 @@ class ModelStore:
     def schema(self) -> dict[str, EntrySchema]:
         """Return per-entry metadata schema without reading file payloads."""
         if self._entries is not None:
-            return {
-                name: EntrySchema(
-                    shape=logical_shape(host),
-                    dtype=compute_dtype(host),
-                    cache_bytes=weight_cache_bytes(host),
-                    representation=representation_name(host),
-                )
-                for name, host in self._entries.items()
-            }
-        assert self._module_store is not None
-        result = {
+            entries: Iterable[tuple[str, HostWeight]] = self._entries.items()
+        else:
+            assert self._module_store is not None
+            entries = (
+                *self._module_store.params.items(),
+                *self._module_store.buffers.items(),
+            )
+        return {
             name: EntrySchema(
                 shape=logical_shape(host),
                 dtype=compute_dtype(host),
                 cache_bytes=weight_cache_bytes(host),
                 representation=representation_name(host),
             )
-            for name, host in self._module_store.params.items()
+            for name, host in entries
         }
-        for name, buf in self._module_store.buffers.items():
-            rep = "meta" if isinstance(buf, torch.Tensor) and buf.is_meta else "tensor"
-            result[name] = EntrySchema(
-                shape=tuple(buf.shape),
-                dtype=buf.dtype,
-                cache_bytes=buf.nbytes,
-                representation=rep,
-            )
-        return result
 
     @property
     def cache_bytes(self) -> int:

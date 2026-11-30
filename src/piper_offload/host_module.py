@@ -90,13 +90,6 @@ class ParameterLoad:
 
 
 @dataclass(slots=True)
-class HostBufferTarget:
-    """Active tensor storage for one host buffer backing."""
-
-    tensor: torch.Tensor
-
-
-@dataclass(slots=True)
 class HostModuleTarget:
     """Name-keyed active storage for a :class:`HostModuleStore`.
 
@@ -106,7 +99,7 @@ class HostModuleTarget:
     """
 
     param_targets: dict[str, HostParamTarget]
-    buffer_targets: dict[str, HostBufferTarget]
+    buffer_targets: dict[str, torch.Tensor]
 
 
 @dataclass(slots=True)
@@ -123,44 +116,12 @@ class HostModuleStore:
     buffers: dict[str, HostSource]
 
     @classmethod
-    def from_module(
-        cls,
-        module: nn.Module,
-        *,
-        include_param_names: Iterable[str] | None = None,
-        include_buffer_names: Iterable[str] | None = None,
-    ) -> Self:
-        """Capture host backing and install it on the source module."""
-        store, _ = cls.capture(
-            module,
-            include_param_names=include_param_names,
-            include_buffer_names=include_buffer_names,
-        )
-        return store
-
-    @classmethod
-    def capture(
-        cls,
-        module: nn.Module,
-        *,
-        include_param_names: Iterable[str] | None = None,
-        include_buffer_names: Iterable[str] | None = None,
-    ) -> tuple[Self, HostModuleInstance]:
-        """Capture host backing incrementally per alias group and install it."""
-        param_groups, buffer_groups = _collect_capture_groups(
-            module,
-            include_param_names=include_param_names,
-            include_buffer_names=include_buffer_names,
-        )
+    def from_module(cls, module: nn.Module) -> Self:
+        """Capture host backing incrementally per alias group and install it on ``module``."""
+        param_groups, buffer_groups = _collect_capture_groups(module)
         host_params = _capture_install_param_groups(module, param_groups)
         host_buffers = _capture_install_buffer_groups(module, buffer_groups)
-        store = cls(params=host_params, buffers=host_buffers)
-        instance = HostModuleInstance(
-            module=module,
-            params=store.params,
-            buffers=store.buffers,
-        )
-        return store, instance
+        return cls(params=host_params, buffers=host_buffers)
 
     @property
     def cache_bytes(self) -> int:
@@ -173,9 +134,6 @@ class HostModuleStore:
     def bind(self, module: nn.Module) -> HostModuleInstance:
         """Validate a compatible module and install this store's backing on it."""
         self._validate_bind(module)
-        return self._install(module)
-
-    def _install(self, module: nn.Module) -> HostModuleInstance:
         instance = HostModuleInstance(
             module=module,
             params=self.params,
@@ -322,9 +280,9 @@ class HostModuleInstance:
                 _set_param(parent, leaf, param_target.param)
         if target.buffer_targets:
             buffer_slots = self._resolved_buffer_slots()
-            for name, buffer_target in target.buffer_targets.items():
+            for name, buffer_tensor in target.buffer_targets.items():
                 parent, leaf = buffer_slots[name]
-                _set_buffer(parent, leaf, buffer_target.tensor)
+                _set_buffer(parent, leaf, buffer_tensor)
 
     def resolve_load_plan(
         self,
@@ -417,16 +375,10 @@ class HostModuleLoadPlan:
                 yield from load.update.storage_tensors()
         yield from self.instance.buffers.values()
 
-    def allocate_target(
-        self,
-        device: torch.device,
-        *,
-        buffer_names: Iterable[str] | None = None,
-    ) -> HostModuleTarget:
+    def allocate_target(self, device: torch.device) -> HostModuleTarget:
         """Allocate target storage from this plan's effective sources."""
         _validate_cuda_device(device)
         params = self.sources
-        buffers = _select_known_names(self.instance.buffers, buffer_names)
         # Active CUDA targets across resident and offloaded residency modes
         # must stay non-inference tensors so refills, merges, and wrapper
         # reconstruction work regardless of the caller's inference_mode context.
@@ -437,18 +389,8 @@ class HostModuleLoadPlan:
                     _items_for_names(self.instance.params, params),
                     device,
                 ),
-                buffer_targets=_allocate_buffer_targets(buffers, device),
+                buffer_targets=_allocate_buffer_targets(self.instance.buffers, device),
             )
-
-    def load_to_target(
-        self,
-        target: HostModuleTarget,
-        *,
-        non_blocking: bool = False,
-    ) -> None:
-        """Load this plan into ``target`` and install it on the module."""
-        self.copy_to_target(target, non_blocking=non_blocking)
-        self.instance.install_target(target)
 
     def copy_to_target(
         self,
@@ -473,14 +415,9 @@ class HostModuleLoadPlan:
 
 def _collect_capture_groups(
     module: nn.Module,
-    *,
-    include_param_names: Iterable[str] | None = None,
-    include_buffer_names: Iterable[str] | None = None,
 ) -> tuple[list[tuple[str, ...]], list[tuple[str, ...]]]:
-    all_params = _named_parameters(module)
-    params = _select_known_names(all_params, include_param_names)
-    all_buffers = _named_buffers(module)
-    buffers = _select_known_names(all_buffers, include_buffer_names)
+    params = _named_parameters(module)
+    buffers = _named_buffers(module)
 
     trainable = sorted(name for name, p in params.items() if p.requires_grad)
     if trainable:
@@ -546,20 +483,6 @@ def _capture_install_buffer_groups(
         for name in names:
             host_by_name[name] = host
     return host_by_name
-
-
-def _select_known_names[NamedT](
-    items: Mapping[str, NamedT],
-    names: Iterable[str] | None,
-) -> dict[str, NamedT]:
-    if names is None:
-        return dict(items)
-
-    included = set(names)
-    missing = sorted(included - set(items))
-    if missing:
-        raise ValueError(f"Cannot select unknown names: {_format_names(missing)}.")
-    return {name: value for name, value in items.items() if name in included}
 
 
 def _items_for_names[NamedT](
@@ -779,14 +702,14 @@ def _validate_cuda_device(device: torch.device) -> None:
 def _allocate_buffer_targets(
     buffers: Mapping[str, HostSource],
     device: torch.device,
-) -> dict[str, HostBufferTarget]:
-    targets_by_host_id: dict[int, HostBufferTarget] = {}
-    targets_by_name: dict[str, HostBufferTarget] = {}
+) -> dict[str, torch.Tensor]:
+    targets_by_host_id: dict[int, torch.Tensor] = {}
+    targets_by_name: dict[str, torch.Tensor] = {}
     for name, host in buffers.items():
         key = id(host)
         target = targets_by_host_id.get(key)
         if target is None:
-            target = HostBufferTarget(tensor=buffer_allocate_gpu(host, device))
+            target = buffer_allocate_gpu(host, device)
             targets_by_host_id[key] = target
         targets_by_name[name] = target
     return targets_by_name
@@ -832,7 +755,7 @@ def _load_param_target(
 
 def _copy_buffers_to_target(
     buffers: Mapping[str, HostSource],
-    targets: Mapping[str, HostBufferTarget],
+    targets: Mapping[str, torch.Tensor],
     *,
     non_blocking: bool,
 ) -> None:
@@ -846,7 +769,7 @@ def _copy_buffers_to_target(
         key = id(host)
         if key in copied:
             continue
-        transfer_(target.tensor, host, non_blocking=non_blocking)
+        transfer_(target, host, non_blocking=non_blocking)
         copied.add(key)
 
 
@@ -920,7 +843,6 @@ def _format_names(names: Iterable[str]) -> str:
 
 
 __all__ = [
-    "HostBufferTarget",
     "HostModuleInstance",
     "HostModuleLoadPlan",
     "HostModuleStore",

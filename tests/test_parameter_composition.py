@@ -25,13 +25,12 @@ from piper_offload import (
     merge_adapter,
 )
 import piper_offload._parameter_update as parameter_update_mod
-import piper_offload.lora as lora_mod
 from piper_offload._host_weights import (
     make_cpu_param,
     param_representation,
 )
 from piper_offload._parameter_update import (
-    _DenseMergeTransform,
+    ParameterUpdate,
     group_adapter_updates,
     plan_parameter_update,
 )
@@ -181,9 +180,10 @@ def test_partial_targets_do_not_disable_strict_contributions(application, kind):
 @pytest.fixture
 def forbid_dense_merge(monkeypatch):
     def unexpected_dense_merge(*args, **kwargs):
-        pytest.fail("constructed a dense merge for a request that needs none")
+        pytest.fail("invoked a dense merge for a request that needs none")
 
-    monkeypatch.setattr(_DenseMergeTransform, "__init__", unexpected_dense_merge)
+    monkeypatch.setattr(parameter_update_mod, "validate_dense_merge", unexpected_dense_merge)
+    monkeypatch.setattr(parameter_update_mod, "merge_dense_", unexpected_dense_merge)
 
 
 @pytest.mark.usefixtures("forbid_dense_merge")
@@ -334,13 +334,13 @@ def test_quantized_composition_encodes_once(application, kind, value_scale, monk
 @pytest.mark.usefixtures("forbid_dense_merge")
 def test_value_with_loras_retains_one_factorized_merge(application, scale_value, value_strength, shape, monkeypatch):
     calls = []
-    original_merge = lora_mod.merge_lora_
+    original_merge = parameter_update_mod.merge_lora_
 
     def record_merge(target, b, a, alpha, *, beta=1.0, rounding_seed=None):
         calls.append((b.shape, a.shape, alpha, beta))
         original_merge(target, b, a, alpha=alpha, beta=beta, rounding_seed=rounding_seed)
 
-    monkeypatch.setattr(lora_mod, "merge_lora_", record_merge)
+    monkeypatch.setattr(parameter_update_mod, "merge_lora_", record_merge)
     model = nn.Module()
     model.weight = nn.Parameter(torch.empty(shape, device="meta"), requires_grad=False)
     source = torch.ones(shape)
@@ -365,7 +365,7 @@ def test_scaled_quantized_value_with_loras_uses_one_native_merge(application, ki
         a=torch.full((1, cols), 0.5, dtype=torch.bfloat16),
         b=torch.full((rows, 1), 0.25, dtype=torch.bfloat16),
     )})
-    original_merge = lora_mod.merge_lora_
+    original_merge = parameter_update_mod.merge_lora_
     calls = []
 
     def record_merge(target, b, a, alpha, *, beta=1.0, rounding_seed=None):
@@ -374,7 +374,7 @@ def test_scaled_quantized_value_with_loras_uses_one_native_merge(application, ki
         original_merge(target, b, a, alpha=alpha, beta=beta, rounding_seed=rounding_seed)
         assert pointers == (target.qdata.data_ptr(), target.scale.data_ptr())
 
-    monkeypatch.setattr(lora_mod, "merge_lora_", record_merge)
+    monkeypatch.setattr(parameter_update_mod, "merge_lora_", record_merge)
     model = nn.Linear(cols, rows, bias=False, device="meta").requires_grad_(False)
     with _application(model, [(value, -0.5), (delta, 0.25), (delta, -0.125)], application):
         actual = param_representation(model.weight).dequantize().cpu().float()
@@ -730,7 +730,8 @@ def test_value_plan_validates_target_tracks_seeds_and_resets_failed_plan(scale, 
             plan.validate_parameter(nn.Parameter(torch.empty(3, 2, device="meta"), requires_grad=False))
         return
 
-    assert isinstance(plan.update, _DenseMergeTransform)
+    assert isinstance(plan.update, ParameterUpdate)
+    assert not plan.update.is_lora_only
     with pytest.raises(RuntimeError, match="validated before application"):
         plan.update.apply_parameter(nn.Parameter(source.clone(), requires_grad=False))
     plan.validate_parameter(slot)
@@ -743,7 +744,8 @@ def test_value_plan_validates_target_tracks_seeds_and_resets_failed_plan(scale, 
         plan.validate_parameter(nn.Parameter(torch.empty(3, 2, device="meta"), requires_grad=False))
     with pytest.raises(ValueError, match="existing plain floating-point target"):
         plan.update.validate_parameter(slot)
-    assert plan.update._dense_plan is None
+    assert plan.update._compute_dtype is None
+    assert plan.update._update_shape is None
     with pytest.raises(RuntimeError, match="validated before application"):
         plan.update.apply_parameter(nn.Parameter(source.clone(), requires_grad=False))
     plan.validate_parameter(slot)
@@ -751,3 +753,57 @@ def test_value_plan_validates_target_tracks_seeds_and_resets_failed_plan(scale, 
     plan.update.apply_parameter(loaded)
     torch.testing.assert_close(loaded, source * scale, rtol=0, atol=0)
     assert seeds == [derive_seed("weight", i) for i in range(3)]
+
+
+def test_meta_quantized_weight_rejected_atomically_in_merge_adapter() -> None:
+    from tests.test_piper_convrot_int8_adapter import _make_convrot
+
+    meta_w = _make_convrot(rows=8, cols=64, device="meta")
+    assert meta_w.is_meta
+    model = nn.Module()
+    model.good = nn.Linear(16, 4, bias=False).requires_grad_(False)
+    model.good.weight.fill_(1.0)
+    model.bad = nn.Linear(64, 8, bias=False, device="meta").requires_grad_(False)
+    model.bad.weight = nn.Parameter(meta_w, requires_grad=False)
+
+    lora = Adapter.from_state_dict(
+        {
+            "good.lora_A.weight": torch.ones(2, 16),
+            "good.lora_B.weight": torch.ones(4, 2),
+            "bad.lora_A.weight": torch.ones(2, 64),
+            "bad.lora_B.weight": torch.ones(8, 2),
+        }
+    )
+    dense = Adapter.from_state_dict(
+        {
+            "good.delta.weight": torch.ones(4, 16),
+            "bad.delta.weight": torch.ones(8, 64),
+        }
+    )
+    for adapter, match in (
+        (lora, "Meta parameters can be populated only by parameter values"),
+        (dense, "existing plain floating-point target"),
+    ):
+        with pytest.raises(ValueError, match=match):
+            merge_adapter(model, [(adapter, 1.0)])
+        torch.testing.assert_close(model.good.weight, torch.ones(4, 16))
+
+
+def test_parameter_value_rejects_ram_backed_quantized_host_with_value_error() -> None:
+    from tests.test_piper_convrot_int8_adapter import _make_convrot
+
+    ram_w = _make_convrot(rows=8, cols=64, device="cpu")
+    model = nn.Linear(64, 8, bias=False).requires_grad_(False)
+    model.weight = nn.Parameter(ram_w, requires_grad=False)
+    offloader = ModelOffloader.from_module(model)
+    host = offloader._partition.host_params()["weight"]
+    plan = plan_parameter_update(
+        [],
+        value=Adapter.from_state_dict({"weight": torch.ones(8, 64, dtype=torch.bfloat16)})
+        .targets["weight"]
+        .scaled(1.0),  # type: ignore[union-attr]
+        stochastic_rounding=False,
+        target_key="weight",
+    )
+    with pytest.raises(ValueError, match="ConvRotInt8Tensor on cpu"):
+        plan.validate_host_param(host)

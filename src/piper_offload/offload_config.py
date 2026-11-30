@@ -172,9 +172,9 @@ def _estimate_tensor_bytes(tensor: torch.Tensor) -> int:
             total += rep.numel() * rep.element_size()
 
     def _accumulate(t: torch.Tensor) -> None:
-        rep = t if type(t) is torch.Tensor else param_representation(t)
-        if type(rep) is torch.Tensor or type(rep) is nn.Parameter:
-            _record_leaf(rep.data if type(rep) is nn.Parameter else rep)
+        rep = param_representation(t)
+        if type(rep) is torch.Tensor:
+            _record_leaf(rep)
             return
         if isinstance(rep, QuantizedWeight):
             parts = _quantized_storage_parts(rep)
@@ -182,10 +182,6 @@ def _estimate_tensor_bytes(tensor: torch.Tensor) -> int:
                 for part in parts:
                     _accumulate(part)
                 return
-        data = rep.data
-        if data is not rep and type(data) is not type(rep):
-            _accumulate(data)
-            return
         _record_leaf(rep)
 
     _accumulate(tensor)

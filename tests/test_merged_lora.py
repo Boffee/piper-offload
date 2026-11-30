@@ -19,7 +19,6 @@ from torch import nn
 from tests.test_checkpoint import _write as _write_safetensors
 
 import piper_offload._parameter_update as parameter_update_impl
-import piper_offload.lora as lora_impl
 import piper_offload.merge as merge_impl
 
 from piper_offload import (
@@ -49,12 +48,13 @@ from piper_offload._host_weights import (
     validate_lora_merge,
 )
 from piper_offload._parameter_update import (
+    ParameterUpdate,
     build_parameter_transform,
     group_adapter_updates,
     plan_parameter_update,
 )
 from piper_offload.adapter import resolve_adapter_strengths
-from piper_offload.lora import LoRATransform
+from piper_offload.lora import _stage_single_or_packed_update
 from piper_offload.host_module import ParameterOverride, HostModuleInstance
 from piper_offload.protocols import (
     ResourceBinding,
@@ -900,9 +900,6 @@ class TestParameterDelta:
                 rounding_seed=rounding_seed,
             )
 
-        def unexpected_lora_merge(*_args: object, **_kwargs: object) -> None:
-            raise AssertionError("mixed update used the factorized merge path")
-
         def guard_quantized_lora_merge(
             target: torch.Tensor,
             b: torch.Tensor,
@@ -918,7 +915,6 @@ class TestParameterDelta:
 
         monkeypatch.setattr(parameter_update_impl, "merge_dense_", tracked_dense_merge)
         monkeypatch.setattr(parameter_update_impl, "merge_lora_", guard_quantized_lora_merge)
-        monkeypatch.setattr(lora_impl, "merge_lora_", unexpected_lora_merge)
 
         assert (
             merge_adapter(
@@ -1690,12 +1686,12 @@ class TestMergeCorrectness:
                 assert torch.allclose(actual, expected, rtol=0.01, atol=0.01), f"block {i} base_layer merge mismatch"
 
 
-class TestLoRATransform:
+class TestParameterUpdateLoRA:
     @pytest.mark.parametrize("beta", [float("nan"), float("inf"), -float("inf")])
     def test_rejects_non_finite_base_coefficient(self, beta: float) -> None:
         factor = ScaledLoRAFactor.from_tensors(torch.ones(1, 3), torch.ones(2, 1), 1.0)
         with pytest.raises(ValueError, match="base coefficient must be finite"):
-            LoRATransform([factor], beta=beta)
+            ParameterUpdate(lora_factors=[factor], source_scale=beta)
 
     def test_stochastic_rounding_requires_target_key(self) -> None:
         factor = ScaledLoRAFactor.from_tensors(
@@ -1705,14 +1701,14 @@ class TestLoRATransform:
         )
 
         with pytest.raises(ValueError, match="non-empty target_key"):
-            LoRATransform([factor], stochastic_rounding=True)
+            ParameterUpdate(lora_factors=[factor], stochastic_rounding=True)
 
     def test_validate_parameter_accepts_regular_tensor_without_mutation(self) -> None:
         param = nn.Parameter(torch.randn(4, 8), requires_grad=False)
         before = param.detach().clone()
         a = torch.randn(2, 8)
         b = torch.randn(4, 2)
-        transform = LoRATransform([ScaledLoRAFactor.from_tensors(a, b, 0.5)])
+        transform = ParameterUpdate(lora_factors=[ScaledLoRAFactor.from_tensors(a, b, 0.5)])
 
         transform.validate_parameter(param)
 
@@ -1722,15 +1718,15 @@ class TestLoRATransform:
         param = nn.Parameter(torch.randn(4, 8), requires_grad=False)
         a = torch.randn(2, 8)
         b = torch.randn(3, 2)
-        transform = LoRATransform([ScaledLoRAFactor.from_tensors(a, b, 0.5)])
+        transform = ParameterUpdate(lora_factors=[ScaledLoRAFactor.from_tensors(a, b, 0.5)])
 
         with pytest.raises(RuntimeError, match="broadcast"):
             transform.validate_parameter(param)
 
     def test_parameter_application_requires_validation(self) -> None:
         param = nn.Parameter(torch.randn(4, 8), requires_grad=False)
-        transform = LoRATransform(
-            [
+        transform = ParameterUpdate(
+            lora_factors=[
                 ScaledLoRAFactor.from_tensors(
                     torch.randn(2, 8),
                     torch.randn(4, 2),
@@ -1750,29 +1746,29 @@ class TestLoRATransform:
         before = param.detach().clone()
         a = torch.randn(2, 8)
         b = torch.randn(4, 2)
-        transform = LoRATransform([ScaledLoRAFactor.from_tensors(a, b, 0.5)])
+        transform = ParameterUpdate(lora_factors=[ScaledLoRAFactor.from_tensors(a, b, 0.5)])
         transform.validate_parameter(param)
 
         def fail_validation(*_args: object, **_kwargs: object) -> None:
             raise AssertionError("application repeated validation")
 
         monkeypatch.setattr(
-            lora_impl,
-            "tensor_logical_shape",
+            parameter_update_impl,
+            "logical_shape",
             fail_validation,
         )
         monkeypatch.setattr(
-            lora_impl,
-            "tensor_compute_dtype",
+            parameter_update_impl,
+            "compute_dtype",
             fail_validation,
         )
         monkeypatch.setattr(
-            lora_impl,
+            parameter_update_impl,
             "_validate_factor_shapes",
             fail_validation,
         )
         monkeypatch.setattr(
-            lora_impl,
+            parameter_update_impl,
             "validate_lora_merge",
             fail_validation,
         )
@@ -1792,7 +1788,7 @@ class TestLoRATransform:
         before = param.detach().clone()
         a = torch.randn(2, 8, dtype=dtype)
         b = torch.randn(4, 2, dtype=dtype)
-        transform = LoRATransform([ScaledLoRAFactor.from_tensors(a, b, 0.5)])
+        transform = ParameterUpdate(lora_factors=[ScaledLoRAFactor.from_tensors(a, b, 0.5)])
 
         transform.validate_parameter(param)
         transform.apply_parameter(param)
@@ -1817,9 +1813,9 @@ class TestLoRATransform:
             (torch.randn(1, 16), torch.randn(12, 1), 1.0),
         ]
         factors = [ScaledLoRAFactor.from_tensors(a, b, strength) for a, b, strength in factor_inputs]
-        transform = LoRATransform(factors)
+        transform = ParameterUpdate(lora_factors=factors)
         merge_calls = 0
-        original = lora_impl.merge_lora_
+        original = parameter_update_impl.merge_lora_
 
         def tracked_merge(
             target: torch.Tensor,
@@ -1842,7 +1838,7 @@ class TestLoRATransform:
             )
 
         monkeypatch.setattr(
-            lora_impl,
+            parameter_update_impl,
             "merge_lora_",
             tracked_merge,
         )
@@ -1882,14 +1878,13 @@ class TestLoRATransform:
             )
             for rank in range(2, 2 + factor_count)
         ]
-        transform = LoRATransform(factors)
         packed_representation = torch.empty(
             (rows * cols // 2, 1),
             device=device,
             dtype=torch.uint8,
         )
 
-        staged = transform._stage_single_or_packed_update(
+        staged = _stage_single_or_packed_update(
             packed_representation,
             factors,
             compute_dtype=torch.float16,
@@ -1954,8 +1949,8 @@ class TestLoRATransform:
             _MovementOnlyWeight(torch.zeros((4, 8), dtype=torch.uint8)),
             requires_grad=False,
         )
-        transform = LoRATransform(
-            [
+        transform = ParameterUpdate(
+            lora_factors=[
                 ScaledLoRAFactor.from_tensors(
                     torch.randn(2, 8),
                     torch.randn(4, 2),
@@ -1983,7 +1978,7 @@ class TestLoRATransform:
         param = nn.Parameter(torch.zeros(4, 8, dtype=torch.int32), requires_grad=False)
         a = torch.randn(2, 8)
         b = torch.randn(4, 2)
-        transform = LoRATransform([ScaledLoRAFactor.from_tensors(a, b, 0.5)])
+        transform = ParameterUpdate(lora_factors=[ScaledLoRAFactor.from_tensors(a, b, 0.5)])
 
         with pytest.raises(ValueError, match="floating-point compute dtype"):
             transform.validate_parameter(param)
@@ -2725,7 +2720,7 @@ class TestPermanentMerge:
         lora = Adapter({"weight": ParameterDelta.from_tensors(a=a, b=b)})
 
         calls = 0
-        original_merge = lora_impl.merge_lora_
+        original_merge = parameter_update_impl.merge_lora_
 
         def counted_merge(
             target: torch.Tensor,
@@ -2747,7 +2742,7 @@ class TestPermanentMerge:
                 rounding_seed=rounding_seed,
             )
 
-        monkeypatch.setattr(lora_impl, "merge_lora_", counted_merge)
+        monkeypatch.setattr(parameter_update_impl, "merge_lora_", counted_merge)
 
         assert merge_adapter(model, [(lora, 0.5), (lora, 0.5)], stochastic_rounding=False) == 1
         assert calls == 1
@@ -3440,7 +3435,7 @@ class TestIntrinsicLoRAScale:
         def merged(state: dict[str, torch.Tensor]) -> torch.Tensor:
             factor = _require_factor(Adapter.from_state_dict(state_dict=state).targets["target.weight"])
             param = nn.Parameter(torch.zeros(16, 16), requires_grad=False)
-            transform = LoRATransform([factor.scaled(strength)])
+            transform = ParameterUpdate(lora_factors=[factor.scaled(strength)])
             transform.validate_parameter(param)
             transform.apply_parameter(param)
             return param.detach()

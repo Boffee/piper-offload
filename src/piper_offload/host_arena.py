@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import mmap
 import threading
 import weakref
@@ -163,8 +164,9 @@ def _clear_slab_storages(slabs: list[_Slab]) -> None:
 class ArenaAllocation:
     """Page-aligned sub-allocated byte slice inside a :class:`HostSlabArena` slab.
 
-    Caller contract: any exported ``memoryview``, ``as_uint8_tensor()``, or
-    ``tensor_view()`` must be released before calling :meth:`release`.
+    Caller contract: any exported ``memoryview``, ``as_uint8_tensor()``,
+    ``contiguous_view()``, or ``tensor_view()`` must be released before calling
+    :meth:`release`.
     """
 
     __slots__ = (
@@ -246,6 +248,20 @@ class ArenaAllocation:
             raise ValueError(
                 f"Template tensor requires {required} bytes, exceeding allocation payload {self.data_length}."
             )
+
+    def contiguous_view(self, shape: tuple[int, ...], dtype: torch.dtype) -> torch.Tensor:
+        """Build a contiguous CPU tensor view of ``(shape, dtype)`` at offset 0 of this allocation."""
+        if self._released or self._slab is None:
+            raise RuntimeError("ArenaAllocation has been released.")
+        for dim in shape:
+            _validate_int(dim, "shape dimension", minimum=0)
+        required = math.prod(shape) * dtype.itemsize
+        if required > self.data_length:
+            raise ValueError(
+                f"Requested contiguous view requires {required} bytes, "
+                f"exceeding allocation payload {self.data_length}."
+            )
+        return self.as_uint8_tensor()[:required].view(dtype).view(shape)
 
     def tensor_view(self, template: torch.Tensor) -> torch.Tensor:
         """Build a CPU tensor matching ``template``'s dtype, shape, stride, and offset."""

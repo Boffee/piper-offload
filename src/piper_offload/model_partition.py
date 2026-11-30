@@ -797,7 +797,7 @@ def _capture_and_bind(
     try:
         planned = _plan_model_units(model, config, store=None)
         _validate_freeze_and_ties(model, planned)
-        store, _ = HostModuleStore.capture(model)
+        store = HostModuleStore.from_module(model)
         partition = _assemble_partition(store, model, planned, config, install=False)
     except BaseException:
         claim.release()
