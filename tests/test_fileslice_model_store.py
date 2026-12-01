@@ -966,8 +966,8 @@ def test_cpu_session_materialization_aliases_buffer_isolation_and_rollback(
         torch.testing.assert_close(active.block.w, u, rtol=0, atol=0)
         active.block.buf.add_(10.0)
     assert shell.head.is_meta and shell.block.w.is_meta and shell.block.buf.is_meta
-    assert res_inst._resolved_host_param_install()[0][2].is_meta
-    assert unit_inst._resolved_host_buffer_install()[0][2].is_meta
+    assert res_inst.weights[0].resting_param.is_meta
+    assert unit_inst.buffers[0].resting_tensor.is_meta
 
     with activated_model(off, "cpu") as active2:
         torch.testing.assert_close(active2.block.buf, b, rtol=0, atol=0)
@@ -1012,7 +1012,7 @@ def test_model_store_from_state_dict_shared_plain_meta_across_units() -> None:
     off = store.bind(shell, OffloadConfig(offload_paths=("b0", "b1")))
     w0 = torch.randn(16, 16, dtype=torch.bfloat16)
     adapter = Adapter.from_state_dict({"b0.w": w0}, allow_partial_targets=True)
-    assert [is_meta_weight(u.params["w"]) for u in offloaded_units(off)] == [True, True]
+    assert [is_meta_weight(u.weight_by_name["w"].host) for u in offloaded_units(off)] == [True, True]
     try:
         if torch.cuda.is_available():
             x = torch.randn(2, 16, dtype=torch.bfloat16, device="cuda")

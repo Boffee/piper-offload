@@ -25,8 +25,8 @@ from piper_offload import (
     ResourceCache,
     ResourceStore,
 )
+from piper_offload._bound_group import BoundGroup, ParameterOverride
 from piper_offload._merge import plan_activation_overrides
-from piper_offload.host_module import HostModuleInstance, ParameterOverride
 from tests.conftest import activated_model, offloaded_units, residency_engine, resident_instance
 
 CUDA = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
@@ -676,9 +676,9 @@ class TestReviewRegressions:
         self,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        from piper_offload import host_module
+        from piper_offload import _bound_group
 
-        real_capture = host_module.capture_host_buffer
+        real_capture = _bound_group.capture_host_buffer
         live_counts: list[int] = []
         watched_refs: list[weakref.ref[torch.Tensor]] = []
 
@@ -686,7 +686,7 @@ class TestReviewRegressions:
             live_counts.append(sum(ref() is not None for ref in watched_refs))
             return real_capture(buf)
 
-        monkeypatch.setattr(host_module, "capture_host_buffer", wrapped_capture)
+        monkeypatch.setattr(_bound_group, "capture_host_buffer", wrapped_capture)
 
         def make_buffer_model() -> tuple[nn.Module, list[weakref.ref[torch.Tensor]]]:
             model = nn.Module()
@@ -778,8 +778,8 @@ class TestReviewRegressions:
 
         proto = make_view_buffer_model()
         store = ModelStore.from_module(proto)
-        assert store._module_store.buffers["blocks.0.c"] is not store._module_store.buffers["blocks.1.c"]
-        assert store._module_store.buffers["blocks.0.r"] is not store._module_store.buffers["blocks.1.r"]
+        assert store._entries["blocks.0.c"] is not store._entries["blocks.1.c"]
+        assert store._entries["blocks.0.r"] is not store._entries["blocks.1.r"]
         shell = nn.Module()
         shell.blocks = nn.ModuleList(
             [
@@ -890,8 +890,8 @@ class TestReviewRegressions:
                     u.resolve_load_plan(ovr)
                     for u, ovr in zip(offloaded_units(offloader), unit_ovrs, strict=True)
                 ]
-                assert plans[0].loads["weight"].update is not None
-                assert plans[1].loads["weight"].update is None
+                assert plans[0].entries[0].update is not None
+                assert plans[1].entries[0].update is None
 
                 with pytest.raises(ValueError, match="Tied parameter aliases"):
                     _plan_lora_merge(offloader, conflict_adapter)
@@ -983,8 +983,8 @@ class TestReviewRegressions:
                     for u, ovr in zip(offloaded_units(offloader), unit_ovrs, strict=True)
                 ]
                 assert len(plans) == 2
-                assert plans[0].loads["weight"].update is not None
-                assert plans[1].loads["weight"].update is None
+                assert plans[0].entries[0].update is not None
+                assert plans[1].entries[0].update is None
 
                 with pytest.raises(ValueError, match="Tied parameter aliases"):
                     _plan_lora_merge(offloader, conflict_adapter)
@@ -1026,11 +1026,11 @@ class TestReviewRegressions:
         direct = ModelOffloader.from_module(make_swapped_order_model(), cfg)
         bound = store.bind(make_swapped_order_model(), cfg)
         try:
-            assert [set(u.params) for u in offloaded_units(direct)] == [
+            assert [set(u.weight_by_name) for u in offloaded_units(direct)] == [
                 {"a", "b"},
                 {"a", "b"},
             ]
-            assert [set(u.params) for u in offloaded_units(bound)] == [
+            assert [set(u.weight_by_name) for u in offloaded_units(bound)] == [
                 {"a", "b"},
                 {"a", "b"},
             ]
@@ -1121,7 +1121,7 @@ class TestReviewRegressions:
             for offloader in slice_offloaders:
                 res = resident_instance(offloader)
                 assert res is not None
-                assert set(res.params) == {"layers.0.weight"}
+                assert set(res.weight_by_name) == {"layers.0.weight"}
                 assert "layers.1.weight" in offloader.param_names
                 with activated_model(offloader, "cpu"), torch.inference_mode():
                     torch.testing.assert_close(offloader.value(x), slice_expected, atol=0, rtol=0)
@@ -1246,13 +1246,13 @@ class TestReviewRegressions:
     def _pause_first_install(
         monkeypatch: pytest.MonkeyPatch,
     ) -> tuple[threading.Event, threading.Event]:
-        real_install = HostModuleInstance.install_host
+        real_install = BoundGroup.install_host
         entered = threading.Event()
         proceed = threading.Event()
         paused = False
         pause_lock = threading.Lock()
 
-        def paused_install(instance: HostModuleInstance) -> None:
+        def paused_install(instance: BoundGroup) -> None:
             nonlocal paused
             should_pause = False
             with pause_lock:
@@ -1264,7 +1264,7 @@ class TestReviewRegressions:
                 assert proceed.wait(timeout=5)
             real_install(instance)
 
-        monkeypatch.setattr(HostModuleInstance, "install_host", paused_install)
+        monkeypatch.setattr(BoundGroup, "install_host", paused_install)
         return entered, proceed
 
     def test_concurrent_bind_race_rejects_loser_before_mutating_winner(

@@ -35,15 +35,13 @@ from piper_offload._host_weights import (
     storage_sources,
     weight_cache_bytes,
 )
-from piper_offload.host_module import HostModuleLoadPlan, HostModuleTarget
+from piper_offload._bound_group import GroupLoadPlan, GroupSignature, GroupTarget
 from piper_offload.offload_config import _estimate_tensor_bytes
 from piper_offload.residency_engine import _ExecutionPredictor, _wait_for_prefetch
 from piper_offload.target_lease import CudaTargetLease
 from piper_offload.vram_pool import (
     ElasticVramPool,
-    UnitSignature,
     VramSlot,
-    estimate_plan_gpu_bytes,
 )
 from tests._gguf_helpers import packed_q4_0
 from tests.conftest import (
@@ -283,6 +281,11 @@ class TestExecutionPredictor:
 # ---------------------------------------------------------------------------
 
 
+class _FakeTarget:
+    def __init__(self, nbytes: int) -> None:
+        self.nbytes = nbytes
+
+
 def _fake_pool_helpers(monkeypatch: pytest.MonkeyPatch, target_bytes_fn: Any) -> dict[int, int]:
     alloc_count = {"n": 0}
 
@@ -292,7 +295,7 @@ def _fake_pool_helpers(monkeypatch: pytest.MonkeyPatch, target_bytes_fn: Any) ->
             self.is_staged = False
             self.closed = False
             self.close_failures = 0
-            self.target = cast(HostModuleTarget, object())
+            self.target = cast(GroupTarget, _FakeTarget(target_bytes_fn(nbytes)))
 
         def stage(self, *_args: object, **_kwargs: object) -> None:
             self.is_staged = True
@@ -311,19 +314,18 @@ def _fake_pool_helpers(monkeypatch: pytest.MonkeyPatch, target_bytes_fn: Any) ->
     ) -> Any:
         del allocation_stream
         alloc_count["n"] += 1
-        return FakeLease(plan.nbytes)
+        return FakeLease(plan.gpu_bytes)
 
     monkeypatch.setattr(CudaTargetLease, "allocate", fake_allocate)
-    monkeypatch.setattr("piper_offload.vram_pool.estimate_plan_gpu_bytes", lambda plan: plan.nbytes)
-    monkeypatch.setattr("piper_offload.vram_pool.target_gpu_bytes", target_bytes_fn)
-    monkeypatch.setattr("piper_offload.vram_pool.plan_target_signature", lambda plan: plan.sig)
     return alloc_count
 
 
 class _FakePlan:
     def __init__(self, nbytes: int, sig: object) -> None:
         self.nbytes = nbytes
-        self.sig = cast(UnitSignature, sig)
+        self.gpu_bytes = nbytes
+        self.sig = cast(GroupSignature, sig)
+        self.signature = self.sig
 
 
 class TestElasticVramPool:
@@ -331,14 +333,14 @@ class TestElasticVramPool:
         self,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        allocs = _fake_pool_helpers(monkeypatch, lambda _target: 0)
+        allocs = _fake_pool_helpers(monkeypatch, lambda n: n)
 
         class SizedLease:
             def __init__(self, nbytes: int) -> None:
                 self.nbytes = nbytes
                 self.is_staged = True
                 self.closed = False
-                self.target = cast(HostModuleTarget, nbytes)
+                self.target = cast(GroupTarget, _FakeTarget(nbytes))
 
             def close(self) -> None:
                 self.closed = True
@@ -347,16 +349,15 @@ class TestElasticVramPool:
             CudaTargetLease,
             "allocate",
             lambda plan, _d, *, allocation_stream=None: (
-                allocs.__setitem__("n", allocs["n"] + 1) or SizedLease(plan.nbytes)
+                allocs.__setitem__("n", allocs["n"] + 1) or SizedLease(plan.gpu_bytes)
             ),
         )
-        monkeypatch.setattr("piper_offload.vram_pool.target_gpu_bytes", lambda target: int(cast(Any, target)))
 
         stream = cast(torch.cuda.Stream, object())
         # 0 < budget < unit_bytes: lookahead declines, sync runs, return_slot trims.
         tiny_pool = ElasticVramPool(torch.device("cuda"), vram_budget_bytes=64)
-        p0 = cast(HostModuleLoadPlan, _FakePlan(128, ("u", 128)))
-        p1 = cast(HostModuleLoadPlan, _FakePlan(128, ("u", 128)))
+        p0 = cast(GroupLoadPlan, _FakePlan(128, ("u", 128)))
+        p1 = cast(GroupLoadPlan, _FakePlan(128, ("u", 128)))
         assert tiny_pool.checkout(0, p0, stream, distance_fn=lambda _: 1.0, is_lookahead=True) == (None, False)
         slot, hit = tiny_pool.checkout(0, p0, stream, distance_fn=lambda _: 1.0, is_lookahead=False)
         assert not hit and slot is not None and slot.nbytes == 128
@@ -379,13 +380,13 @@ class TestElasticVramPool:
         self,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        _fake_pool_helpers(monkeypatch, lambda _t: 0)
+        _fake_pool_helpers(monkeypatch, lambda n: n)
 
         class SizedLease:
             def __init__(self, nbytes: int) -> None:
                 self.is_staged = True
                 self.closed = False
-                self.target = cast(HostModuleTarget, nbytes)
+                self.target = cast(GroupTarget, _FakeTarget(nbytes))
 
             def close(self) -> None:
                 self.closed = True
@@ -393,16 +394,15 @@ class TestElasticVramPool:
         monkeypatch.setattr(
             CudaTargetLease,
             "allocate",
-            lambda plan, _d, *, allocation_stream=None: SizedLease(plan.nbytes),
+            lambda plan, _d, *, allocation_stream=None: SizedLease(plan.gpu_bytes),
         )
-        monkeypatch.setattr("piper_offload.vram_pool.target_gpu_bytes", lambda target: int(cast(Any, target)))
 
         stream = cast(torch.cuda.Stream, object())
         pool = ElasticVramPool(torch.device("cuda"), vram_budget_bytes=256)
-        small_a = cast(HostModuleLoadPlan, _FakePlan(64, ("s", 64)))
-        small_b = cast(HostModuleLoadPlan, _FakePlan(64, ("b", 64)))
-        med = cast(HostModuleLoadPlan, _FakePlan(128, ("m", 128)))
-        big = cast(HostModuleLoadPlan, _FakePlan(192, ("l", 192)))
+        small_a = cast(GroupLoadPlan, _FakePlan(64, ("s", 64)))
+        small_b = cast(GroupLoadPlan, _FakePlan(64, ("b", 64)))
+        med = cast(GroupLoadPlan, _FakePlan(128, ("m", 128)))
+        big = cast(GroupLoadPlan, _FakePlan(192, ("l", 192)))
 
         sa, _ = pool.checkout(0, small_a, stream, distance_fn=lambda _: 1.0, is_lookahead=False)
         assert sa is not None
@@ -435,14 +435,14 @@ class TestElasticVramPool:
         self,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        _fake_pool_helpers(monkeypatch, lambda _t: 0)
+        _fake_pool_helpers(monkeypatch, lambda n: n)
 
         class RetryLease:
             def __init__(self, fail_close: bool = False) -> None:
                 self.is_staged = True
                 self.fail_close = fail_close
                 self.close_calls = 0
-                self.target = cast(HostModuleTarget, 64)
+                self.target = cast(GroupTarget, _FakeTarget(64))
 
             def close(self) -> None:
                 self.close_calls += 1
@@ -452,7 +452,7 @@ class TestElasticVramPool:
 
         pool = ElasticVramPool(torch.device("cuda"), vram_budget_bytes=128)
         stream = cast(torch.cuda.Stream, object())
-        sig = cast(UnitSignature, ("u", 64))
+        sig = cast(GroupSignature, ("u", 64))
         l0, l1, l2 = RetryLease(), RetryLease(fail_close=True), RetryLease()
         pool._slots = [
             VramSlot(lease=cast(CudaTargetLease, l0), signature=sig, nbytes=64, staged_unit_idx=0, last_used_seq=1),
@@ -465,7 +465,7 @@ class TestElasticVramPool:
         with pytest.raises(Interrupt, match="close failed once"):
             pool.checkout(
                 0,
-                cast(HostModuleLoadPlan, _FakePlan(64, sig)),
+                cast(GroupLoadPlan, _FakePlan(64, sig)),
                 stream,
                 distance_fn=lambda i: {0: 1.0, 1: 10.0, 2: 2.0}[i],
                 is_lookahead=False,
@@ -486,13 +486,13 @@ class TestElasticVramPool:
         self,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        _fake_pool_helpers(monkeypatch, lambda target: int(cast(Any, target)))
+        _fake_pool_helpers(monkeypatch, lambda n: n)
 
         class StagedLease:
             def __init__(self, nbytes: int, *, is_staged: bool = True) -> None:
                 self.is_staged = is_staged
                 self.closed = False
-                self.target = cast(HostModuleTarget, nbytes)
+                self.target = cast(GroupTarget, _FakeTarget(nbytes))
 
             def close(self) -> None:
                 self.closed = True
@@ -500,17 +500,17 @@ class TestElasticVramPool:
         monkeypatch.setattr(
             CudaTargetLease,
             "allocate",
-            lambda plan, _d, *, allocation_stream=None: StagedLease(plan.nbytes),
+            lambda plan, _d, *, allocation_stream=None: StagedLease(plan.gpu_bytes),
         )
 
         def fail_distance(_unit_idx: int) -> float:
             raise AssertionError("distance_fn must not be called")
 
         stream = cast(torch.cuda.Stream, object())
-        sig_a = cast(UnitSignature, ("a", 64))
-        sig_b = cast(UnitSignature, ("b", 64))
-        plan_a = cast(HostModuleLoadPlan, _FakePlan(64, sig_a))
-        plan_b = cast(HostModuleLoadPlan, _FakePlan(64, sig_b))
+        sig_a = cast(GroupSignature, ("a", 64))
+        sig_b = cast(GroupSignature, ("b", 64))
+        plan_a = cast(GroupLoadPlan, _FakePlan(64, sig_a))
+        plan_b = cast(GroupLoadPlan, _FakePlan(64, sig_b))
 
         # 2-slot streaming with one checked-out slot has only 1 idle candidate on every reuse/evict.
         pool = ElasticVramPool(torch.device("cuda"), vram_budget_bytes=None)
@@ -789,7 +789,7 @@ class TestResidencyEngineCuda:
                 assert engine.pool is not None
                 assert engine.pool.cached_unit_indices() == {0, 1, 2, 3}
                 for unit in offloaded_units(offloader):
-                    for tensor in storage_sources(unit.params["weight"]):
+                    for tensor in storage_sources(unit.weight_by_name["weight"].host):
                         assert not tensor.is_pinned()
                 actual = model(x)
                 expected = reference(x)
@@ -1389,7 +1389,7 @@ class TestResidencyEngineCuda:
         expected_b0 = rows * 64 + rows * 4
         expected_b1 = rows * cols + rows * 4 + 4
         plan0 = resident_instance(store.bind(model)).resolve_load_plan()
-        assert estimate_plan_gpu_bytes(plan0) == expected_b0 + expected_b1
+        assert plan0.gpu_bytes == expected_b0 + expected_b1
 
         if torch.cuda.is_available():
             model_cuda = PackedModel()

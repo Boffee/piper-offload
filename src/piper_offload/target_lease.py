@@ -2,29 +2,29 @@
 
 import torch
 
-from .host_module import HostModuleLoadPlan, HostModuleTarget
+from ._bound_group import GroupLoadPlan, GroupTarget
 from .stream_lease import StreamLease
 
 
 class CudaTargetLease:
-    """Stream-ordered GPU module target lease composed over :class:`StreamLease`.
+    """Stream-ordered GPU group target lease composed over :class:`StreamLease`.
 
-    Owns an allocated :class:`HostModuleTarget` on CUDA until :meth:`close`
+    Owns an allocated :class:`GroupTarget` on CUDA until :meth:`close`
     completes synchronizing all pending stage, consumer, and allocation work.
     """
 
     def __init__(
         self,
-        target: HostModuleTarget,
+        target: GroupTarget,
         allocation_stream: torch.cuda.Stream,
     ) -> None:
         self._stream_lease = StreamLease(allocation_stream)
-        self._target: HostModuleTarget | None = target
+        self._target: GroupTarget | None = target
 
     @classmethod
     def allocate(
         cls,
-        plan: HostModuleLoadPlan,
+        plan: GroupLoadPlan,
         device: torch.device,
         *,
         allocation_stream: torch.cuda.Stream | None = None,
@@ -60,7 +60,7 @@ class CudaTargetLease:
         return self._stream_lease.is_acquired
 
     @property
-    def target(self) -> HostModuleTarget:
+    def target(self) -> GroupTarget:
         """Return the underlying CUDA target or raise once closed."""
         if self._target is None:
             raise RuntimeError("CudaTargetLease is closed")
@@ -68,7 +68,7 @@ class CudaTargetLease:
 
     def stage(
         self,
-        plan: HostModuleLoadPlan,
+        plan: GroupLoadPlan,
         stream: torch.cuda.Stream,
         *,
         non_blocking: bool = True,
@@ -80,7 +80,7 @@ class CudaTargetLease:
             stream,
         )
 
-    def acquire(self, stream: torch.cuda.Stream) -> HostModuleTarget:
+    def acquire(self, stream: torch.cuda.Stream) -> GroupTarget:
         """Order ``stream`` after the staged copy and return the target."""
         target = self.target
         self._stream_lease.acquire(stream, exclusive=True)

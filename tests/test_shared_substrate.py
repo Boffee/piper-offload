@@ -849,9 +849,13 @@ def _setup_fake_elastic_pools(
     import time
     from piper_offload import vram_pool as vp
 
+    @dataclass(frozen=True)
+    class _FakeTarget:
+        nbytes: int
+
     class _FakeLease:
         def __init__(self, target_bytes: int) -> None:
-            self.target = target_bytes
+            self.target = _FakeTarget(target_bytes)
             self.is_staged = True
 
         def close(self) -> None:
@@ -861,6 +865,14 @@ def _setup_fake_elastic_pools(
     class _FakePlan:
         sig: str
         nbytes: int = slot_bytes
+
+        @property
+        def signature(self) -> str:
+            return self.sig
+
+        @property
+        def gpu_bytes(self) -> int:
+            return self.nbytes
 
     def _fake_allocate(
         plan: object,
@@ -873,13 +885,6 @@ def _setup_fake_elastic_pools(
         return _FakeLease(cast(_FakePlan, plan).nbytes)
 
     monkeypatch.setattr(vp.CudaTargetLease, "allocate", _fake_allocate)
-    monkeypatch.setattr(vp, "estimate_plan_gpu_bytes", lambda plan: cast(_FakePlan, plan).nbytes)
-    monkeypatch.setattr(vp, "target_gpu_bytes", lambda target: cast(int, target))
-    monkeypatch.setattr(
-        vp,
-        "plan_target_signature",
-        lambda plan: cast(_FakePlan, plan).sig,
-    )
 
     budget = VramBudget(limit_bytes)
 

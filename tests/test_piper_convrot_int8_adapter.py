@@ -35,8 +35,8 @@ from piper_offload._host_weights import (
     tensor_id,
     weight_cache_bytes,
 )
+from piper_offload._bound_group import capture_module_entries
 from piper_offload._merge import MergeOp, plan_activation_overrides
-from piper_offload.host_module import HostModuleStore
 from tests.conftest import activated_model, resident_instance
 
 _param_target_layout = target_layout
@@ -194,7 +194,7 @@ class TestPiperConvRotInt8Adapter:
         self,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        from piper_offload import host_module
+        from piper_offload import _bound_group
 
         class Block(nn.Module):
             def __init__(self) -> None:
@@ -216,7 +216,7 @@ class TestPiperConvRotInt8Adapter:
             calls += 1
             return real_capture(param, repoint_plain=repoint_plain)
 
-        monkeypatch.setattr(host_module, "capture_host_param", wrapped_capture)
+        monkeypatch.setattr(_bound_group, "capture_host_param", wrapped_capture)
 
         model = nn.Module()
         model.blocks = nn.ModuleList([Block(), Block()])
@@ -286,9 +286,9 @@ class TestPiperConvRotInt8Adapter:
             ),
         )
 
-        store = HostModuleStore.from_module(module)
+        params, _ = capture_module_entries(module)
 
-        assert store.params["first"] is store.params["second"]
+        assert params["first"] is params["second"]
         assert module.first is module.second
 
     @pytest.mark.parametrize("beta", [1.0, -0.5, 0.0])
@@ -945,7 +945,7 @@ class TestPiperConvRotInt8Adapter:
         offloader = store.bind(shell)
         resident = resident_instance(offloader)
         assert resident is not None
-        hp1 = resident.params["fc1.weight"]
+        hp1 = resident.weight_by_name["fc1.weight"].host
 
         x = torch.randn(2, cols, dtype=torch.bfloat16)
         with torch.inference_mode():
@@ -981,8 +981,8 @@ class TestPiperConvRotInt8Adapter:
         offloader = store.bind(shell)
         resident = resident_instance(offloader)
         assert resident is not None
-        hp1 = resident.params["fc1.weight"]
-        hp2 = resident.params["fc2.weight"]
+        hp1 = resident.weight_by_name["fc1.weight"].host
+        hp2 = resident.weight_by_name["fc2.weight"].host
 
         lora = Adapter.from_state_dict(
             {

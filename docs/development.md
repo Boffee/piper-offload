@@ -81,7 +81,8 @@ Keep latency and throughput measurements in [benchmarks](../benchmarks).
 | Model cache | Lease adapters and a model, then activate the model for a use | [model_cache.py](../src/piper_offload/model_cache.py) |
 | Model store and offload config | Capture flat frozen host backing once (`from_module` or handle-free `from_state_dict`), report `EntrySchema`, and configure/bind offload topologies | [model_store.py](../src/piper_offload/model_store.py), [offload_config.py](../src/piper_offload/offload_config.py) |
 | Model offloader | Coordinate shell ownership, activation, and dynamic VRAM controls | [model_offloader.py](../src/piper_offload/model_offloader.py) |
-| Model partition | Partition resident state and offloaded units with cross-boundary alias validation | [model_partition.py](../src/piper_offload/model_partition.py) |
+| Model partition | Partition resident state and offloaded units into `BoundGroup`s with cross-boundary alias validation | [model_partition.py](../src/piper_offload/model_partition.py) |
+| Bound groups & load plans | Pre-grouped `BoundGroup` (`WeightSlot`/`BufferSlot`), incremental module capture and bind validation, and positional `GroupLoadPlan`/`GroupTarget`/`GroupSignature` | [_bound_group.py](../src/piper_offload/_bound_group.py) |
 | Elastic VRAM pool & residency engine | Capacity-bounded GPU slot reuse (Belady MIN), trace lookahead, and hook lifecycle | [vram_pool.py](../src/piper_offload/vram_pool.py), [residency_engine.py](../src/piper_offload/residency_engine.py) |
 | Expert slab pool | Global multi-group fixed-drawer cache over `torch.Tensor` and `FileBackedTensor` host sources, dumb-padded transfers, W-TinyLFU / bypass waves, and frontier reclaim | [expert_slab_pool.py](../src/piper_offload/expert_slab_pool.py) |
 | KV chunk pool | VRAM-only descending fixed-drawer KV-chunk manager (`produce`/`read`/`discard`) and `EMPTY`-only frontier reclaim | [kv_chunk_pool.py](../src/piper_offload/kv_chunk_pool.py) |

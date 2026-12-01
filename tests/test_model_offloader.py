@@ -20,7 +20,7 @@ from piper_offload import (
     ResourceBinding,
     ResourceStore,
 )
-from piper_offload.host_module import HostModuleInstance, ParameterOverride
+from piper_offload._bound_group import BoundGroup, ParameterOverride
 from piper_offload._transfer_priority import foreground_transfer
 from piper_offload._working_set import WorkingSetState
 from piper_offload.pin_manager import host_pin_manager
@@ -29,7 +29,7 @@ from piper_offload.residency_engine import (
     _ActiveUnit,
     _ExecutionPredictor,
 )
-from piper_offload.vram_pool import ElasticVramPool, VramSlot, plan_target_signature
+from piper_offload.vram_pool import ElasticVramPool, VramSlot
 
 from tests.conftest import (
     CallbackParameterTransform,
@@ -548,9 +548,9 @@ class TestOffloadPartitionResidency:
                 "embed",
                 "head",
             )
-            assert set(engine.units[4].params) == {"weight"}
-            assert set(engine.units[4].buffers) == {"table"}
-            assert set(engine.units[5].params) == {"weight"}
+            assert set(engine.units[4].weight_by_name) == {"weight"}
+            assert set(engine.units[4].buffer_by_name) == {"table"}
+            assert set(engine.units[5].weight_by_name) == {"weight"}
             assert resident_instance(offloader) is None
         finally:
             offloader.deactivate()
@@ -579,7 +579,7 @@ class TestOffloadPartitionResidency:
             torch.testing.assert_close(target.state_dict(), source.state_dict())
             resident = resident_instance(bound_offloader)
             assert resident is not None
-            assert set(resident.params) == {"head.weight"}
+            assert set(resident.weight_by_name) == {"head.weight"}
             assert engine.unit_paths == (
                 "transformer_blocks.0",
                 "transformer_blocks.1",
@@ -592,7 +592,7 @@ class TestOffloadPartitionResidency:
                 target.tail[1],
                 target.embed,
             ]
-            assert set(engine.units[3].buffers) == {"scale"}
+            assert set(engine.units[3].buffer_by_name) == {"scale"}
         finally:
             bound_offloader.deactivate()
 
@@ -1584,10 +1584,10 @@ class TestPrefetchFailureOnDeactivate:
         )
         engine = residency_engine(strategy)
         first_block = m.transformer_blocks[0]
-        install_host = HostModuleInstance.install_host
+        install_host = BoundGroup.install_host
         failures = [Interrupt()]
 
-        def install_host_failing_once(instance: HostModuleInstance) -> None:
+        def install_host_failing_once(instance: BoundGroup) -> None:
             if failures and instance.module is first_block:
                 raise failures.pop()
             install_host(instance)
@@ -1595,7 +1595,7 @@ class TestPrefetchFailureOnDeactivate:
         x = torch.randn(2, 8, device="cuda")
         with activated_model(strategy, "cuda"), torch.no_grad():
             hidden = m.transformer_blocks[0](x)
-            monkeypatch.setattr(HostModuleInstance, "install_host", install_host_failing_once)
+            monkeypatch.setattr(BoundGroup, "install_host", install_host_failing_once)
             with pytest.raises(Interrupt):
                 m.transformer_blocks[1](hidden)
             active = engine._active
@@ -1820,8 +1820,8 @@ class TestSharedStorageLocalBehavior:
             assert m.embed.weight is m.head.weight
             non_block = resident_instance(strategy)
             assert non_block is not None
-            assert set(non_block.params) == {"embed.weight", "head.weight"}
-            assert len({id(non_block.params[name]) for name in non_block.params}) == 1
+            assert set(non_block.weight_by_name) == {"embed.weight", "head.weight"}
+            assert len(non_block.weights) == 1
         finally:
             strategy.deactivate()
 
@@ -2018,7 +2018,7 @@ class TestUnitLayoutCompatibility:
     @staticmethod
     def _signatures(offloader: ModelOffloader) -> list[object]:
         return [
-            plan_target_signature(instance.resolve_load_plan())
+            instance.resolve_load_plan().signature
             for instance in offloaded_units(offloader)
         ]
 
@@ -2122,7 +2122,7 @@ class TestUnitLayoutCompatibility:
         offloader = _make_units_offloader([A(), B()])
         try:
             assert len(set(self._signatures(offloader))) == 2
-            assert [set(u.params) for u in offloaded_units(offloader)] == [{"foo"}, {"bar"}]
+            assert [set(u.weight_by_name) for u in offloaded_units(offloader)] == [{"foo"}, {"bar"}]
         finally:
             offloader.deactivate()
 
@@ -2149,7 +2149,7 @@ class TestUnitLayoutCompatibility:
         offloader = _make_units_offloader([A(), B()])
         try:
             assert len(set(self._signatures(offloader))) == 2
-            assert [set(u.buffers) for u in offloaded_units(offloader)] == [{"foo"}, {"bar"}]
+            assert [set(u.buffer_by_name) for u in offloaded_units(offloader)] == [{"foo"}, {"bar"}]
         finally:
             offloader.deactivate()
 
@@ -2200,14 +2200,14 @@ class TestDeactivateCleanupUnwinding:
         engine = residency_engine(strategy)
         resident = resident_instance(strategy)
         assert resident is not None
-        original_install_host = HostModuleInstance.install_host
+        original_install_host = BoundGroup.install_host
 
-        def broken_install_host(instance: HostModuleInstance) -> None:
+        def broken_install_host(instance: BoundGroup) -> None:
             original_install_host(instance)
             if instance is resident:
                 raise RuntimeError("simulated resident restore failure")
 
-        monkeypatch.setattr(HostModuleInstance, "install_host", broken_install_host)
+        monkeypatch.setattr(BoundGroup, "install_host", broken_install_host)
         try:
             strategy.activate("cuda")
             assert m.embed.weight.is_cuda
@@ -2219,7 +2219,7 @@ class TestDeactivateCleanupUnwinding:
             assert not engine._unit_hooks
             assert engine.active_device is None
         finally:
-            monkeypatch.setattr(HostModuleInstance, "install_host", original_install_host)
+            monkeypatch.setattr(BoundGroup, "install_host", original_install_host)
             strategy.deactivate()
 
 
@@ -2233,8 +2233,10 @@ class TestUnitNameSelection:
         m = _make_block_model()
         offloader = _make_units_offloader(list(m.transformer_blocks), blocks_path="transformer_blocks")
         try:
-            assert [list(u.params) for u in offloaded_units(offloader)] == [["weight"]] * len(m.transformer_blocks)
-            assert [list(u.buffers) for u in offloaded_units(offloader)] == [[]] * len(m.transformer_blocks)
+            assert [list(u.weight_by_name) for u in offloaded_units(offloader)] == [
+                ["weight"],
+            ] * len(m.transformer_blocks)
+            assert [list(u.buffer_by_name) for u in offloaded_units(offloader)] == [[]] * len(m.transformer_blocks)
         finally:
             offloader.deactivate()
 
@@ -2313,7 +2315,7 @@ class TestUnitNameSelection:
                     "blocks.1.scale",
                 }
             )
-            assert [set(u.buffers) for u in offloaded_units(strategy)] == [{"scale"}, {"scale"}]
+            assert [set(u.buffer_by_name) for u in offloaded_units(strategy)] == [{"scale"}, {"scale"}]
             assert offloaded_units(strategy)[0].module is model.blocks[0]
         finally:
             strategy.deactivate()
@@ -2339,8 +2341,9 @@ class TestUnitNameSelection:
                 u.resolve_load_plan(ovr)
                 for u, ovr in zip(offloaded_units(offloader), unit_ovrs, strict=True)
             ]
-            assert plans[1].loads["weight"].update is transform
-            assert plans[0].loads["weight"].update is None
+            assert plans[1].entries[0].slot.names == ("weight",)
+            assert plans[1].entries[0].update is transform
+            assert plans[0].entries[0].update is None
         finally:
             offloader.deactivate()
 
@@ -2371,9 +2374,11 @@ class TestUnitNameSelection:
             non_block = resident_instance(strategy)
             assert non_block is not None
 
-            assert [list(u.params) for u in offloaded_units(strategy)] == [["weight"]] * len(m.transformer_blocks)
-            assert set(non_block.params) == {"embed.weight", "head.weight"}
-            assert all(not name.startswith("transformer_blocks.") for name in non_block.params)
+            assert [list(u.weight_by_name) for u in offloaded_units(strategy)] == [
+                ["weight"],
+            ] * len(m.transformer_blocks)
+            assert set(non_block.weight_by_name) == {"embed.weight", "head.weight"}
+            assert all(not name.startswith("transformer_blocks.") for name in non_block.weight_by_name)
         finally:
             strategy.deactivate()
 

@@ -13,7 +13,7 @@ from piper_offload._host_weights import (
     storage_sources,
     weight_cache_bytes,
 )
-from piper_offload.host_module import HostModuleStore
+from piper_offload._bound_group import capture_module_entries
 from tests.test_quantized_parameter_value import _QUANT_KINDS, _make_quantized
 
 
@@ -92,7 +92,7 @@ def test_tied_names_enumerate_the_same_backing() -> None:
     buffer = torch.randn(4)
     module.register_buffer("buffer", buffer)
     module.register_buffer("tied_buffer", buffer)
-    store = HostModuleStore.from_module(module)
+    params, buffers = capture_module_entries(module)
 
-    assert storage_sources(store.params["weight"])[0] is storage_sources(store.params["tied_weight"])[0]
-    assert store.buffers["buffer"] is store.buffers["tied_buffer"]
+    assert storage_sources(params["weight"])[0] is storage_sources(params["tied_weight"])[0]
+    assert buffers["buffer"] is buffers["tied_buffer"]

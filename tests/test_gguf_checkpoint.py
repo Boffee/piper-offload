@@ -195,7 +195,7 @@ def test_file_gguf_blocks_execute_and_preserve_pinning_policy(checkpoint, pins, 
     manager.clear()
     assert manager.stats.pinned_bytes == 0
     for unit in offloaded_units(offloader):
-        hp = unit.params["weight"]
+        hp = unit.weight_by_name["weight"].host
         assert isinstance(storage_sources(hp)[0], FileBackedTensor)
 
 

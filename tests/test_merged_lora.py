@@ -47,7 +47,7 @@ from piper_offload.adapter import (
     normalize_adapter_strength,
     resolve_adapter_strengths,
 )
-from piper_offload.host_module import HostModuleInstance, ParameterOverride
+from piper_offload._bound_group import BoundGroup, ParameterOverride
 from piper_offload.protocols import (
     ResourceBinding,
     ResourceStore,
@@ -365,14 +365,14 @@ class TestLoRAConstruction:
         holder = nn.Module()
         holder.register_parameter("a", make_cpu_param(delta.lora_a))
         holder.register_parameter("b", make_cpu_param(delta.lora_b))
-        instance = HostModuleInstance(
-            module=holder,
+        group = BoundGroup.build(
+            holder,
             params={"a": delta.lora_a, "b": delta.lora_b},
             buffers={},
         )
         # Consumers retain the exact host objects.
-        assert instance.params["a"] is delta.lora_a
-        assert instance.params["b"] is delta.lora_b
+        assert group.weight_by_name["a"].host is delta.lora_a
+        assert group.weight_by_name["b"].host is delta.lora_b
 
     def test_keys_used_verbatim(self) -> None:
         # Keys are used as-is — no built-in remapping. A prefixed key stays
@@ -1110,9 +1110,10 @@ class TestActivationLoraValidation:
             (resident_plan, "head.weight", "embed.weight"),
             (block_plan, "alias.weight", "attn.weight"),
         ):
-            update = plan.loads[target].update
-            assert update is not None
-            assert plan.loads[alias].update is update
+            entries = [e for e in plan.entries if target in e.slot.names]
+            assert len(entries) == 1
+            assert alias in entries[0].slot.names
+            assert entries[0].update is not None
 
     @CUDA
     @pytest.mark.parametrize("target", ["embed", "head"])
@@ -1959,7 +1960,7 @@ class TestParameterValueActivation:
             assert model.weight.is_meta
             engine = residency_engine(offloader)
             assert engine.resident is not None
-            assert engine.resident.resolve_load_plan().loads == {}
+            assert engine.resident.resolve_load_plan().entries == ()
             assert engine._resident_lease is None
         finally:
             offloader.deactivate()
@@ -2146,7 +2147,7 @@ class TestParameterValueActivation:
             assert engine.pool is not None
             assert engine.pool.used_bytes == value.nbytes
             for idx in (0, 2):
-                assert engine._unit_plans[idx].loads == {}
+                assert engine._unit_plans[idx].entries == ()
         finally:
             offloader.deactivate()
 

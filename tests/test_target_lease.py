@@ -9,10 +9,12 @@ import torch
 from torch import nn
 
 from piper_offload import LazyStateDict, host_pin_manager
-from piper_offload.host_module import (
-    HostModuleLoadPlan,
-    HostModuleStore,
-    HostModuleTarget,
+from piper_offload._bound_group import (
+    BoundGroup,
+    GroupLoadPlan,
+    GroupTarget,
+    capture_module_entries,
+    validate_module_bind,
 )
 from piper_offload._host_weights import capture_host_value, storage_sources
 from piper_offload.target_lease import CudaTargetLease
@@ -22,13 +24,21 @@ from tests.test_checkpoint import _write as _write_safetensors
 CUDA = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 
 
-def _file_linear_plan(tmp_path: Path, name: str, weight: torch.Tensor) -> HostModuleLoadPlan:
+def _bind_group(module: nn.Module) -> BoundGroup:
+    params, buffers = capture_module_entries(module)
+    return BoundGroup.build(module, params, buffers)
+
+
+def _file_linear_plan(tmp_path: Path, name: str, weight: torch.Tensor) -> GroupLoadPlan:
     path = tmp_path / f"{name}.safetensors"
     _write_safetensors(path, {"weight": weight})
     state_dict = LazyStateDict.open(path)
     meta_module = nn.Linear(weight.shape[1], weight.shape[0], bias=False, device="meta").requires_grad_(False)
-    store = HostModuleStore(params={"weight": capture_host_value(state_dict["weight"])}, buffers={})
-    return store.bind(meta_module).resolve_load_plan()
+    params = {"weight": capture_host_value(state_dict["weight"])}
+    validate_module_bind(params, {}, meta_module)
+    group = BoundGroup.build(meta_module, params, {})
+    group.install_host()
+    return group.resolve_load_plan()
 
 
 def _set_acquired(lease: CudaTargetLease, value: bool) -> None:
@@ -50,7 +60,7 @@ def test_first_pinned_upload_waits_for_prior_work_on_reused_allocation(tmp_path:
     allocation_stream = torch.cuda.current_stream(device)
     lease = None
     try:
-        with host_pin_manager.acquire(storage_sources(plan.sources["weight"])) as pins:
+        with host_pin_manager.acquire(storage_sources(plan.entries[0].source)) as pins:
             assert pins.registered_bytes > 0
             # Warm allocation and fill/copy kernels before enqueueing delayed
             # work, so lazy CUDA module loading cannot serialize the probe.
@@ -66,10 +76,10 @@ def test_first_pinned_upload_waits_for_prior_work_on_reused_allocation(tmp_path:
             del stale
 
             lease = CudaTargetLease.allocate(plan, device, allocation_stream=allocation_stream)
-            assert lease.target.param_targets["weight"].param.data_ptr() == pointer
+            assert lease.target.params[0].param.data_ptr() == pointer
             assert not allocation_stream.query()
             lease.stage(plan, copy_stream, non_blocking=True)
-            actual = lease.acquire(allocation_stream).param_targets["weight"].param.cpu()
+            actual = lease.acquire(allocation_stream).params[0].param.cpu()
             copy_stream.synchronize()
             torch.testing.assert_close(actual, torch.full((64, 64), 7.0))
     finally:
@@ -88,8 +98,8 @@ def test_stage_is_registry_pure_and_reuse_waits_for_consumer() -> None:
     value = torch.randn(4, 32)
     expected_first = first(value).cuda()
     expected_second = second(value).cuda()
-    first_instance = HostModuleStore.from_module(first).bind(first)
-    second_instance = HostModuleStore.from_module(second).bind(second)
+    first_instance = _bind_group(first)
+    second_instance = _bind_group(second)
     device = torch.device("cuda")
     copy_stream = torch.cuda.Stream(device=device)
     compute_stream = torch.cuda.Stream(device=device)
@@ -100,7 +110,7 @@ def test_stage_is_registry_pure_and_reuse_waits_for_consumer() -> None:
     lease.stage(first_plan, copy_stream)
     assert first.weight.device.type == "cpu"
     with torch.cuda.stream(compute_stream):
-        first_instance.install_target(lease.acquire(compute_stream))
+        first_plan.install_target(lease.acquire(compute_stream))
         actual_first = first(value.cuda())
     first_instance.install_host()
     lease.release()
@@ -108,7 +118,7 @@ def test_stage_is_registry_pure_and_reuse_waits_for_consumer() -> None:
     lease.stage(second_plan, copy_stream)
     assert second.weight.device.type == "cpu"
     with torch.cuda.stream(compute_stream):
-        second_instance.install_target(lease.acquire(compute_stream))
+        second_plan.install_target(lease.acquire(compute_stream))
         actual_second = second(value.cuda())
     second_instance.install_host()
     lease.release()
@@ -142,7 +152,7 @@ def test_close_synchronizes_target_work_before_drop() -> None:
     consumer_stream = Stream()
     ready = Event()
     lease = CudaTargetLease(
-        cast(HostModuleTarget, object()),
+        cast(GroupTarget, object()),
         cast(torch.cuda.Stream, allocation_stream),
     )
     lease.stream_lease._ready_event = cast(torch.cuda.Event, ready)
@@ -174,7 +184,7 @@ def test_failed_close_keeps_the_target_for_a_retry() -> None:
 
     allocation_stream = Stream()
     consumer_stream = Stream(failures=1)
-    target = cast(HostModuleTarget, object())
+    target = cast(GroupTarget, object())
     lease = CudaTargetLease(target, cast(torch.cuda.Stream, allocation_stream))
     _set_acquired(lease, True)
     lease.record_stream(cast(torch.cuda.Stream, consumer_stream))
@@ -223,7 +233,7 @@ def test_restage_waits_for_every_actual_use_stream(
     ready = object()
     plan = Plan()
     lease = CudaTargetLease(
-        cast(HostModuleTarget, object()),
+        cast(GroupTarget, object()),
         cast(torch.cuda.Stream, allocation_stream),
     )
     lease.stream_lease._ready_event = cast(torch.cuda.Event, ready)
@@ -238,7 +248,7 @@ def test_restage_waits_for_every_actual_use_stream(
     )
 
     lease.stage(
-        cast(HostModuleLoadPlan, plan),
+        cast(GroupLoadPlan, plan),
         cast(torch.cuda.Stream, copy_stream),
     )
 
@@ -278,7 +288,7 @@ def test_close_synchronizes_release_events_and_retries_on_failure() -> None:
 
     allocation_stream = Stream()
     consumer_stream = Stream(failures=1)
-    target = cast(HostModuleTarget, object())
+    target = cast(GroupTarget, object())
     lease = CudaTargetLease(target, cast(torch.cuda.Stream, allocation_stream))
     _set_acquired(lease, True)
     lease.record_stream(cast(torch.cuda.Stream, consumer_stream))
@@ -311,8 +321,8 @@ def test_restage_after_release_overlaps_later_compute(tmp_path: Path) -> None:
     lease = None
     try:
         sources = [
-            *storage_sources(first_plan.sources["weight"]),
-            *storage_sources(second_plan.sources["weight"]),
+            *storage_sources(first_plan.entries[0].source),
+            *storage_sources(second_plan.entries[0].source),
         ]
         with host_pin_manager.acquire(sources) as pins:
             assert pins.registered_bytes > 0
@@ -341,7 +351,7 @@ def test_restage_after_release_overlaps_later_compute(tmp_path: Path) -> None:
             copy_stream.synchronize()
             assert not compute_stream.query()
             torch.testing.assert_close(
-                lease.target.param_targets["weight"].param.cpu(),
+                lease.target.params[0].param.cpu(),
                 second_w,
             )
     finally:
@@ -363,8 +373,8 @@ def test_restage_after_release_still_waits_for_prior_compute(tmp_path: Path) -> 
     lease = None
     try:
         sources = [
-            *storage_sources(first_plan.sources["weight"]),
-            *storage_sources(second_plan.sources["weight"]),
+            *storage_sources(first_plan.entries[0].source),
+            *storage_sources(second_plan.entries[0].source),
         ]
         with host_pin_manager.acquire(sources) as pins:
             assert pins.registered_bytes > 0
@@ -386,7 +396,7 @@ def test_restage_after_release_still_waits_for_prior_compute(tmp_path: Path) -> 
             target = lease.acquire(compute_stream)
             with torch.cuda.stream(compute_stream):
                 torch.cuda._sleep(500_000_000)
-                observed = target.param_targets["weight"].param.clone()
+                observed = target.params[0].param.clone()
             lease.release()
 
             lease.stage(second_plan, copy_stream, non_blocking=True)
@@ -395,7 +405,7 @@ def test_restage_after_release_still_waits_for_prior_compute(tmp_path: Path) -> 
             copy_stream.synchronize()
             torch.testing.assert_close(observed.cpu(), first_w)
             torch.testing.assert_close(
-                lease.target.param_targets["weight"].param.cpu(),
+                lease.target.params[0].param.cpu(),
                 second_w,
             )
     finally:
@@ -453,7 +463,7 @@ def test_stage_failure_preserves_dependencies_and_staged_state(
         def __init__(self, *, fail_copy: bool = False) -> None:
             self.fail_copy = fail_copy
 
-        def copy_to_target(self, _target: HostModuleTarget, *, non_blocking: bool) -> None:
+        def copy_to_target(self, _target: GroupTarget, *, non_blocking: bool) -> None:
             assert non_blocking is True
             if self.fail_copy:
                 raise Interrupt
@@ -462,7 +472,7 @@ def test_stage_failure_preserves_dependencies_and_staged_state(
     prior_stream = FakeStream()
     unrecorded_stream = FakeStream()
     copy_stream = FakeStream(record_failures=1)
-    target = cast(HostModuleTarget, object())
+    target = cast(GroupTarget, object())
     lease = CudaTargetLease(target, cast(torch.cuda.Stream, allocation_stream))
     _set_acquired(lease, True)
     lease.record_stream(cast(torch.cuda.Stream, prior_stream))
@@ -476,7 +486,7 @@ def test_stage_failure_preserves_dependencies_and_staged_state(
 
     # Record failures during finally leave prior dependencies and staged=False.
     with pytest.raises(Interrupt):
-        lease.stage(cast(HostModuleLoadPlan, FakePlan(fail_copy=False)), cast(torch.cuda.Stream, copy_stream))
+        lease.stage(cast(GroupLoadPlan, FakePlan(fail_copy=False)), cast(torch.cuda.Stream, copy_stream))
     assert not lease.is_staged
     assert lease.stream_lease._ready_event is None
     assert release_event in lease.stream_lease._release_events.values()
@@ -492,7 +502,7 @@ def test_stage_failure_preserves_dependencies_and_staged_state(
     # A partial copy failure whose record_event succeeds captures prior dependencies
     # into a new ready_event and still leaves staged=False.
     with pytest.raises(Interrupt):
-        lease.stage(cast(HostModuleLoadPlan, FakePlan(fail_copy=True)), cast(torch.cuda.Stream, copy_stream))
+        lease.stage(cast(GroupLoadPlan, FakePlan(fail_copy=True)), cast(torch.cuda.Stream, copy_stream))
     assert not lease.is_staged
     assert lease.stream_lease._ready_event is copy_stream.events[0]
     assert lease.stream_lease._release_events == {}
@@ -532,7 +542,7 @@ def test_release_interruption_preserves_remaining_streams() -> None:
     allocation_stream = Stream()
     stream_a = Stream()
     stream_b = Stream()
-    target = cast(HostModuleTarget, object())
+    target = cast(GroupTarget, object())
     lease = CudaTargetLease(target, cast(torch.cuda.Stream, allocation_stream))
     _set_acquired(lease, True)
     lease.record_stream(cast(torch.cuda.Stream, stream_a))
@@ -545,7 +555,7 @@ def test_release_interruption_preserves_remaining_streams() -> None:
     assert len(lease.stream_lease._release_events) == 1
     assert len(lease.stream_lease._recorded_streams) == 1
     with pytest.raises(RuntimeError, match="while it is in use"):
-        lease.stage(cast(HostModuleLoadPlan, object()), cast(torch.cuda.Stream, allocation_stream))
+        lease.stage(cast(GroupLoadPlan, object()), cast(torch.cuda.Stream, allocation_stream))
 
     lease.close()
 
@@ -610,7 +620,7 @@ def test_acquire_preserves_staged_and_skips_redundant_wait_event(
     copy_stream = Stream()
     stream_a = Stream()
     stream_b = Stream()
-    target = cast(HostModuleTarget, object())
+    target = cast(GroupTarget, object())
     lease = CudaTargetLease(target, cast(torch.cuda.Stream, allocation_stream))
     ready_event = cast(torch.cuda.Event, Event())
     lease.stream_lease._ready_event = ready_event
@@ -636,7 +646,7 @@ def test_acquire_preserves_staged_and_skips_redundant_wait_event(
 
     # Re-staging via stage() clears waited streams so stream_a must wait again.
     monkeypatch.setattr(torch.cuda, "stream", lambda _stream: contextlib.nullcontext())
-    lease.stage(cast(HostModuleLoadPlan, Plan()), cast(torch.cuda.Stream, copy_stream))
+    lease.stage(cast(GroupLoadPlan, Plan()), cast(torch.cuda.Stream, copy_stream))
     new_event = copy_stream.events[-1]
     fourth = lease.acquire(cast(torch.cuda.Stream, stream_a))
     assert fourth is target
@@ -679,7 +689,7 @@ def test_record_stream_orders_distinct_stream_after_ready_event_once(
     copy_stream = Stream()
     stream_a = Stream()
     stream_b = Stream()
-    target = cast(HostModuleTarget, object())
+    target = cast(GroupTarget, object())
     lease = CudaTargetLease(target, cast(torch.cuda.Stream, allocation_stream))
     ready_event = cast(torch.cuda.Event, Event())
     lease.stream_lease._ready_event = ready_event
@@ -698,7 +708,7 @@ def test_record_stream_orders_distinct_stream_after_ready_event_once(
 
     # Re-staging via stage() clears waited streams so stream_b waits again on the new event.
     monkeypatch.setattr(torch.cuda, "stream", lambda _stream: contextlib.nullcontext())
-    lease.stage(cast(HostModuleLoadPlan, Plan()), cast(torch.cuda.Stream, copy_stream))
+    lease.stage(cast(GroupLoadPlan, Plan()), cast(torch.cuda.Stream, copy_stream))
     new_event = copy_stream.events[-1]
     lease.acquire(cast(torch.cuda.Stream, stream_a))
     lease.record_stream(cast(torch.cuda.Stream, stream_b))
@@ -713,20 +723,20 @@ def test_allocate_honors_stream_pool_and_default_stream(
 ) -> None:
     module = nn.Linear(16, 16, bias=True).requires_grad_(False)
     module.register_buffer("scale_buf", torch.ones(4))
-    plan = HostModuleStore.from_module(module).bind(module).resolve_load_plan()
+    plan = _bind_group(module).resolve_load_plan()
     device = torch.device("cuda")
     custom_stream = torch.cuda.Stream(device=device)
     observed: list[torch.cuda.Stream] = []
-    original_allocate = HostModuleLoadPlan.allocate_target
+    original_allocate = GroupLoadPlan.allocate_target
 
     def wrapped_allocate(
-        self_plan: HostModuleLoadPlan,
+        self_plan: GroupLoadPlan,
         dev: torch.device,
-    ) -> HostModuleTarget:
+    ) -> GroupTarget:
         observed.append(torch.cuda.current_stream(dev))
         return original_allocate(self_plan, dev)
 
-    monkeypatch.setattr(HostModuleLoadPlan, "allocate_target", wrapped_allocate)
+    monkeypatch.setattr(GroupLoadPlan, "allocate_target", wrapped_allocate)
     lease = CudaTargetLease.allocate(
         plan,
         device,
@@ -734,7 +744,8 @@ def test_allocate_honors_stream_pool_and_default_stream(
     )
     try:
         assert lease.allocation_stream is custom_stream
-        assert set(lease.target.buffer_targets) == {"scale_buf"}
+        assert len(lease.target.buffers) == 1
+        assert plan.buffers[0].names == ("scale_buf",)
     finally:
         lease.close()
 

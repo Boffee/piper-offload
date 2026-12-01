@@ -74,9 +74,9 @@ def test_cpu_compilation_preserves_quantized_checkpoint_storage(
 
     def backing():
         return [
-            tuple(storage_sources(hp))
+            tuple(storage_sources(w.host))
             for unit in offloaded_units(offloader)
-            for hp in unit.params.values()
+            for w in unit.weights
         ]
 
     original_backing = backing()

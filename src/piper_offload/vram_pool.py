@@ -9,9 +9,7 @@ from typing import Protocol
 
 import torch
 
-from ._host_weights import buffer_target_layout, gpu_target_bytes, target_layout
-from .host_module import HostModuleLoadPlan, HostModuleTarget
-from .module_names import group_names
+from ._bound_group import GroupLoadPlan, GroupSignature
 from .offload_config import validate_vram_budget
 from .target_lease import CudaTargetLease
 
@@ -20,95 +18,12 @@ class _CapacityClaim(Protocol):
     def release(self) -> None: ...
 
 
-@dataclass(frozen=True, slots=True)
-class UnitSignature:
-    """Layout signature identifying allocation-compatible unit load plans.
-
-    Two plans with equal ``UnitSignature`` allocate identically laid-out GPU
-    parameter and buffer targets, allowing safe zero-allocation slot recycling.
-    """
-
-    params: tuple[tuple[tuple[str, ...], tuple[object, ...]], ...]
-    buffers: tuple[tuple[tuple[str, ...], tuple[object, ...]], ...]
-
-
-def plan_target_signature(plan: HostModuleLoadPlan) -> UnitSignature:
-    """Compute the structural GPU allocation signature for ``plan``."""
-    param_groups = tuple(
-        sorted(
-            (
-                (tuple(sorted(names)), target_layout(plan.loads[names[0]].source))
-                for names in group_names(
-                    plan.loads.keys(),
-                    lambda name: id(plan.instance.params[name]),
-                )
-            ),
-            key=lambda entry: entry[0],
-        )
-    )
-    buffer_groups = tuple(
-        sorted(
-            (
-                (tuple(sorted(names)), buffer_target_layout(plan.instance.buffers[names[0]]))
-                for names in group_names(
-                    plan.instance.buffers.keys(),
-                    lambda name: id(plan.instance.buffers[name]),
-                )
-            ),
-            key=lambda entry: entry[0],
-        )
-    )
-    return UnitSignature(params=param_groups, buffers=buffer_groups)
-
-
-def estimate_plan_gpu_bytes(plan: HostModuleLoadPlan) -> int:
-    """Estimate unique GPU backing bytes required to stage ``plan``."""
-    total = 0
-    seen_params: set[int] = set()
-    for name, load in plan.loads.items():
-        key = id(plan.instance.params[name])
-        if key in seen_params:
-            continue
-        seen_params.add(key)
-        total += gpu_target_bytes(load.source)
-
-    seen_buffers: set[int] = set()
-    for buf in plan.instance.buffers.values():
-        key = id(buf)
-        if key in seen_buffers:
-            continue
-        seen_buffers.add(key)
-        total += buf.nbytes
-    return total
-
-
-def target_gpu_bytes(target: HostModuleTarget) -> int:
-    """Measure unique GPU backing bytes held by an allocated ``target``."""
-    total = 0
-    seen_params: set[int] = set()
-    for param_target in target.param_targets.values():
-        key = id(param_target)
-        if key in seen_params:
-            continue
-        seen_params.add(key)
-        total += param_target.gpu_target_bytes
-
-    seen_buffers: set[int] = set()
-    for buffer_tensor in target.buffer_targets.values():
-        key = id(buffer_tensor)
-        if key in seen_buffers:
-            continue
-        seen_buffers.add(key)
-        total += buffer_tensor.nbytes
-    return total
-
-
 @dataclass(slots=True)
 class VramSlot:
     """One live GPU target allocation managed by :class:`ElasticVramPool`."""
 
     lease: CudaTargetLease
-    signature: UnitSignature
+    signature: GroupSignature
     nbytes: int
     staged_unit_idx: int | None = None
     last_used_seq: int = 0
@@ -315,8 +230,8 @@ class ElasticVramPool:
 
     def _allocate_slot(
         self,
-        plan: HostModuleLoadPlan,
-        sig: UnitSignature,
+        plan: GroupLoadPlan,
+        sig: GroupSignature,
         stream: torch.cuda.Stream,
     ) -> VramSlot:
         lease = CudaTargetLease.allocate(
@@ -327,7 +242,7 @@ class ElasticVramPool:
         slot = VramSlot(
             lease=lease,
             signature=sig,
-            nbytes=target_gpu_bytes(lease.target),
+            nbytes=lease.target.nbytes,
             staged_unit_idx=None,
             last_used_seq=self._next_seq(),
             checked_out=True,
@@ -337,8 +252,8 @@ class ElasticVramPool:
 
     def _checkout_streaming_locked(
         self,
-        sig: UnitSignature,
-        plan: HostModuleLoadPlan,
+        sig: GroupSignature,
+        plan: GroupLoadPlan,
         stream: torch.cuda.Stream,
         *,
         distance_fn: Callable[[int], float],
@@ -368,8 +283,8 @@ class ElasticVramPool:
 
     def _checkout_budgeted_locked(
         self,
-        sig: UnitSignature,
-        plan: HostModuleLoadPlan,
+        sig: GroupSignature,
+        plan: GroupLoadPlan,
         stream: torch.cuda.Stream,
         *,
         distance_fn: Callable[[int], float],
@@ -434,7 +349,7 @@ class ElasticVramPool:
 
     def _reclaim_for_budget_locked(
         self,
-        sig: UnitSignature,
+        sig: GroupSignature,
         *,
         needed_bytes: int,
         target_budget: int,
@@ -457,7 +372,7 @@ class ElasticVramPool:
 
     def _try_streaming_reuse_locked(
         self,
-        sig: UnitSignature,
+        sig: GroupSignature,
         *,
         distance_fn: Callable[[int], float],
         is_lookahead: bool,
@@ -480,7 +395,7 @@ class ElasticVramPool:
 
     def _try_budgeted_reuse_locked(
         self,
-        sig: UnitSignature,
+        sig: GroupSignature,
         *,
         distance_fn: Callable[[int], float],
         is_lookahead: bool,
@@ -517,7 +432,7 @@ class ElasticVramPool:
     def _try_local_reuse_locked(
         self,
         unit_idx: int,
-        sig: UnitSignature,
+        sig: GroupSignature,
         *,
         distance_fn: Callable[[int], float],
         is_lookahead: bool,
@@ -544,8 +459,8 @@ class ElasticVramPool:
     def _allocate_under_claim_locked(
         self,
         unit_idx: int,
-        sig: UnitSignature,
-        plan: HostModuleLoadPlan,
+        sig: GroupSignature,
+        plan: GroupLoadPlan,
         stream: torch.cuda.Stream,
         *,
         distance_fn: Callable[[int], float],
@@ -584,7 +499,7 @@ class ElasticVramPool:
     def _reclaim_own_slots_on_denial_locked(
         self,
         unit_idx: int,
-        sig: UnitSignature,
+        sig: GroupSignature,
         *,
         distance_fn: Callable[[int], float],
         is_lookahead: bool,
@@ -614,8 +529,8 @@ class ElasticVramPool:
     def _checkout_with_claim(
         self,
         unit_idx: int,
-        sig: UnitSignature,
-        plan: HostModuleLoadPlan,
+        sig: GroupSignature,
+        plan: GroupLoadPlan,
         stream: torch.cuda.Stream,
         *,
         distance_fn: Callable[[int], float],
@@ -680,7 +595,7 @@ class ElasticVramPool:
     def checkout(
         self,
         unit_idx: int,
-        plan: HostModuleLoadPlan,
+        plan: GroupLoadPlan,
         stream: torch.cuda.Stream,
         *,
         distance_fn: Callable[[int], float],
@@ -692,8 +607,8 @@ class ElasticVramPool:
         accommodate another concurrent slot, returns ``(None, False)`` without
         evicting active slots.
         """
-        sig = plan_target_signature(plan)
-        needed_bytes = estimate_plan_gpu_bytes(plan)
+        sig = plan.signature
+        needed_bytes = plan.gpu_bytes
         claim_fn = self._claim_bytes_fn
         if claim_fn is not None:
             return self._checkout_with_claim(
@@ -759,10 +674,10 @@ class ElasticVramPool:
         self,
         unit_idx: int,
         lease: CudaTargetLease,
-        sig: UnitSignature,
+        sig: GroupSignature,
     ) -> None:
         """Register an already-staged resident unit slot into the idle pool."""
-        nbytes = target_gpu_bytes(lease.target)
+        nbytes = lease.target.nbytes
         with self._lock:
             slot = VramSlot(
                 lease=lease,
@@ -782,9 +697,6 @@ class ElasticVramPool:
 
 __all__ = [
     "ElasticVramPool",
-    "UnitSignature",
+    "GroupSignature",
     "VramSlot",
-    "estimate_plan_gpu_bytes",
-    "plan_target_signature",
-    "target_gpu_bytes",
 ]

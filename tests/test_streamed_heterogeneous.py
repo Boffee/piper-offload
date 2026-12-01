@@ -15,7 +15,6 @@ import torch
 from torch import nn
 
 from piper_offload import ModelOffloader, OffloadConfig
-from piper_offload.vram_pool import plan_target_signature
 
 CUDA = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 
@@ -55,10 +54,7 @@ def _frozen_model(dim: int, dtypes: Sequence[torch.dtype]) -> _Model:
 
 def _signatures(offloader: object) -> tuple[object, ...]:
     units = offloaded_units(offloader)  # type: ignore[arg-type]
-    return tuple(
-        plan_target_signature(instance.resolve_load_plan())
-        for instance in units
-    )
+    return tuple(instance.resolve_load_plan().signature for instance in units)
 
 
 def test_heterogeneous_block_list_builds_and_partitions_signatures() -> None:
