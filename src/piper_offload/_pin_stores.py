@@ -42,14 +42,7 @@ def _buffered_sync_copy(
     length: int,
     dst_u8: torch.Tensor,
 ) -> None:
-    buf = bytearray(min(length, _BUFFERED_FALLBACK_CHUNK_BYTES))
-    with torch.inference_mode(False):
-        chunk_t = torch.frombuffer(buf, dtype=torch.uint8)
-    with memoryview(buf) as mv:
-        for rel in range(0, length, len(buf)):
-            chunk_len = min(len(buf), length - rel)
-            _file_tensor._read_opened_exact(handle, offset + rel, mv[:chunk_len])
-            dst_u8[rel : rel + chunk_len].copy_(chunk_t[:chunk_len], non_blocking=False)
+    _file_tensor._read_opened_into_u8_tensor(handle, offset, length, dst_u8)
 
 
 def _buffered_async_cuda_copy(

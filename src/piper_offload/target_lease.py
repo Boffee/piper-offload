@@ -84,11 +84,6 @@ class CudaTargetLease:
         """Order ``stream`` after the staged copy and return the target."""
         target = self.target
         self._stream_lease.acquire(stream, exclusive=True)
-        try:
-            self.record_stream(stream)
-        except BaseException:
-            self._stream_lease.release(stream)
-            raise
         return target
 
     def record_stream(self, stream: torch.cuda.Stream) -> None:

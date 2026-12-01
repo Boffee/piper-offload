@@ -93,6 +93,8 @@ def test_capture_checkpoint_tensor_and_host_parameter_semantics(checkpoint):
 
     weight = entry.read_cpu()
     assert isinstance(weight, GgufTensor)
+    assert requires_activation(entry)
+    assert not requires_activation(state_dict["bias"])
     assert requires_activation(weight)
     assert not requires_activation(state_dict["bias"].read_cpu())
     model = nn.Linear(64, 64, bias=False, device="meta")

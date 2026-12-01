@@ -1715,3 +1715,71 @@ class TestResidencyEngineCuda:
         with activated_model(bound, device), torch.inference_mode():
             torch.testing.assert_close(shell(x.to(device)).cpu(), expected)
         bound.deactivate()
+
+    @CUDA
+    def test_cache_miss_stages_non_blocking_through_leased_views(
+        self,
+        tmp_path: Any,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from piper_offload import FileBackedTensor, FileRef, host_pin_manager
+        from piper_offload.target_lease import CudaTargetLease
+
+        torch.manual_seed(17)
+        proto = _make_uniform_model(num_blocks=2, dim=32)
+        ckpt_path = tmp_path / "blocks.bin"
+        buf = bytearray()
+        offsets: dict[str, tuple[int, tuple[int, ...], torch.dtype]] = {}
+        for name, tensor in proto.state_dict().items():
+            contig = tensor.contiguous()
+            offsets[name] = (len(buf), tuple(contig.shape), contig.dtype)
+            buf.extend(memoryview(bytearray(contig.untyped_storage()))[: contig.nbytes])
+        ckpt_path.write_bytes(bytes(buf))
+        with ckpt_path.open("rb") as f:
+            ref = FileRef.from_fd(ckpt_path, f.fileno())
+        file_sd = {
+            name: FileBackedTensor(ref, off, dtype, shape)
+            for name, (off, shape, dtype) in offsets.items()
+        }
+        x = torch.randn(2, 32, device="cuda")
+        expected = copy.deepcopy(proto).cuda()(x)
+
+        shell = _make_uniform_model(num_blocks=2, dim=32).to("meta").requires_grad_(False)
+        store = ModelStore.from_state_dict(file_sd)
+        offloader = store.bind(shell, OffloadConfig(offload_paths=("blocks",), vram_budget_bytes=0))
+
+        stage_flags: list[bool] = []
+        fallback_calls = 0
+        orig_stage = CudaTargetLease.stage
+        orig_fallback = host_pin_manager._transfer_locked_fallback
+
+        def spy_stage(
+            self_lease: CudaTargetLease,
+            plan: Any,
+            stream: torch.cuda.Stream,
+            *,
+            non_blocking: bool = True,
+        ) -> None:
+            stage_flags.append(non_blocking)
+            orig_stage(self_lease, plan, stream, non_blocking=non_blocking)
+
+        def spy_fallback(*args: Any, **kwargs: Any) -> None:
+            nonlocal fallback_calls
+            fallback_calls += 1
+            orig_fallback(*args, **kwargs)
+
+        monkeypatch.setattr(CudaTargetLease, "stage", spy_stage)
+        monkeypatch.setattr(host_pin_manager, "_transfer_locked_fallback", spy_fallback)
+
+        try:
+            with activated_model(offloader, "cuda"), torch.inference_mode():
+                pin_lease = residency_engine(offloader)._pin_lease
+                assert pin_lease is not None and pin_lease.registered_bytes > 0
+                actual = shell(x)
+                torch.cuda.synchronize()
+            torch.testing.assert_close(actual, expected, rtol=1e-5, atol=1e-5)
+            assert stage_flags == [True, True]
+            assert fallback_calls == 0
+        finally:
+            offloader.deactivate()
+            host_pin_manager.clear()

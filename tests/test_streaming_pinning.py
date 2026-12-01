@@ -595,6 +595,7 @@ def test_failed_deactivation_refuses_resident_reactivation(pins, monkeypatch) ->
         engine.activate(torch.device("cuda"))
         assert manager.stats.active_leases == 0
         with monkeypatch.context() as patch:
+            patch.setattr(torch.cuda.Event, "synchronize", failed_sync)
             patch.setattr(torch.cuda.Stream, "synchronize", failed_sync)
             patch.setattr(torch.cuda, "synchronize", failed_sync)
             with pytest.raises(RuntimeError, match="injected"):

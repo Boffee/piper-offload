@@ -140,6 +140,12 @@ def test_close_synchronizes_target_work_before_drop() -> None:
     class Stream:
         def __init__(self) -> None:
             self.synchronize_calls = 0
+            self.events: list[Event] = []
+
+        def record_event(self) -> Event:
+            event = Event()
+            self.events.append(event)
+            return event
 
         def wait_event(self, _event: object) -> None:
             pass
@@ -163,7 +169,8 @@ def test_close_synchronizes_target_work_before_drop() -> None:
     lease.close()
 
     assert ready.synchronize_calls == 1
-    assert allocation_stream.synchronize_calls == 1
+    assert allocation_stream.events[0].synchronize_calls == 1
+    assert allocation_stream.synchronize_calls == 0
     assert consumer_stream.synchronize_calls == 1
     assert side_stream.synchronize_calls == 1
     with pytest.raises(RuntimeError, match="closed"):
@@ -171,10 +178,17 @@ def test_close_synchronizes_target_work_before_drop() -> None:
 
 
 def test_failed_close_keeps_the_target_for_a_retry() -> None:
+    class Event:
+        def synchronize(self) -> None:
+            pass
+
     class Stream:
         def __init__(self, failures: int = 0) -> None:
             self.failures = failures
             self.synchronize_calls = 0
+
+        def record_event(self) -> Event:
+            return Event()
 
         def synchronize(self) -> None:
             self.synchronize_calls += 1
@@ -297,13 +311,15 @@ def test_close_synchronizes_release_events_and_retries_on_failure() -> None:
     with pytest.raises(Interrupt):
         lease.close()
     assert lease.target is target
+    assert allocation_stream.event.synchronize_calls == 1
     assert consumer_stream.event.synchronize_calls == 1
     assert allocation_stream.synchronize_calls == 0
 
     lease.close()
 
+    assert allocation_stream.event.synchronize_calls == 1
     assert consumer_stream.event.synchronize_calls == 2
-    assert allocation_stream.synchronize_calls == 1
+    assert allocation_stream.synchronize_calls == 0
     assert consumer_stream.synchronize_calls == 0
     with pytest.raises(RuntimeError, match="closed"):
         _ = lease.target
@@ -510,7 +526,7 @@ def test_stage_failure_preserves_dependencies_and_staged_state(
 
     lease.close()
     assert copy_stream.events[0].synchronize_calls == 1
-    assert allocation_stream.synchronize_calls == 1
+    assert allocation_stream.synchronize_calls == 0
 
 
 def test_release_interruption_preserves_remaining_streams() -> None:
@@ -524,22 +540,24 @@ def test_release_interruption_preserves_remaining_streams() -> None:
             self.synchronize_calls += 1
 
     class Stream:
-        def __init__(self) -> None:
+        def __init__(self, *, count_records: bool = True) -> None:
+            self.count_records = count_records
             self.event: Event | None = None
             self.synchronize_calls = 0
 
         def record_event(self) -> Event:
             nonlocal record_calls
-            record_calls += 1
-            if record_calls == 2:
-                raise Interrupt
+            if self.count_records:
+                record_calls += 1
+                if record_calls == 2:
+                    raise Interrupt
             self.event = Event()
             return self.event
 
         def synchronize(self) -> None:
             self.synchronize_calls += 1
 
-    allocation_stream = Stream()
+    allocation_stream = Stream(count_records=False)
     stream_a = Stream()
     stream_b = Stream()
     target = cast(GroupTarget, object())
@@ -566,7 +584,8 @@ def test_release_interruption_preserves_remaining_streams() -> None:
     assert len(unrecorded) == 1
     assert recorded[0].event is not None and recorded[0].event.synchronize_calls == 1
     assert unrecorded[0].synchronize_calls == 1
-    assert allocation_stream.synchronize_calls == 1
+    assert allocation_stream.event is not None and allocation_stream.event.synchronize_calls == 1
+    assert allocation_stream.synchronize_calls == 0
 
     # Retrying release() finishes snapshotting the remaining stream and clears acquired state.
     record_calls = 0
@@ -760,3 +779,42 @@ def test_allocate_honors_stream_pool_and_default_stream(
         custom_stream,
         torch.cuda.default_stream(device),
     ]
+
+
+def test_acquire_records_stream_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    class Event:
+        def synchronize(self) -> None:
+            pass
+
+    class Stream:
+        def wait_event(self, _event: object) -> None:
+            pass
+
+        def record_event(self) -> Event:
+            return Event()
+
+        def synchronize(self) -> None:
+            pass
+
+    allocation_stream = Stream()
+    consumer_stream = Stream()
+    lease = CudaTargetLease(
+        cast(GroupTarget, object()),
+        cast(torch.cuda.Stream, allocation_stream),
+    )
+    lease.stream_lease._ready_event = cast(torch.cuda.Event, Event())
+    lease.stream_lease._staged = True
+
+    record_calls = 0
+    orig_record = lease.stream_lease.record_stream
+
+    def spy_record(stream: torch.cuda.Stream) -> None:
+        nonlocal record_calls
+        record_calls += 1
+        orig_record(stream)
+
+    monkeypatch.setattr(lease.stream_lease, "record_stream", spy_record)
+    lease.acquire(cast(torch.cuda.Stream, consumer_stream))
+    assert record_calls == 1
+    lease.release()
+    lease.close()

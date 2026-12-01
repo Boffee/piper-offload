@@ -5,6 +5,29 @@ All notable changes to Piper Offload are documented here. Versions follow the po
 
 ## [Unreleased]
 
+### Fixed
+
+- `FileBackedTensor.read_cpu()` now reads into resizable PyTorch CPU storage in bounded
+  4 MiB chunks instead of wrapping a non-resizable `bytearray` via `torch.frombuffer()`,
+  preventing contiguous slices captured by `ModelStore`, `ModelOffloader`, `Adapter`, or
+  `ExpertSlabPool` from silently retaining the full parent buffer in heap RAM.
+- Evicting or closing CUDA target and slab leases now synchronizes only lease-owned
+  allocation/ready/consumer events and unrecorded streams instead of draining the entire
+  allocation stream, avoiding unrelated compute-stream stalls during heterogeneous VRAM
+  eviction while preserving ordering and retryable release semantics.
+- Offloaded-unit cache misses now stage asynchronously (`non_blocking=True`) under the
+  active session pin lease so `FileBackedTensor` misses use `PinManager`'s lock-free
+  leased-view fast path instead of falling back to per-tensor synchronous copies.
+- File-backed transcoded `QuantizedCheckpointTensor` weights with `cpu_validated_slots`
+  (such as variable-row `ConvRotTrellisTensor`) now route CPU validation reads through
+  `transfer_()` so pinned Tier 2a/2b refills stay in RAM without re-opening disk.
+- `requires_activation()` now accepts `StateDictValue` inputs and detects storage-only
+  transcoded `QuantizedCheckpointTensor` descriptors (such as GGUF entries from
+  `LazyStateDict`).
+- `ModelOffloader.activate()` now validates CPU/CUDA device support before acquiring the
+  activation claim or retrying prior release cleanup, and `ModelOffloader.deactivate()`
+  serializes concurrent calls cleanly without racing on release state.
+
 ## [0.11.0rc1] - 2026-11-30
 
 ### Added
