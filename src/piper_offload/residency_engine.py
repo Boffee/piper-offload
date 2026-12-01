@@ -16,31 +16,23 @@ import torch
 from torch import nn
 
 from . import pin_manager as _pin_manager
+from ._bound_group import BoundGroup, GroupLoadPlan, ParameterOverride
 from ._devices import canonical_device
-from ._host_weights import is_file_backed, validate_cpu_activation
 from ._transfer_priority import background_transfers
 from ._working_set import WorkingSetState
 from .block_compile import BlockCompileConfig, _BlockCompileState
 from .device_transfer import DeviceTransferContext
-from .file_tensor import FileBackedTensor
-from .host_module import HostModuleInstance, HostModuleLoadPlan, ParameterOverride
 from .offload_config import _USE_CONFIG_BUDGET, _UseConfigBudget, validate_vram_budget
 from .target_lease import CudaTargetLease
 from .vram_budget import BudgetTenantHandle, VramBudget, VramReservation
-from .vram_pool import (
-    ElasticVramPool,
-    VramSlot,
-    estimate_plan_gpu_bytes,
-    plan_target_signature,
-    target_gpu_bytes,
-)
+from .vram_pool import ElasticVramPool, VramSlot
 
 logger = logging.getLogger(__name__)
 
 
 def _stage_lookahead(
     lease: CudaTargetLease,
-    plan: HostModuleLoadPlan,
+    plan: GroupLoadPlan,
     stream: torch.cuda.Stream,
 ) -> None:
     """Run lookahead host-to-CUDA staging under background transfer priority."""
@@ -316,8 +308,8 @@ class ResidencyEngine:
     def __init__(
         self,
         *,
-        resident: HostModuleInstance | None,
-        units: Sequence[HostModuleInstance],
+        resident: BoundGroup | None,
+        units: Sequence[BoundGroup],
         unit_paths: Sequence[str],
         vram_budget_bytes: int | None = None,
         block_compile: BlockCompileConfig | None = None,
@@ -338,13 +330,13 @@ class ResidencyEngine:
         self._active_device: torch.device | None = None
         self._session_device: torch.device | None = None
 
-        self._resident_plan: HostModuleLoadPlan | None = None
+        self._resident_plan: GroupLoadPlan | None = None
         self._resident_lease: CudaTargetLease | None = None
         self._resident_reservation: VramReservation | None = None
         self._resident_transfer = _pin_manager.TransferLease()
         self._resident_use_hook: torch.utils.hooks.RemovableHandle | None = None
 
-        self._unit_plans: tuple[HostModuleLoadPlan, ...] = ()
+        self._unit_plans: tuple[GroupLoadPlan, ...] = ()
         self._pool: ElasticVramPool | None = None
         self._predictor: _ExecutionPredictor | None = None
         self._active: _ActiveUnit | None = None
@@ -372,11 +364,11 @@ class ResidencyEngine:
         return self._active_device
 
     @property
-    def resident(self) -> HostModuleInstance | None:
+    def resident(self) -> BoundGroup | None:
         return self._resident
 
     @property
-    def units(self) -> tuple[HostModuleInstance, ...]:
+    def units(self) -> tuple[BoundGroup, ...]:
         return self._units
 
     @property
@@ -544,21 +536,16 @@ class ResidencyEngine:
     def _activate_resident_cuda(
         self,
         active_device: torch.device,
-        resident_plan: HostModuleLoadPlan | None,
+        resident_plan: GroupLoadPlan | None,
         stream: torch.cuda.Stream,
         *,
         vram_budget: VramBudget | None = None,
     ) -> None:
-        if (
-            resident_plan is None
-            or self._resident is None
-            or not (resident_plan.loads or self._resident.buffers)
-        ):
+        if resident_plan is None or self._resident is None or not resident_plan.has_loads:
             return
         if vram_budget is not None:
-            est_bytes = estimate_plan_gpu_bytes(resident_plan)
             self._resident_reservation = vram_budget.reserve(
-                est_bytes,
+                resident_plan.gpu_bytes,
                 name="residency_engine.resident",
             )
         self._resident_transfer.start(
@@ -573,20 +560,20 @@ class ResidencyEngine:
         )
         self._resident_lease = lease
         if self._resident_reservation is not None:
-            actual_bytes = target_gpu_bytes(lease.target)
+            actual_bytes = lease.target.nbytes
             if actual_bytes != self._resident_reservation.nbytes:
                 self._resident_reservation.resize(actual_bytes)
         lease.stage(resident_plan, stream, non_blocking=True)
         stream.synchronize()
         self._resident_transfer.close()
         target = lease.acquire(stream)
-        self._resident.install_target(target)
+        resident_plan.install_target(target)
         self._install_resident_use_hook()
 
     def _activate_units_cuda(
         self,
         active_device: torch.device,
-        unit_plans: tuple[HostModuleLoadPlan, ...],
+        unit_plans: tuple[GroupLoadPlan, ...],
         stream: torch.cuda.Stream,
         *,
         vram_budget_bytes: int | None,
@@ -618,7 +605,7 @@ class ResidencyEngine:
             )
         self._pool = pool
 
-        total_unit_bytes = sum(estimate_plan_gpu_bytes(plan) for plan in unit_plans)
+        total_unit_bytes = sum(plan.gpu_bytes for plan in unit_plans)
         all_resident = (
             vram_budget is None
             and vram_budget_bytes is not None
@@ -636,11 +623,7 @@ class ResidencyEngine:
                     active_device,
                     allocation_stream=stream,
                 )
-                pool.admit_preloaded_slot(
-                    idx,
-                    lease,
-                    plan_target_signature(plan),
-                )
+                pool.admit_preloaded_slot(idx, lease, plan.signature)
                 lease.stage(plan, stream, non_blocking=True)
             stream.synchronize()
             self._units_transfer.close()
@@ -651,14 +634,11 @@ class ResidencyEngine:
         self._block_compile.install()
 
     def _has_file_backed_state(self) -> bool:
-        for inst in (self._resident, *self._units):
-            if inst is None:
-                continue
-            if any(is_file_backed(host) for host in inst.params.values()):
-                return True
-            if any(isinstance(buf, FileBackedTensor) for buf in inst.buffers.values()):
-                return True
-        return False
+        return any(
+            group.has_file_backed
+            for group in (self._resident, *self._units)
+            if group is not None
+        )
 
     def _restore_resting_host(self) -> None:
         first_error: BaseException | None = None
@@ -677,11 +657,9 @@ class ResidencyEngine:
             raise first_error
 
     def _validate_cpu_activation(self) -> None:
-        for inst in (self._resident, *self._units):
-            if inst is None:
-                continue
-            for host in inst.params.values():
-                validate_cpu_activation(host)
+        for group in (self._resident, *self._units):
+            if group is not None:
+                group.validate_cpu_activation()
 
     def _activate_cpu(
         self,
@@ -938,7 +916,7 @@ class ResidencyEngine:
         active = _ActiveUnit(unit_idx=idx, slot=slot, installed=False)
         self._active = active
         target = slot.lease.acquire(current_stream)
-        self._units[idx].install_target(target)
+        self._unit_plans[idx].install_target(target)
         active.installed = True
 
         # Submit overlapped lookahead for predicted successor if not already cached.

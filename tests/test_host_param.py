@@ -234,7 +234,7 @@ class TestHostParam:
 
     @CUDA
     def test_pool_pattern_allocate_and_copy(self) -> None:
-        # Mirrors how HostModuleTarget uses host weights: allocate GPU
+        # Mirrors how GroupTarget uses host weights: allocate GPU
         # storage once, then load different immutable host sources into it.
         p = nn.Parameter(torch.randn(4, 8, dtype=torch.bfloat16), requires_grad=False)
         host = capture_host_param(p)
@@ -254,7 +254,7 @@ class TestHostParam:
         torch.cuda.synchronize()
         assert torch.equal(gpu_param.cpu(), new_vals)
         # Stable storage — gpu_param keeps the same GPU bytes across refills.
-        # HostModuleTarget relies on this: build the Parameter wrapper once at target
+        # GroupTarget relies on this: build the Parameter wrapper once at target
         # construction, mutate underlying storage in place on each load.
         assert gpu_param.data_ptr() == orig_ptr
 

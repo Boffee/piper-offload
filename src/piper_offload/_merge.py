@@ -10,6 +10,7 @@ from typing import cast
 import torch
 from torch import nn
 
+from ._bound_group import ParameterOverride
 from ._host_weights import (
     HostWeight,
     ZeroWeight,
@@ -23,7 +24,6 @@ from ._host_weights import (
     param_representation,
 )
 from .adapter import Adapter, AdapterStrength, _Delta, resolve_param_strength
-from .host_module import ParameterOverride
 from .pin_manager import HostSource, transfer_
 from .quantized_checkpoint_tensor import QuantizedCheckpointTensor
 from .seeding import derive_seed

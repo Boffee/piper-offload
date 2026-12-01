@@ -7,6 +7,15 @@ All notable changes to Piper Offload are documented here. Versions follow the po
 
 ### Breaking
 
+- Replaced `piper_offload.host_module` (`HostModuleStore`, `HostModuleInstance`,
+  `HostModuleLoadPlan`, `HostModuleTarget`, `HostParamTarget`, `ParameterLoad`,
+  `ParameterOverride`, `ParameterTransform`) with internal pre-grouped binding
+  structures in `_bound_group.py`, flattened `ModelStore` onto a single unified
+  entry mapping, and replaced `piper_offload.vram_pool` signature/sizing helpers
+  (`UnitSignature`, `plan_target_signature`, `estimate_plan_gpu_bytes`,
+  `target_gpu_bytes`) with `GroupSignature` and precomputed plan/target
+  properties. Public `ModelStore`, `ModelOffloader`, and `ModelCache` APIs are
+  unchanged.
 - Simplified the adapter and merge layer to activation-scoped CUDA merges
   through `Adapter.from_state_dict()` and `AdapterSpec`:
   - Removed permanent `merge_adapter()` and live-module merge paths.
@@ -279,12 +288,9 @@ All notable changes to Piper Offload are documented here. Versions follow the po
   `QuantizedWeight` subclasses (including GGUF and Trellis) remain supported
   without any `torchao` or `numpy` dependency.
 - Breaking: Removed `ParameterDeltaTransform`, `ParameterValueTransform`,
-  `LoRATransform`, and the `piper_offload.parameter_transform` module;
-  internalized `ParameterTransform` in `piper_offload.host_module`. Also removed
-  unused submodule helpers (`HostBufferTarget`, `HostModuleStore.capture()`,
-  `include_*_names`, `HostModuleLoadPlan.load_to_target()`, `buffer_names` on
-  target allocation, and `module_names.{parameter_names,buffer_names}`). Compose
-  updates through `Adapter`, `AdapterSpec`, `ModelOffloader`, and `ModelCache`.
+  `LoRATransform`, `piper_offload.parameter_transform`, and
+  `module_names.{parameter_names,buffer_names}`. Compose updates through
+  `Adapter`, `AdapterSpec`, `ModelOffloader`, and `ModelCache`.
 - Breaking: `Adapter.from_state_dict()` accepts both frozen PyTorch tensors and
   checkpoint descriptors. It validates every target before capturing any,
   applies the entry checks to in-memory `.alpha` scalars (rejecting
@@ -294,7 +300,7 @@ All notable changes to Piper Offload are documented here. Versions follow the po
 
 ### Fixed
 
-- `ModelStore.bind()` and `HostModuleStore.bind()` now reject incompatible
+- `ModelStore.bind()` and module binding now reject incompatible
   quantized targets with a `layout mismatch` error during bind preflight
   instead of raising an `IndexError`.
 - Host capture allocations, CUDA target allocations (resident and offloaded),

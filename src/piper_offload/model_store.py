@@ -1,12 +1,15 @@
-"""Reusable topology-free host backing store for frozen models."""
+"""Reusable flat topology-free host backing store for frozen models."""
 
-from collections.abc import Iterable, Mapping
+from __future__ import annotations
+
+from collections.abc import Mapping
 from dataclasses import dataclass
 from types import MappingProxyType
-from typing import Self
+from typing import Self, cast
 
 import torch
 
+from ._bound_group import capture_module_entries, unique_cache_bytes
 from ._host_weights import (
     HostWeight,
     StateDictValue,
@@ -21,9 +24,8 @@ from ._host_weights import (
     weight_cache_bytes,
 )
 from .file_tensor import FileBackedTensor
-from .host_module import HostModuleStore
 from .model_offloader import ModelOffloader
-from .model_partition import _bind_module_store, reserve_shell
+from .model_partition import _bind_entries, reserve_shell
 from .offload_config import OffloadConfig, resolve_offload_config
 from .pin_manager import HostSource
 from .quantized_checkpoint_tensor import QuantizedCheckpointTensor, metadata_key
@@ -72,23 +74,29 @@ def _entry_identity(entry: StateDictValue) -> tuple[object, ...] | None:
 
 @dataclass(frozen=True, slots=True)
 class ModelStore:
-    """Reusable frozen host storage captured once and bindable across shells.
+    """Reusable flat frozen host storage captured once and bindable across shells.
 
-    ``ModelStore`` holds either a module-captured :class:`HostModuleStore`
-    (:meth:`from_module`) or a flat entry mapping (:meth:`from_state_dict`) with no
-    block-streaming topology or execution config baked in. Callers can bind
-    one store to one or more structurally compatible models with independent
-    :class:`~piper_offload.offload_config.OffloadConfig` instances via
-    :meth:`bind`, sharing host backing (including handle-free :class:`FileBackedTensor`
-    references) without duplicating CPU memory.
+    Both :meth:`from_module` and :meth:`from_state_dict` capture into one flat
+    mapping of host weights with no block-streaming topology or execution config
+    baked in. Callers can bind one store to one or more structurally compatible
+    models with independent :class:`~piper_offload.offload_config.OffloadConfig`
+    instances via :meth:`bind`, sharing host backing (including handle-free
+    :class:`FileBackedTensor` references) without duplicating CPU memory.
     """
 
-    _module_store: HostModuleStore | None = None
-    _entries: Mapping[str, HostWeight] | None = None
+    _entries: Mapping[str, HostWeight]
+    _param_names: frozenset[str] | None = None
+    _buffer_names: frozenset[str] | None = None
 
     def __post_init__(self) -> None:
-        if (self._module_store is None) == (self._entries is None):
-            raise ValueError("ModelStore requires exactly one of _module_store or _entries.")
+        if not self._entries:
+            raise ValueError(
+                "Offloading requires at least one parameter or buffer entry to manage."
+            )
+        if (self._param_names is None) != (self._buffer_names is None):
+            raise ValueError(
+                "ModelStore must supply both _param_names and _buffer_names or neither."
+            )
 
     @classmethod
     def from_module(cls, model: torch.nn.Module) -> Self:
@@ -99,12 +107,18 @@ class ModelStore:
         preserving checkpoint file mappings.
         """
         with reserve_shell(model):
-            store = HostModuleStore.from_module(model)
-        if not store.params and not store.buffers:
+            params, buffers = capture_module_entries(model)
+        if not params and not buffers:
             raise ValueError(
                 "Offloading requires at least one parameter or registered buffer to manage."
             )
-        return cls(_module_store=store)
+        entries: dict[str, HostWeight] = dict(params)
+        entries.update(buffers)
+        return cls(
+            _entries=MappingProxyType(entries),
+            _param_names=frozenset(params),
+            _buffer_names=frozenset(buffers),
+        )
 
     @classmethod
     def from_state_dict(cls, state_dict: Mapping[str, StateDictValue]) -> Self:
@@ -137,43 +151,32 @@ class ModelStore:
     @property
     def entry_names(self) -> frozenset[str]:
         """All managed entry names in this store (parameters and buffers combined)."""
-        if self._entries is not None:
-            return frozenset(self._entries)
-        assert self._module_store is not None
-        return frozenset(self._module_store.params) | frozenset(self._module_store.buffers)
+        return frozenset(self._entries)
 
     @property
     def param_names(self) -> frozenset[str]:
         """Managed parameter names in this module-captured store."""
-        if self._module_store is None:
+        if self._param_names is None:
             raise ValueError(
                 "ModelStore.from_state_dict() stores classify parameters and buffers "
                 "at bind(); inspect entry_names, schema(), or the bound "
                 "ModelOffloader.param_names instead."
             )
-        return frozenset(self._module_store.params)
+        return self._param_names
 
     @property
     def buffer_names(self) -> frozenset[str]:
         """Managed buffer names in this module-captured store."""
-        if self._module_store is None:
+        if self._buffer_names is None:
             raise ValueError(
                 "ModelStore.from_state_dict() stores classify parameters and buffers "
                 "at bind(); inspect entry_names, schema(), or the bound "
                 "ModelOffloader.buffer_names instead."
             )
-        return frozenset(self._module_store.buffers)
+        return self._buffer_names
 
     def schema(self) -> dict[str, EntrySchema]:
         """Return per-entry metadata schema without reading file payloads."""
-        if self._entries is not None:
-            entries: Iterable[tuple[str, HostWeight]] = self._entries.items()
-        else:
-            assert self._module_store is not None
-            entries = (
-                *self._module_store.params.items(),
-                *self._module_store.buffers.items(),
-            )
         return {
             name: EntrySchema(
                 shape=logical_shape(host),
@@ -181,32 +184,35 @@ class ModelStore:
                 cache_bytes=weight_cache_bytes(host),
                 representation=representation_name(host),
             )
-            for name, host in entries
+            for name, host in self._entries.items()
         }
 
     @property
     def cache_bytes(self) -> int:
         """Total unique host-backing bytes held by this store."""
-        if self._module_store is not None:
-            return self._module_store.cache_bytes
-        assert self._entries is not None
-        seen: set[int] = set()
-        total = 0
-        for host in self._entries.values():
-            key = id(host)
-            if key not in seen:
-                seen.add(key)
-                total += weight_cache_bytes(host)
-        return total
+        return unique_cache_bytes(self._entries.values())
 
-    def _resolve_store_for_bind(self, model: torch.nn.Module) -> HostModuleStore:
-        if self._module_store is not None:
-            return self._module_store
-        assert self._entries is not None
+    def _classify_for_bind(
+        self,
+        model: torch.nn.Module,
+    ) -> tuple[dict[str, HostWeight], dict[str, HostSource]]:
+        if self._param_names is not None and self._buffer_names is not None:
+            params = {
+                name: host
+                for name, host in self._entries.items()
+                if name in self._param_names
+            }
+            buffers = {
+                name: cast(HostSource, host)
+                for name, host in self._entries.items()
+                if name in self._buffer_names
+            }
+            return params, buffers
+
         param_names = {name for name, _ in model.named_parameters(remove_duplicate=False)}
         buffer_names = {name for name, _ in model.named_buffers(remove_duplicate=False)}
-        params: dict[str, HostWeight] = {}
-        buffers: dict[str, HostSource] = {}
+        params = {}
+        buffers = {}
         for name, host in self._entries.items():
             if name in buffer_names and name not in param_names:
                 if is_meta_weight(host) or not isinstance(host, (torch.Tensor, FileBackedTensor)):
@@ -217,7 +223,7 @@ class ModelStore:
                 buffers[name] = host
             else:
                 params[name] = host
-        return HostModuleStore(params=params, buffers=buffers)
+        return params, buffers
 
     def bind(
         self,
@@ -240,13 +246,13 @@ class ModelStore:
         unstreamed.
         """
         resolved = resolve_offload_config(config)
-        module_store = self._resolve_store_for_bind(model)
-        partition, claim = _bind_module_store(module_store, model, resolved)
+        params, buffers = self._classify_for_bind(model)
+        partition, claim = _bind_entries(params, buffers, model, resolved)
         try:
             return ModelOffloader(
                 model,
                 partition=partition,
-                cache_bytes=module_store.cache_bytes,
+                cache_bytes=self.cache_bytes,
                 _shell_claim=claim,
             )
         except BaseException:

@@ -12,6 +12,7 @@ from typing import Self
 import torch
 from torch import nn
 
+from ._bound_group import ParameterOverride
 from ._devices import canonical_device
 from ._merge import plan_activation_overrides
 from .adapter import (
@@ -20,7 +21,6 @@ from .adapter import (
     resolve_adapter_strengths,
 )
 from .device_transfer import DeviceTransferContext
-from .host_module import ParameterOverride
 from .model_partition import ModelPartition, _capture_and_bind, _ShellClaim, claim_shell
 from .offload_config import (
     _USE_CONFIG_BUDGET,
@@ -114,12 +114,12 @@ class ModelOffloader:
         devices and incompatible views are normalized into CPU storage.
         """
         resolved = resolve_offload_config(config)
-        store, partition, claim = _capture_and_bind(model, resolved)
+        cache_bytes, partition, claim = _capture_and_bind(model, resolved)
         try:
             return cls(
                 model,
                 partition=partition,
-                cache_bytes=store.cache_bytes,
+                cache_bytes=cache_bytes,
                 _shell_claim=claim,
             )
         except BaseException:

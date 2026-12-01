@@ -27,8 +27,8 @@ from piper_offload import (
     OffloadConfig,
     VramBudget,
 )
+from piper_offload._bound_group import BoundGroup, GroupLoadPlan
 from piper_offload.block_compile import _BlockCompileState
-from piper_offload.host_module import HostModuleInstance, HostModuleLoadPlan
 from tests.conftest import Interrupt, activated_model, residency_engine
 
 CUDA = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
@@ -140,7 +140,7 @@ def _fail(
         patch.setattr(torch.cuda.Stream, "synchronize", failing(torch.cuda.Stream.synchronize))
         patch.setattr(torch.cuda.Event, "synchronize", failing(torch.cuda.Event.synchronize))
     else:
-        patch.setattr(HostModuleInstance, "install_host", failing(HostModuleInstance.install_host))
+        patch.setattr(BoundGroup, "install_host", failing(BoundGroup.install_host))
 
 
 def _on_device(model: nn.Module) -> list[str]:
@@ -315,7 +315,7 @@ def _inject_lookahead_record_failure(
 
     def tracking_stage(
         lease: CudaTargetLease,
-        plan: HostModuleLoadPlan,
+        plan: GroupLoadPlan,
         stream: torch.cuda.Stream,
         *,
         non_blocking: bool = True,

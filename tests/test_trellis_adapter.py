@@ -153,8 +153,10 @@ class TestTrellisTranscodeSource:
         shell.requires_grad_(False)
         store = ModelStore.from_state_dict({"a.weight": direct, "b.weight": transcoded})
         inst = resident_instance(store.bind(shell))
-        assert inst.params["a.weight"] is not inst.params["b.weight"]
-        assert gpu_target_bytes(inst.params["a.weight"]) != gpu_target_bytes(inst.params["b.weight"])
+        assert inst.weight_by_name["a.weight"].host is not inst.weight_by_name["b.weight"].host
+        assert gpu_target_bytes(inst.weight_by_name["a.weight"].host) != gpu_target_bytes(
+            inst.weight_by_name["b.weight"].host
+        )
 
     def test_transcoded_target_layout_matches_across_rates_block_sizes_and_variable_rows(self) -> None:
         uniform = capture_host_value(_trellis_entry(5, num_bytes=148))

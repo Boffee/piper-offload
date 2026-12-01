@@ -11,10 +11,17 @@ from functools import partial
 
 from torch import nn
 
+from ._bound_group import (
+    BoundGroup,
+    ParameterOverride,
+    capture_module_entries,
+    unique_cache_bytes,
+    validate_module_bind,
+)
 from ._host_weights import HostWeight, param_tensor_id
-from .host_module import HostModuleInstance, HostModuleStore, ParameterOverride
 from .module_names import resolve_parent_leaf, walk_attr_path
 from .offload_config import OffloadConfig
+from .pin_manager import HostSource
 from .residency_engine import ResidencyEngine
 
 type _OwnedEntry = tuple[weakref.ref[nn.Module], weakref.ref["_ShellClaim"]]
@@ -395,13 +402,16 @@ def _plan_model_units(
     model: nn.Module,
     config: OffloadConfig,
     *,
-    store: HostModuleStore | None = None,
+    managed_params: set[str] | None = None,
+    managed_buffers: set[str] | None = None,
 ) -> _PlannedPartition:
+    if (managed_params is None) != (managed_buffers is None):
+        raise ValueError(
+            "_plan_model_units requires both managed_params and managed_buffers or neither."
+        )
     paths = tuple(config.offload_paths)
     _validate_no_path_prefix_overlap(paths)
 
-    managed_params = None if store is None else set(store.params)
-    managed_buffers = None if store is None else set(store.buffers)
     param_index = _collect_slot_index(
         model,
         model.named_parameters(remove_duplicate=False),
@@ -424,7 +434,7 @@ def _plan_model_units(
     acc = _UnitAccumulator(
         param_index=param_index,
         buffer_index=buffer_index,
-        filter_unmanaged=store is not None,
+        filter_unmanaged=managed_params is not None,
         get_prefixes=get_prefixes,
     )
 
@@ -594,9 +604,9 @@ class ModelPartition:
         resident = self.engine.resident
         if resident is not None:
             for name in self._resident_params:
-                hosts[name] = resident.params[name]
+                hosts[name] = resident.weight_by_name[name].host
         for full_name, (unit_idx, local_name) in self._unit_param_index.items():
-            hosts[full_name] = self.engine.units[unit_idx].params[local_name]
+            hosts[full_name] = self.engine.units[unit_idx].weight_by_name[local_name].host
         return hosts
 
     def route_overrides(
@@ -688,37 +698,38 @@ def _build_unit_param_index(
 
 
 def _assemble_partition(
-    store: HostModuleStore,
+    params: Mapping[str, HostWeight],
+    buffers: Mapping[str, HostSource],
     model: nn.Module,
     partition: _PlannedPartition,
     config: OffloadConfig,
     *,
     install: bool,
 ) -> ModelPartition:
-    instances_to_install: list[HostModuleInstance] = []
-    resident_instance: HostModuleInstance | None = None
+    groups_to_install: list[BoundGroup] = []
+    resident_group: BoundGroup | None = None
     resident_params: frozenset[str] = frozenset()
     resident_buffers: frozenset[str] = frozenset()
     if partition.resident is not None:
         r_param_names, r_buffer_names = partition.resident
-        resident_instance = HostModuleInstance(
-            module=model,
-            params={name: store.params[name] for name in r_param_names},
-            buffers={name: store.buffers[name] for name in r_buffer_names},
+        resident_group = BoundGroup.build(
+            model,
+            {name: params[name] for name in r_param_names},
+            {name: buffers[name] for name in r_buffer_names},
         )
         resident_params = frozenset(r_param_names)
         resident_buffers = frozenset(r_buffer_names)
-        instances_to_install.append(resident_instance)
+        groups_to_install.append(resident_group)
 
-    unit_instances: list[HostModuleInstance] = []
+    unit_groups: list[BoundGroup] = []
     for unit in partition.units:
-        instance = HostModuleInstance(
-            module=unit.module,
-            params={local: store.params[store_key] for local, store_key, _slot in unit.params},
-            buffers={local: store.buffers[store_key] for local, store_key, _slot in unit.buffers},
+        group = BoundGroup.build(
+            unit.module,
+            {local: params[store_key] for local, store_key, _slot in unit.params},
+            {local: buffers[store_key] for local, store_key, _slot in unit.buffers},
         )
-        unit_instances.append(instance)
-        instances_to_install.append(instance)
+        unit_groups.append(group)
+        groups_to_install.append(group)
 
     unit_param_index, unit_buffers = _build_unit_param_index(
         partition.units,
@@ -726,8 +737,8 @@ def _assemble_partition(
         partition.buffer_slot_names,
     )
     engine = ResidencyEngine(
-        resident=resident_instance,
-        units=unit_instances,
+        resident=resident_group,
+        units=unit_groups,
         unit_paths=partition.unit_paths,
         vram_budget_bytes=config.vram_budget_bytes,
         block_compile=config.block_compile,
@@ -740,27 +751,33 @@ def _assemble_partition(
         unit_buffer_names=unit_buffers,
     )
     if install:
-        for instance in instances_to_install:
-            instance.install_host()
+        for group in groups_to_install:
+            group.install_host()
     return result
 
 
-def _bind_module_store(
-    store: HostModuleStore,
+def _bind_entries(
+    params: Mapping[str, HostWeight],
+    buffers: Mapping[str, HostSource],
     model: nn.Module,
     config: OffloadConfig,
 ) -> tuple[ModelPartition, _ShellClaim]:
     claim = claim_shell(model)
     try:
-        store._validate_bind(model)
-        planned = _plan_model_units(model, config, store=store)
+        validate_module_bind(params, buffers, model)
+        planned = _plan_model_units(
+            model,
+            config,
+            managed_params=set(params),
+            managed_buffers=set(buffers),
+        )
         _validate_no_cross_unit_ties(
             model,
             planned,
-            lambda name: id(store.params[name]),
+            lambda name: id(params[name]),
         )
         partition = _assemble_partition(
-            store, model, planned, config, install=True
+            params, buffers, model, planned, config, install=True
         )
     except BaseException:
         claim.release()
@@ -792,23 +809,26 @@ def _validate_freeze_and_ties(
 def _capture_and_bind(
     model: nn.Module,
     config: OffloadConfig,
-) -> tuple[HostModuleStore, ModelPartition, _ShellClaim]:
+) -> tuple[int, ModelPartition, _ShellClaim]:
     claim = claim_shell(model)
     try:
-        planned = _plan_model_units(model, config, store=None)
+        planned = _plan_model_units(model, config)
         _validate_freeze_and_ties(model, planned)
-        store = HostModuleStore.from_module(model)
-        partition = _assemble_partition(store, model, planned, config, install=False)
+        params, buffers = capture_module_entries(model)
+        partition = _assemble_partition(
+            params, buffers, model, planned, config, install=False
+        )
+        cache_bytes = unique_cache_bytes((*params.values(), *buffers.values()))
     except BaseException:
         claim.release()
         raise
-    return store, partition, claim
+    return cache_bytes, partition, claim
 
 
 __all__ = [
     "ModelPartition",
     "_ShellClaim",
-    "_bind_module_store",
+    "_bind_entries",
     "_capture_and_bind",
     "claim_shell",
     "reserve_shell",

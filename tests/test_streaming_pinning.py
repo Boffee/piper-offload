@@ -29,8 +29,8 @@ from piper_offload._host_weights import (
     param_representation,
     storage_sources,
 )
+from piper_offload._bound_group import BoundGroup, ParameterOverride, capture_module_entries
 from piper_offload._merge import MergeOp
-from piper_offload.host_module import HostModuleStore, ParameterOverride
 from piper_offload.target_lease import CudaTargetLease
 from tests._block_compile_helpers import _BlockModel, _make_offloader
 from tests.conftest import CallbackParameterTransform, activated_model, residency_engine
@@ -241,22 +241,23 @@ def test_transfer_sources_include_active_params_and_buffers() -> None:
     module.kept = nn.Parameter(torch.randn(4, 4), requires_grad=False)
     module.register_buffer("buffer", torch.ones(4))
     module.register_buffer("alias", module.buffer)
-    store = HostModuleStore.from_module(module)
+    params, buffers = capture_module_entries(module)
     replacement = capture_host_param(nn.Parameter(torch.randn(4, 4), requires_grad=False))
-    plan = store.bind(module).resolve_load_plan({
+    plan = BoundGroup.build(module, params, buffers).resolve_load_plan({
         "overridden": ParameterOverride(source=replacement),
     })
     tensors = list(plan.storage_tensors())
     identities = {id(tensor) for tensor in tensors}
-    assert id(storage_sources(store.params["overridden"])[0]) not in identities
-    for host in (replacement, store.params["kept"], store.buffers["buffer"]):
+    assert id(storage_sources(params["overridden"])[0]) not in identities
+    for host in (replacement, params["kept"], buffers["buffer"]):
         assert all(id(tensor) in identities for tensor in storage_sources(host))
 
 
 def test_transfer_sources_include_parameter_transform_backing() -> None:
     module = nn.Linear(8, 4, bias=False)
     module.requires_grad_(False)
-    instance = HostModuleStore.from_module(module).bind(module)
+    params, buffers = capture_module_entries(module)
+    instance = BoundGroup.build(module, params, buffers)
     a = torch.randn(2, 8)
     b = torch.randn(4, 2)
     dense = torch.randn(4, 8)

@@ -81,10 +81,10 @@ def residency_engine(offloader: object):
 
 
 def resident_instance(offloader: object):
-    """A ModelOffloader's resident HostModuleInstance, or None."""
+    """A ModelOffloader's resident BoundGroup, or None."""
     return offloader._engine.resident  # type: ignore[attr-defined]
 
 
 def offloaded_units(offloader: object) -> list:
-    """A ModelOffloader's offloaded unit HostModuleInstances."""
+    """A ModelOffloader's offloaded unit BoundGroups."""
     return list(offloader._engine.units)  # type: ignore[attr-defined]

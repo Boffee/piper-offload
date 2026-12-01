@@ -11,8 +11,8 @@ from piper_offload import (
     ModelStore,
     ResourceBinding,
 )
+from piper_offload._bound_group import BoundGroup, ParameterOverride, capture_module_entries
 from piper_offload.residency_engine import ResidencyEngine
-from piper_offload.host_module import HostModuleStore, ParameterOverride
 
 from tests.conftest import CallbackParameterTransform, activated_model, resident_instance
 
@@ -27,16 +27,21 @@ def _make_simple_model() -> nn.Module:
     return m
 
 
+def _capture_bound_group(model: nn.Module) -> BoundGroup:
+    params, buffers = capture_module_entries(model)
+    return BoundGroup.build(model, params, buffers)
+
+
 def _unique_host_param_count(pw: ModelOffloader) -> int:
     resident = resident_instance(pw)
     assert resident is not None
-    return len({id(host) for host in resident.params.values()})
+    return len(resident.weights)
 
 
 def _unique_host_buffer_count(pw: ModelOffloader) -> int:
     resident = resident_instance(pw)
     assert resident is not None
-    return len({id(host) for host in resident.buffers.values()})
+    return len(resident.buffers)
 
 
 # ---------------------------------------------------------------------------
@@ -74,20 +79,16 @@ class TestResidencyEngineResident:
         module.weight = nn.Parameter(torch.randn(2, 2), requires_grad=False)
         module.register_buffer("running", torch.randn(2))
 
-        store = HostModuleStore(params={}, buffers={})
-
-        assert store.cache_bytes == 0
-        assert not store.params
-        assert not store.buffers
+        group = BoundGroup.build(module, params={}, buffers={})
 
         engine = ResidencyEngine(
-            resident=store.bind(module),
+            resident=group,
             units=(),
             unit_paths=(),
         )
         try:
             assert engine.resident is not None
-            assert not engine.resident.params
+            assert not engine.resident.weights
             assert not engine.resident.buffers
             engine.activate(torch.device("cpu"))
         finally:
@@ -106,7 +107,7 @@ class TestResidencyEngineResident:
 
         model = _make_simple_model()
         engine = ResidencyEngine(
-            resident=HostModuleStore.from_module(model).bind(model),
+            resident=_capture_bound_group(model),
             units=(),
             unit_paths=(),
         )
@@ -177,7 +178,7 @@ class TestResidencyEngineResident:
     def test_cpu_release_is_noop(self) -> None:
         model = _make_simple_model()
         engine = ResidencyEngine(
-            resident=HostModuleStore.from_module(model).bind(model),
+            resident=_capture_bound_group(model),
             units=(),
             unit_paths=(),
         )
@@ -194,7 +195,7 @@ class TestResidencyEngineResident:
     def test_double_activate_requires_deactivate(self) -> None:
         model = _make_simple_model()
         engine = ResidencyEngine(
-            resident=HostModuleStore.from_module(model).bind(model),
+            resident=_capture_bound_group(model),
             units=(),
             unit_paths=(),
         )
@@ -217,7 +218,7 @@ class TestResidencyEngineResident:
             expected = eager(value)
 
         engine = ResidencyEngine(
-            resident=HostModuleStore.from_module(model).bind(model),
+            resident=_capture_bound_group(model),
             units=(),
             unit_paths=(),
         )
@@ -466,7 +467,7 @@ class TestTiedWeightDedup:
             # After construction, both names reference the same Parameter
             # object, preserving tying at the strongest level.
             assert m.embed._parameters["weight"] is m.head._parameters["weight"]
-            host = resident_instance(pw).params["embed.weight"]
+            host = resident_instance(pw).weight_by_name["embed.weight"].host
             # The materialized CPU wrapper is installed onto the module (the
             # instance no longer caches it); both tied leaves share it.
             cpu_param = m.embed.weight
@@ -590,7 +591,7 @@ class TestSharedSubmoduleAlias:
             # One host buffer backing covers both alias paths.
             assert _unique_host_buffer_count(pw) == 1
             assert pw.buffer_names == {"a.buf", "b.buf"}
-            host_buffer = resident_instance(pw).buffers["a.buf"]
+            host_buffer = resident_instance(pw).buffer_by_name["a.buf"].host
             assert not host_buffer.is_pinned()
             # Both module entries reference the SAME host tensor.
             assert m.a.buf is host_buffer
@@ -613,7 +614,7 @@ class TestSharedSubmoduleAlias:
         pw = ModelOffloader.from_module(m)
         try:
             assert _unique_host_buffer_count(pw) == 1
-            host_buffer = resident_instance(pw).buffers["a.buf"]
+            host_buffer = resident_instance(pw).buffer_by_name["a.buf"].host
             assert m.a.buf is host_buffer
             assert m.b.buf is host_buffer
         finally:
@@ -639,7 +640,7 @@ class TestSharedSubmoduleAlias:
         pw = ModelOffloader.from_module(m)
         try:
             assert _unique_host_buffer_count(pw) == 1
-            host_buffer = resident_instance(pw).buffers["a.buf"]
+            host_buffer = resident_instance(pw).buffer_by_name["a.buf"].host
             assert m.a.buf is host_buffer
             assert m.b.buf is host_buffer
             assert not m.a.buf.is_pinned()
