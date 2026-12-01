@@ -155,7 +155,9 @@ slices contiguous rows in metadata without reading disk. See [memory](memory.md)
 for handle-free checkpoint loading and transfer controls.
 
 `GgufTensor` weights require CUDA activation to execute (transcoding into
-`ConvRotInt8Tensor`); `requires_activation(parameter)` lets loaders detect this.
+`ConvRotInt8Tensor`); `requires_activation(weight)` lets loaders detect this on
+both handle-free `QuantizedCheckpointTensor` descriptors and live `GgufTensor`
+parameters.
 Host backing stays packed; active weights use BF16 `ConvRotInt8Tensor` without
 allocating a full dense weight during conversion, sharing VRAM pool slots with
 other GGUF encodings, transcoded trellis weights, and native `ConvRotInt8Tensor`

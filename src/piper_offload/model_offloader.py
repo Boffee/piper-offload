@@ -92,7 +92,9 @@ class ModelOffloader:
         self._partition = partition
         self._engine = partition.engine
         self._cache_bytes = cache_bytes
-        self._activation_lock = threading.Lock()
+        self._state_cond = threading.Condition()
+        self._in_use = False
+        self._deactivating_thread: int | None = None
 
     @classmethod
     def from_module(
@@ -185,7 +187,7 @@ class ModelOffloader:
         return self.failed
 
     def _retry_release(self) -> None:
-        """Retry releasing what a prior session kept; the caller holds the activation lock."""
+        """Retry releasing what a prior session kept; the caller holds the activation claim."""
         self._engine.deactivate()
 
     @property
@@ -270,13 +272,16 @@ class ModelOffloader:
             transfer_context=transfer_context,
             device_resolver=self._resolve_device,
         )
-        if not self._activation_lock.acquire(blocking=False):
-            raise ModelRuntimeInUseError(
-                "ModelOffloader already has an active use; overlapping model activations are not supported"
-            )
-        # The try starts as soon as the claim is taken, so an interrupt
-        # anywhere after it still gives the claim back.
+        claimed = False
+        published = False
         try:
+            with self._state_cond:
+                if self._in_use:
+                    raise ModelRuntimeInUseError(
+                        "ModelOffloader already has an active use; overlapping model activations are not supported"
+                    )
+                self._in_use = True
+                claimed = True
             if self.failed:
                 try:
                     self._retry_release()
@@ -303,7 +308,6 @@ class ModelOffloader:
             resident_overrides, unit_overrides = self._partition.route_overrides(
                 parameter_overrides
             )
-            self._active_device = active_device
             self._engine.activate(
                 active_device,
                 resident_overrides=resident_overrides,
@@ -311,14 +315,22 @@ class ModelOffloader:
                 vram_budget_bytes=vram_budget_bytes,
                 transfer_context=transfer_context,
             )
+            with self._state_cond:
+                self._active_device = active_device
+                published = True
         except BaseException:
-            if self._active_device is None:
-                # Nothing was activated yet; only the claim is held.
-                self._activation_lock.release()
-            else:
-                # Deactivation is idempotent over partial component state and
-                # gives the claim back.
+            if published:
+                # Serialize rollback with any concurrent deactivate() that observed _active_device.
                 self.deactivate()
+            elif claimed:
+                try:
+                    if self._engine.active_device is not None:
+                        self._engine.deactivate()
+                finally:
+                    with self._state_cond:
+                        self._active_device = self._engine.active_device
+                        self._in_use = self._active_device is not None
+                        self._state_cond.notify_all()
             raise
 
     def deactivate(self) -> None:
@@ -328,15 +340,35 @@ class ModelOffloader:
         could not release stays held and :attr:`failed` reports it; calling
         this again while inactive, or :meth:`activate`, retries.
         """
-        if self._active_device is None:
-            if self.failed and self._activation_lock.acquire(blocking=False):
-                try:
-                    self._retry_release()
-                finally:
-                    self._activation_lock.release()
-            return
+        tid = threading.get_ident()
+        owns_deactivate = False
+        retrying_only = False
         try:
-            self._engine.deactivate()
+            with self._state_cond:
+                if self._deactivating_thread is not None:
+                    if self._deactivating_thread == tid:
+                        return
+                    self._state_cond.wait_for(lambda: self._deactivating_thread is None)
+                    return
+                if self._active_device is None:
+                    if not self.failed or self._in_use:
+                        return
+                    self._in_use = True
+                    self._deactivating_thread = tid
+                    owns_deactivate = True
+                    retrying_only = True
+                else:
+                    self._deactivating_thread = tid
+                    owns_deactivate = True
+            if retrying_only:
+                self._retry_release()
+            else:
+                self._engine.deactivate()
         finally:
-            self._active_device = None
-            self._activation_lock.release()
+            if owns_deactivate:
+                with self._state_cond:
+                    if not retrying_only:
+                        self._active_device = self._engine.active_device
+                    self._deactivating_thread = None
+                    self._in_use = self._active_device is not None
+                    self._state_cond.notify_all()

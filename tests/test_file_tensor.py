@@ -397,6 +397,28 @@ class TestFileBackedTensor:
         if dtype not in (torch.float8_e4m3fn,):
             assert torch.equal(out.view(torch.uint8), expected.view(torch.uint8))
 
+    def test_read_cpu_returns_resizable_storage_so_slices_do_not_retain_parent(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from piper_offload._host_weights import capture_host_tensor
+
+        src = torch.arange(16 * 16, dtype=torch.float32).reshape(16, 16)
+        ref, offset, _ = _write_tensor_bytes(tmp_path / "sliceable.bin", src)
+        ft = FileBackedTensor(ref, offset, torch.float32, (16, 16))
+
+        # Force multi-chunk streaming with a non-divisor trailing partial chunk.
+        monkeypatch.setattr(file_tensor_mod, "_READ_CPU_CHUNK_BYTES", 17)
+        loaded = ft.read_cpu()
+        assert loaded.untyped_storage().resizable()
+        assert torch.equal(loaded, src)
+        sub = loaded[:4]
+        captured = capture_host_tensor(sub)
+        assert captured.untyped_storage().nbytes() == sub.nbytes
+        assert torch.equal(captured, src[:4])
+
+        # Zero-length streaming into a uint8 tensor is a safe no-op.
+        file_tensor_mod._read_opened_into_u8_tensor(0, 0, 0, torch.empty((0,), dtype=torch.uint8))
+
     def test_max_bytes_and_verify_enforced_before_allocation(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:

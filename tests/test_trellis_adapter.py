@@ -633,3 +633,71 @@ class TestTrellisActivation:
         gpu_target = alloc_gpu_target(host, torch.device("cuda"))
         with pytest.raises(ValueError, match="variable-row widths"):
             copy_to_gpu(host, gpu_target)
+
+    @CUDA
+    def test_file_backed_variable_row_refill_reuses_pinned_cpu_validated_slots(
+        self,
+        tmp_path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        import piper_offload.file_tensor as file_tensor_mod
+        import piper_offload.pin_manager as pin_manager_mod
+        from piper_offload import FileBackedTensor, LazyStateDict, host_pin_manager, requires_activation
+        from piper_offload._host_weights import storage_sources
+
+        entry = _variable_row_entry(14, blocks=2, widths=[132] * 32 + [164] * 32)
+        expected = _decode(entry)
+        st_path = tmp_path / "valid_var_trellis.safetensors"
+        _write_safetensors(
+            st_path,
+            {k: v for k, v in entry.storage.items() if isinstance(v, torch.Tensor)},
+        )
+        state_dict = LazyStateDict.open(st_path)
+        file_entry = QuantizedCheckpointTensor(
+            ConvRotTrellisTensor,
+            storage={k: state_dict[k] for k in entry.storage},
+            metadata=dict(entry.metadata),
+            active_type=ConvRotInt8Tensor,
+        )
+        assert not requires_activation(file_entry)
+        assert not requires_activation(file_entry.read_cpu())
+        host = capture_host_value(file_entry)
+        gpu_target = alloc_gpu_target(host, torch.device("cuda"))
+
+        try:
+            with host_pin_manager.acquire(storage_sources(host), pin=True) as lease:
+                assert lease.registered_bytes > 0
+
+                def _forbid(*_args: object, **_kwargs: object) -> object:
+                    raise AssertionError("Pinned cpu_validated_slots must not re-read from disk")
+
+                with monkeypatch.context() as patch:
+                    patch.setattr(FileBackedTensor, "read_cpu", _forbid)
+                    patch.setattr(file_tensor_mod, "open_verified_file_ref", _forbid)
+                    patch.setattr(pin_manager_mod, "open_verified_file_ref", _forbid)
+                    with torch.inference_mode():
+                        copy_to_gpu(host, gpu_target, non_blocking=True)
+                        torch.cuda.synchronize()
+        finally:
+            host_pin_manager.clear()
+
+        actual = param_representation(gpu_target.param)
+        assert isinstance(actual, ConvRotInt8Tensor)
+        assert torch.equal(actual.qdata, expected.qdata)
+        assert torch.equal(actual.scale, expected.scale)
+
+        # Uncached fallback under max_pinned_bytes=0 and inference_mode also succeeds cleanly.
+        prev_budget = host_pin_manager.max_pinned_bytes
+        try:
+            host_pin_manager.max_pinned_bytes = 0
+            uncached_target = alloc_gpu_target(host, torch.device("cuda"))
+            with torch.inference_mode():
+                copy_to_gpu(host, uncached_target, non_blocking=True)
+                torch.cuda.synchronize()
+            uncached_actual = param_representation(uncached_target.param)
+            assert isinstance(uncached_actual, ConvRotInt8Tensor)
+            assert torch.equal(uncached_actual.qdata, expected.qdata)
+            assert torch.equal(uncached_actual.scale, expected.scale)
+        finally:
+            host_pin_manager.max_pinned_bytes = prev_budget
+            host_pin_manager.clear()

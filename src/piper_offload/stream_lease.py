@@ -29,6 +29,7 @@ class StreamLease:
 
     def __init__(self, allocation_stream: torch.cuda.Stream) -> None:
         self._allocation_stream = allocation_stream
+        self._alloc_event: torch.cuda.Event | None = _record_event(allocation_stream)
         self._ready_event: torch.cuda.Event | None = None
         self._staged = False
         self._writing = False
@@ -62,8 +63,8 @@ class StreamLease:
     def _wait_prior_dependencies(self, stream: torch.cuda.Stream) -> None:
         if self._ready_event is not None:
             stream.wait_event(self._ready_event)
-        elif stream != self._allocation_stream:
-            stream.wait_stream(self._allocation_stream)
+        elif self._alloc_event is not None and stream != self._allocation_stream:
+            stream.wait_event(self._alloc_event)
         for recorded, event in self._release_events.items():
             if recorded != stream:
                 stream.wait_event(event)
@@ -82,6 +83,7 @@ class StreamLease:
         except BaseException:
             self._recorded_streams.add(stream)
             raise
+        self._alloc_event = None
         self._ready_event = event
         self._release_events.clear()
         self._recorded_streams.clear()
@@ -189,16 +191,19 @@ class StreamLease:
         self._acquired_count = 0
 
     def synchronize_and_reset(self, *, preserve_staged: bool = False) -> None:
-        """Synchronize every pending ready, consumer, and allocation stream.
+        """Synchronize every pending allocation, ready, and consumer event/stream.
 
         When ``preserve_staged=True``, keeps ``is_staged`` intact after all
-        streams are host-synchronized (used by quiescent resize rollbacks so
+        dependencies are host-synchronized (used by quiescent resize rollbacks so
         already-populated storage remains acquirable).
         """
         if self._writing:
             raise RuntimeError(
                 "StreamLease cannot be synchronized or reset while a write is active"
             )
+        if self._alloc_event is not None:
+            self._alloc_event.synchronize()
+            self._alloc_event = None
         if self._ready_event is not None:
             self._ready_event.synchronize()
             self._ready_event = None
@@ -209,7 +214,6 @@ class StreamLease:
             recorded_stream = next(iter(self._recorded_streams))
             recorded_stream.synchronize()
             self._recorded_streams.remove(recorded_stream)
-        self._allocation_stream.synchronize()
         self._acquired_count = 0
         self._exclusive = False
         self._stream_readers.clear()

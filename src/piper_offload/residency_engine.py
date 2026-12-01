@@ -281,10 +281,10 @@ def _validate_activation_resources(
     else:
         assert device is not None
         active_device = canonical_device(device)
-        if active_device.type not in ("cpu", "cuda"):
-            raise ValueError(
-                f"ResidencyEngine supports CUDA or CPU; got {active_device}."
-            )
+    if active_device.type not in ("cpu", "cuda"):
+        raise ValueError(
+            f"ResidencyEngine supports CUDA or CPU; got {active_device}."
+        )
     if transfer_context is not None and transfer_context.device != active_device:
         raise ValueError(
             f"transfer_context device {transfer_context.device} does not match "
@@ -924,7 +924,7 @@ class ResidencyEngine:
                     slot.lease.stage(
                         self._unit_plans[idx],
                         current_stream,
-                        non_blocking=False,
+                        non_blocking=True,
                     )
                 except BaseException:
                     self._pool.return_slot(

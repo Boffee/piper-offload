@@ -680,7 +680,7 @@ class TestOffloadPartitionResidency:
         self,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        from piper_offload.target_lease import CudaTargetLease
+        from piper_offload.stream_lease import StreamLease
 
         model = _make_block_model()
         offloader = ModelOffloader.from_module(
@@ -692,13 +692,13 @@ class TestOffloadPartitionResidency:
         )
         engine = residency_engine(offloader)
         recorded_streams: list[torch.cuda.Stream] = []
-        original_record_stream = CudaTargetLease.record_stream
+        original_record_stream = StreamLease.record_stream
 
-        def record_stream(lease: CudaTargetLease, stream: torch.cuda.Stream) -> None:
+        def record_stream(lease: StreamLease, stream: torch.cuda.Stream) -> None:
             recorded_streams.append(stream)
             original_record_stream(lease, stream)
 
-        monkeypatch.setattr(CudaTargetLease, "record_stream", record_stream)
+        monkeypatch.setattr(StreamLease, "record_stream", record_stream)
         side_stream = torch.cuda.Stream()
         try:
             with activated_model(offloader, "cuda"):
@@ -2552,3 +2552,150 @@ def test_adapter_mode_public_api_removed() -> None:
         with pytest.raises(TypeError, match="adapter_mode"):
             with cast(Any, cache.use)(spec, device="cpu", adapter_mode=bad_mode):
                 pass
+
+
+def test_activate_rejects_unsupported_device_before_lock_or_retry(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    model = _make_block_model(num_blocks=1)
+    offloader = ModelOffloader.from_module(model)
+
+    # Unsupported device raises ValueError even while another session holds the lock.
+    with activated_model(offloader, "cpu"):
+        with pytest.raises(ValueError, match="CUDA or CPU"):
+            offloader.activate("mps")
+        assert offloader.active_device == torch.device("cpu")
+
+    # Unsupported device fails before retrying a failed prior release.
+    engine = residency_engine(offloader)
+    retry_calls = 0
+
+    def spy_retry() -> None:
+        nonlocal retry_calls
+        retry_calls += 1
+
+    monkeypatch.setattr(offloader, "_retry_release", spy_retry)
+    monkeypatch.setattr(type(engine), "failed", property(lambda _self: True))
+    with pytest.raises(ValueError, match="CUDA or CPU"):
+        offloader.activate("mps")
+    assert retry_calls == 0
+
+
+def test_concurrent_deactivate_is_safe_and_waits_for_teardown(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import threading
+
+    from piper_offload import ModelRuntimeInUseError
+
+    offloader = ModelOffloader.from_module(_make_block_model(num_blocks=1))
+    engine = residency_engine(offloader)
+    offloader.activate("cpu")
+
+    entered = threading.Event()
+    allow_finish = threading.Event()
+    orig_deactivate = engine.deactivate
+    deactivate_calls = 0
+
+    def gated_deactivate() -> None:
+        nonlocal deactivate_calls
+        deactivate_calls += 1
+        offloader.deactivate()  # Re-entrant deactivate on the same thread must not deadlock.
+        entered.set()
+        assert allow_finish.wait(timeout=5.0)
+        orig_deactivate()
+
+    monkeypatch.setattr(engine, "deactivate", gated_deactivate)
+    errors: list[BaseException] = []
+    second_done = threading.Event()
+
+    def run_deactivate(done: threading.Event | None = None) -> None:
+        try:
+            offloader.deactivate()
+        except BaseException as exc:
+            errors.append(exc)
+        finally:
+            if done is not None:
+                done.set()
+
+    t1 = threading.Thread(target=run_deactivate)
+    t2: threading.Thread | None = None
+    try:
+        t1.start()
+        assert entered.wait(timeout=5.0)
+        with pytest.raises(ModelRuntimeInUseError):
+            offloader.activate("cpu")
+        t2 = threading.Thread(target=run_deactivate, args=(second_done,))
+        t2.start()
+        assert not second_done.wait(timeout=0.05)
+    finally:
+        allow_finish.set()
+        t1.join(timeout=5.0)
+        if t2 is not None:
+            t2.join(timeout=5.0)
+
+    assert not errors
+    assert deactivate_calls == 1
+    assert offloader.active_device is None
+    with activated_model(offloader, "cpu"):
+        assert offloader.active_device == torch.device("cpu")
+
+
+def test_model_offloader_interrupt_on_condition_exit_does_not_wedge() -> None:
+    import threading
+
+    from piper_offload import ModelRuntimeInUseError
+
+    class InterruptingExitCondition:
+        def __init__(self, fail_on_exit: int) -> None:
+            self._cond = threading.Condition()
+            self._fail_on_exit = fail_on_exit
+            self._exits = 0
+
+        def __enter__(self) -> bool:
+            return self._cond.__enter__()
+
+        def __exit__(self, exc_type: object, exc_val: object, exc_tb: object) -> None:
+            self._cond.__exit__(exc_type, exc_val, exc_tb)  # type: ignore[arg-type]
+            self._exits += 1
+            if self._exits == self._fail_on_exit:
+                raise Interrupt("condition exit interrupted")
+
+        def wait_for(self, predicate: Any) -> Any:
+            return self._cond.wait_for(predicate)
+
+        def notify_all(self) -> None:
+            self._cond.notify_all()
+
+    # 1. Interrupt during activate() claim exit does not wedge _in_use.
+    offloader = ModelOffloader.from_module(_make_block_model(num_blocks=1))
+    offloader._state_cond = cast(Any, InterruptingExitCondition(fail_on_exit=1))
+    with pytest.raises(Interrupt, match="condition exit interrupted"):
+        offloader.activate("cpu")
+    assert offloader.active_device is None
+    with activated_model(offloader, "cpu"):
+        assert offloader.active_device == torch.device("cpu")
+
+    # 2. Interrupt during activate() publish exit rolls back cleanly via deactivate().
+    offloader2 = ModelOffloader.from_module(_make_block_model(num_blocks=1))
+    offloader2._state_cond = cast(Any, InterruptingExitCondition(fail_on_exit=2))
+    with pytest.raises(Interrupt, match="condition exit interrupted"):
+        offloader2.activate("cpu")
+    assert offloader2.active_device is None
+    assert residency_engine(offloader2).active_device is None
+    with activated_model(offloader2, "cpu"):
+        assert offloader2.active_device == torch.device("cpu")
+
+    # 3. Interrupt during deactivate() claim exit leaves active session intact and retryable.
+    offloader3 = ModelOffloader.from_module(_make_block_model(num_blocks=1))
+    offloader3.activate("cpu")
+    offloader3._state_cond = cast(Any, InterruptingExitCondition(fail_on_exit=1))
+    with pytest.raises(Interrupt, match="condition exit interrupted"):
+        offloader3.deactivate()
+    assert offloader3.active_device == torch.device("cpu")
+    with pytest.raises(ModelRuntimeInUseError):
+        offloader3.activate("cpu")
+    offloader3.deactivate()
+    assert offloader3.active_device is None
+    with activated_model(offloader3, "cpu"):
+        assert offloader3.active_device == torch.device("cpu")

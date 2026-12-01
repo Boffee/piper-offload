@@ -19,6 +19,7 @@ from ._host_region import _validate_int
 from .checkpoint_tensor import split_ranges
 
 _MAX_BUFFERED_CHUNK_BYTES = 1 << 29  # 512 MiB per buffered readinto/pread call
+_READ_CPU_CHUNK_BYTES = 4 * 1024 * 1024  # 4 MiB staging chunk for resizable CPU reads
 
 
 def _validate_exact_int(value: int, name: str, *, minimum: int | None = None) -> None:
@@ -247,6 +248,27 @@ def _read_opened_exact(
     _seek_readinto_exact(handle, file_offset, target)
 
 
+def _read_opened_into_u8_tensor(
+    handle: int | io.FileIO,
+    file_offset: int,
+    length: int,
+    dst_u8: torch.Tensor,
+) -> None:
+    """Stream exact bytes from an open verified handle into a 1-D ``uint8`` tensor."""
+    if length == 0:
+        return
+    chunk_bytes = min(length, _READ_CPU_CHUNK_BYTES)
+    buf = bytearray(chunk_bytes)
+    with torch.inference_mode(False):
+        chunk_t = torch.frombuffer(buf, dtype=torch.uint8)
+    with memoryview(buf) as mv:
+        for rel in range(0, length, chunk_bytes):
+            chunk_len = min(chunk_bytes, length - rel)
+            with mv[:chunk_len] as sub_mv:
+                _read_opened_exact(handle, file_offset + rel, sub_mv)
+            dst_u8[rel : rel + chunk_len].copy_(chunk_t[:chunk_len], non_blocking=False)
+
+
 def _read_source_buffered(
     file_source: FileRef,
     file_offset: int,
@@ -433,12 +455,10 @@ class FileBackedTensor:
         if self.nbytes == 0:
             with torch.inference_mode(False):
                 return torch.empty(self.shape, dtype=self.dtype, device="cpu")
-        with open_verified_file_ref(self.file_ref) as handle:
-            buf = bytearray(self.nbytes)
-            with memoryview(buf) as mv:
-                _read_opened_exact(handle, self.offset, mv)
-        with torch.inference_mode(False):
-            return torch.frombuffer(buf, dtype=self.dtype).reshape(self.shape)
+        with open_verified_file_ref(self.file_ref) as handle, torch.inference_mode(False):
+            raw = torch.empty((self.nbytes,), dtype=torch.uint8, device="cpu")
+            _read_opened_into_u8_tensor(handle, self.offset, self.nbytes, raw)
+            return raw.view(self.dtype).reshape(self.shape)
 
 
 __all__ = ["FileBackedTensor", "FileRef"]

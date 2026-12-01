@@ -192,6 +192,41 @@ def test_stream_lease_multi_reader_and_selective_release(
     assert not lease.is_staged
 
 
+def test_stream_lease_synchronize_and_reset_avoids_whole_allocation_stream_drain(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _, fake_stream_cls = _make_fake_stream_types()
+    alloc_stream = fake_stream_cls()
+    copy_stream = fake_stream_cls()
+    lease = StreamLease(cast(torch.cuda.Stream, alloc_stream))
+    monkeypatch.setattr(torch.cuda, "stream", lambda _s: contextlib.nullcontext())
+
+    assert len(alloc_stream.events) == 1
+    alloc_event = alloc_stream.events[0]
+
+    # First write on another stream waits on the allocation event rather than draining alloc_stream.
+    lease.stage_with(lambda: None, cast(torch.cuda.Stream, copy_stream))
+    assert copy_stream.waited_events == [alloc_event]
+    assert copy_stream.waited_streams == []
+    ready_event = copy_stream.events[0]
+
+    lease.acquire(cast(torch.cuda.Stream, alloc_stream), exclusive=True)
+    lease.release()
+    release_event = alloc_stream.events[1]
+
+    lease.synchronize_and_reset()
+    assert ready_event.synchronize_calls == 1
+    assert release_event.synchronize_calls == 1
+    assert alloc_stream.synchronize_calls == 0
+
+    # Unstaged lease syncs only its allocation event, never draining later work on alloc_stream.
+    unstaged_stream = fake_stream_cls()
+    unstaged = StreamLease(cast(torch.cuda.Stream, unstaged_stream))
+    unstaged.synchronize_and_reset()
+    assert unstaged_stream.events[0].synchronize_calls == 1
+    assert unstaged_stream.synchronize_calls == 0
+
+
 def test_stream_lease_acquire_rolls_back_on_wait_event_failure(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -249,8 +284,9 @@ def test_stream_lease_write_guards_and_interrupt(
     assert not lease.is_staged
     assert cast(torch.cuda.Stream, failing_writer) in lease._recorded_streams
     lease.synchronize_and_reset()
+    assert compute_stream.events[0].synchronize_calls == 1
     assert failing_writer.synchronize_calls == 1
-    assert alloc_stream.synchronize_calls == 1
+    assert alloc_stream.synchronize_calls == 0
 
 
 def test_stream_lease_release_retry_and_sync_reset(
@@ -269,9 +305,9 @@ def test_stream_lease_release_retry_and_sync_reset(
                 self.sync_failures -= 1
                 raise Interrupt("sync failed")
 
-    alloc_stream = FlakySyncStream(sync_failures=1)
+    alloc_stream = FlakySyncStream()
     compute_stream = FlakySyncStream()
-    reader_stream = FlakySyncStream()
+    reader_stream = FlakySyncStream(sync_failures=1)
     flaky_rec_stream = FlakySyncStream(record_failures=1)
     lease = StreamLease(cast(torch.cuda.Stream, alloc_stream))
     monkeypatch.setattr(torch.cuda, "stream", lambda _s: contextlib.nullcontext())
@@ -296,7 +332,7 @@ def test_stream_lease_release_retry_and_sync_reset(
     lease.release(cast(torch.cuda.Stream, reader_stream))
     assert not lease.is_acquired
 
-    # Interruption during _allocation_stream.synchronize() keeps acquired state intact for retry.
+    # Interruption during consumer synchronization keeps acquired state intact for retry.
     lease.acquire(cast(torch.cuda.Stream, reader_stream), exclusive=True)
     with pytest.raises(Interrupt, match="sync failed"):
         lease.synchronize_and_reset()
@@ -305,7 +341,8 @@ def test_stream_lease_release_retry_and_sync_reset(
     lease.synchronize_and_reset()
     assert not lease.is_acquired
     assert not lease.is_staged
-    assert alloc_stream.synchronize_calls == 2
+    assert reader_stream.synchronize_calls == 2
+    assert alloc_stream.synchronize_calls == 0
 
 
 @CUDA

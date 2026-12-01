@@ -226,13 +226,20 @@ def buffer_tensor_id(buffer: torch.Tensor) -> tuple[object, ...]:
     return tensor_id(buffer)
 
 
-def requires_activation(tensor: torch.Tensor) -> bool:
+def requires_activation(tensor: StateDictValue) -> bool:
     """Whether a stored representation needs Offload activation before module execution.
 
     Storage-only quantized weights (``capabilities.direct_execution == False``,
     such as ``GgufTensor``) require CUDA activation before execution. Other
     supported tensors can execute directly in their stored representation.
     """
+    if isinstance(tensor, QuantizedCheckpointTensor):
+        return (
+            _is_transcoded(tensor)
+            and not weight_capabilities(tensor._meta_probe()).direct_execution
+        )
+    if isinstance(tensor, FileBackedTensor):
+        return False
     rep = param_representation(tensor)
     if isinstance(rep, QuantizedWeight):
         default_active = rep.default_active_type
@@ -646,9 +653,13 @@ def copy_to_gpu(
         if present:
             for n in present:
                 raw = src.storage[n]
-                validated_cpu[n] = (
-                    raw if isinstance(raw, torch.Tensor) else raw.read_cpu(max_bytes=raw.nbytes)
-                )
+                if isinstance(raw, torch.Tensor):
+                    validated_cpu[n] = raw
+                else:
+                    with torch.inference_mode(False):
+                        cpu_slot = torch.empty(raw.shape, dtype=raw.dtype, device="cpu")
+                        transfer_(cpu_slot, raw, non_blocking=False)
+                    validated_cpu[n] = cpu_slot
             src._meta_probe().validate_cpu_slots(validated_cpu)
 
     present_items: list[tuple[str, HostSource]] = [
