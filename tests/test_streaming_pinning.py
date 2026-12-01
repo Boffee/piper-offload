@@ -337,7 +337,7 @@ def test_quantized_replacements_pin_payload_and_metadata_without_conversion(
             block(torch.empty(1, device="cuda"))
         actual, rep_type, buf = seen[0]
         assert isinstance(backing, QuantizedCheckpointTensor)
-        assert rep_type is backing.resolved_active_type
+        assert rep_type is backing.active_type
         torch.testing.assert_close(actual, expected)
         torch.testing.assert_close(buf, torch.arange(8, dtype=torch.float32))
     finally:

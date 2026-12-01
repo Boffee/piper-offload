@@ -303,7 +303,7 @@ class _StackedModel(nn.Module):
 
 
 def _assert_file_delta_sources(adapter, sources):
-    expected_spans = {(ft.file, ft.offset, ft.nbytes) for ft in sources.values()}
+    expected_spans = {(ft.file_ref, ft.offset, ft.nbytes) for ft in sources.values()}
     for delta in adapter.targets.values():
         backings = []
         if delta.lora_a is not None and delta.lora_b is not None:
@@ -312,7 +312,7 @@ def _assert_file_delta_sources(adapter, sources):
             backings.append(delta.dense)
         for backing in backings:
             assert isinstance(backing, FileBackedTensor)
-            assert (backing.file, backing.offset, backing.nbytes) in expected_spans
+            assert (backing.file_ref, backing.offset, backing.nbytes) in expected_spans
 
 
 @CUDA
@@ -407,5 +407,5 @@ def test_broadcast_activation_restores_file_model_and_sources(
             assert param.is_meta
         for name, ft in entries.items():
             assert isinstance(ft, FileBackedTensor)
-            torch.testing.assert_close(ft.read_cpu(), (base | sources)[name], rtol=0, atol=0)
+            torch.testing.assert_close(ft.read_cpu(max_bytes=None), (base | sources)[name], rtol=0, atol=0)
     assert path.read_bytes() == original_bytes

@@ -1735,7 +1735,7 @@ class PinManager:
                     _buffered_sync_copy(handle, source.offset, source.nbytes, dst_u8)
             return
 
-        staged = source.read_cpu()
+        staged = source.read_cpu(max_bytes=None)
         with torch.inference_mode(destination.is_inference()):
             if to_cuda and non_blocking:
                 stream = torch.cuda.current_stream(destination.device)

@@ -167,7 +167,7 @@ def optional_tensor_id(t: torch.Tensor | FileBackedTensor | None) -> tuple[objec
     if isinstance(t, FileBackedTensor):
         if t.nbytes == 0:
             return ("file-empty", id(t), t.dtype, t.shape)
-        return ("file", t.file, t.offset, t.nbytes, t.dtype, t.shape)
+        return ("file", t.file_ref, t.offset, t.nbytes, t.dtype, t.shape)
     return _physical_tensor_id(t)
 
 
@@ -361,7 +361,7 @@ def is_host_weight(value: object) -> bool:
 
 
 def _is_transcoded(weight: QuantizedCheckpointTensor) -> bool:
-    return weight.resolved_active_type is not weight.wrapper_type
+    return weight.active_type is not weight.wrapper_type
 
 
 def is_meta_weight(weight: HostWeight) -> bool:
@@ -509,7 +509,7 @@ def validate_cpu_activation(weight: HostWeight) -> None:
     """Raise when ``weight`` cannot execute on CPU."""
     if isinstance(weight, QuantizedCheckpointTensor) and _is_transcoded(weight):
         raise ValueError(
-            f"{weight.wrapper_type.__name__} -> {weight.resolved_active_type.__name__} "
+            f"{weight.wrapper_type.__name__} -> {weight.active_type.__name__} "
             "transcoding requires CUDA activation; CPU activation is unsupported."
         )
 
@@ -539,14 +539,14 @@ def materialize_cpu_param(weight: HostWeight, *, clone: bool = False) -> nn.Para
             t = weight.clone(memory_format=torch.contiguous_format) if clone else weight
             return nn.Parameter(t, requires_grad=False)
         if isinstance(weight, FileBackedTensor):
-            t = weight.read_cpu()
+            t = weight.read_cpu(max_bytes=None)
             if clone:
                 t = t.clone(memory_format=torch.contiguous_format)
             return nn.Parameter(t, requires_grad=False)
         tensors: dict[str, torch.Tensor] = {}
         for name in weight._storage_names:
             slot = weight.storage[name]
-            t = slot.read_cpu() if isinstance(slot, FileBackedTensor) else slot
+            t = slot.read_cpu(max_bytes=None) if isinstance(slot, FileBackedTensor) else slot
             tensors[name] = t.clone(memory_format=torch.contiguous_format) if clone else t
         return nn.Parameter(_reconstruct_quantized(weight, tensors), requires_grad=False)
 
@@ -597,7 +597,7 @@ def _alloc_gpu_tensor(
     if isinstance(weight, (FileBackedTensor, ZeroWeight)):
         return torch.empty(weight.shape, dtype=weight.dtype, device=device), None
     if _is_transcoded(weight):
-        target = weight._meta_probe().empty_active(weight.resolved_active_type, device=device)
+        target = weight._meta_probe().empty_active(weight.active_type, device=device)
         if type(target) is torch.Tensor:
             return target, None
         tensors, _ = cast(QuantizedWeight, target).as_storage()
@@ -709,7 +709,7 @@ def buffer_materialize_cpu(buf: HostSource) -> torch.Tensor:
     """Return CPU backing for a buffer, reading from disk if file-backed."""
     if isinstance(buf, torch.Tensor):
         return buf
-    return buf.read_cpu()
+    return buf.read_cpu(max_bytes=None)
 
 
 def buffer_allocate_gpu(buf: HostSource, device: torch.device) -> torch.Tensor:
@@ -749,7 +749,7 @@ def merge_capabilities(target: HostWeight) -> MergeCapabilities:
             addmm=caps.addmm_update,
             add=caps.add_update,
             broadcast=False,
-            format_name=target.resolved_active_type.__name__,
+            format_name=target.active_type.__name__,
         )
     rep = param_representation(target)
     if isinstance(rep, QuantizedWeight):

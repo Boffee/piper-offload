@@ -533,7 +533,7 @@ def test_file_adapter_cuda_activation_resident_and_streamed(
     fix = _build_disk_fixture(tmp_path)
     bm, am = fix.base_state_dict, fix.adapter_state_dict
     gg_entry = cast(QuantizedCheckpointTensor, fix.gguf_state_dict["weight"])
-    gg_ram = gg_entry.read_cpu()
+    gg_ram = gg_entry.read_cpu(max_bytes=None)
     cr_entry = _cr_entry_from_state_dict(fix)
 
     file_store = ModelStore.from_state_dict({

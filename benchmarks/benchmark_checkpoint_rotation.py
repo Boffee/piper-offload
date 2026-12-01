@@ -26,7 +26,7 @@ from pathlib import Path
 import _process_memory as process_memory
 import torch
 
-from piper_offload import FileBackedTensor, GgufEntry, LazyStateDict, PinManager
+from piper_offload import FileBackedTensor, LazyStateDict, PinManager, QuantizedCheckpointTensor
 
 # What Piper Engine's H3 transformer loader leaves out.
 EXCLUDED_PREFIXES = ("token_refiner.", "condition_proj.", "context_embedder.")
@@ -39,7 +39,10 @@ def _selected(path: Path) -> list[FileBackedTensor]:
         if name.startswith(EXCLUDED_PREFIXES):
             continue
         entry = state_dict[name]
-        selected.append(entry.data if isinstance(entry, GgufEntry) else entry)
+        if isinstance(entry, QuantizedCheckpointTensor):
+            selected.extend(slot for slot in entry.storage.values() if isinstance(slot, FileBackedTensor))
+        else:
+            selected.append(entry)
     return selected
 
 

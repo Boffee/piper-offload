@@ -17,8 +17,9 @@ import torch
 
 import piper_offload.checkpoint as checkpoint_mod
 import piper_offload.file_tensor as file_tensor_mod
+from piper_offload import CheckpointTensor, QuantizedCheckpointTensor
 from piper_offload._direct_io import read_file_slice_buffered
-from piper_offload.file_tensor import FileRef, FileBackedTensor, _FileSlice
+from piper_offload.file_tensor import FileBackedTensor, FileRef, _FileSlice
 
 CUDA = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 
@@ -204,10 +205,12 @@ class TestFileBackedTensorRange:
         ref = _capture_ref(path)
 
         whole = FileBackedTensor(ref, 0, torch.uint8, (10,))
-        assert whole.file is ref and whole.file_ref is ref
+        assert whole.file_ref is ref
+        assert not hasattr(whole, "file")
+        assert not hasattr(whole, "slice_dim0")
         assert (whole.offset, whole.nbytes) == (0, 10)
         assert FileBackedTensor(ref, 10, torch.uint8, (0,)) == FileBackedTensor(
-            file=ref, offset=10, dtype=torch.uint8, shape=(0,)
+            file_ref=ref, offset=10, dtype=torch.uint8, shape=(0,)
         )
         assert hash(FileBackedTensor(ref, 2, torch.int16, (4,))) == hash(FileBackedTensor(ref, 2, torch.int16, (4,)))
         assert FileBackedTensor(ref, 2, torch.int16, (4,)) != FileBackedTensor(ref, 2, torch.uint8, (8,))
@@ -251,9 +254,11 @@ class TestFileBackedTensor:
         ft_scalar = FileBackedTensor(ref, offset, torch.float32, ())
         assert ft_scalar.file_ref == ref
         assert ft_scalar.ndim == 0
-        assert ft_scalar.numel == 1
+        assert ft_scalar.numel() == 1
         assert ft_scalar.nbytes == 4
-        assert torch.equal(ft_scalar.read_cpu(), scalar_val)
+        with pytest.raises(TypeError):
+            ft_scalar.read_cpu()  # type: ignore[call-arg]
+        assert torch.equal(ft_scalar.read_cpu(max_bytes=None), scalar_val)
         assert ft_scalar.read_bytes(max_bytes=4) == bytes(memoryview(bytearray(scalar_val.untyped_storage()))[:4])
         with pytest.raises(TypeError):
             ft_scalar.read_bytes()  # type: ignore[call-arg]
@@ -262,13 +267,13 @@ class TestFileBackedTensor:
         assert ft_scalar.reshape((1, 1)).shape == (1, 1)
         assert ft_scalar.reshape((-1,)).shape == (1,)
         assert ft_scalar.reshape(()) == ft_scalar
-        with pytest.raises(ValueError, match="0-D scalar"):
-            ft_scalar.slice_dim0(0, 1)
+        with pytest.raises(ValueError, match="non-scalar"):
+            ft_scalar.narrow(0, 0, 1)
 
         # Empty (0, 5) at EOF does zero I/O even if os.open is rigged to fail.
         ft_empty = FileBackedTensor(ref, ref.size, torch.bfloat16, (0, 5))
         assert ft_empty.ndim == 2
-        assert ft_empty.numel == 0
+        assert ft_empty.numel() == 0
         assert ft_empty.nbytes == 0
 
         def _forbid_io(*_args, **_kwargs):
@@ -294,11 +299,15 @@ class TestFileBackedTensor:
     def test_logical_split(self, tmp_path: Path) -> None:
         ref, offset, _ = _write_tensor_bytes(tmp_path / "rows", torch.empty(6))
         ft = FileBackedTensor(ref, offset, torch.float32, (6,))
-        assert ft.split((2, 0, 4)) == (ft.slice_dim0(0, 2), ft.slice_dim0(2, 2), ft.slice_dim0(2, 6))
+        assert ft.split((2, 0, 4)) == (ft.narrow(0, 0, 2), ft.narrow(0, 2, 0), ft.narrow(0, 2, 4))
         with pytest.raises(ValueError, match="partition"):
             ft.split((2, 5))
+        with pytest.raises(ValueError, match="dim=0"):
+            ft.split((6,), dim=1)  # type: ignore[arg-type]
+        with pytest.raises(TypeError, match="dim"):
+            ft.split((6,), dim=False)  # type: ignore[arg-type]
 
-    def test_reshape_and_slice_dim0_metadata_only_and_exact_reads(
+    def test_reshape_and_narrow_metadata_only_and_exact_reads(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         path = tmp_path / "matrix.bin"
@@ -311,29 +320,29 @@ class TestFileBackedTensor:
             ctx.setattr(os, "open", lambda *_, **__: (_ for _ in ()).throw(AssertionError("unexpected I/O")))
             r1 = ft.reshape((2, -1, 3))
             assert r1.shape == (2, 12, 3)
-            assert (r1.file, r1.offset, r1.nbytes) == (ft.file, ft.offset, ft.nbytes)
+            assert (r1.file_ref, r1.offset, r1.nbytes) == (ft.file_ref, ft.offset, ft.nbytes)
 
             r2 = ft.reshape([72])
             assert r2.shape == (72,)
             r3 = ft.reshape(torch.Size([3, 24]))
             assert r3.shape == (3, 24)
 
-            mid = ft.slice_dim0(2, 5)
+            mid = ft.narrow(0, 2, 3)
             assert mid.shape == (3, 4, 3)
             assert mid.offset == offset + 2 * 4 * 3 * 4
             assert mid.nbytes == 3 * 4 * 3 * 4
 
-            end_empty = ft.slice_dim0(6, 6)
+            end_empty = ft.narrow(0, 6, 0)
             assert end_empty.shape == (0, 4, 3)
             assert end_empty.nbytes == 0
             assert end_empty.offset == ref.size
 
-            # Empty tensor reshape & slice_dim0 edge cases.
+            # Empty tensor reshape & narrow edge cases.
             assert end_empty.reshape((-1, 6)).shape == (0, 6)
             assert end_empty.reshape((-1,)).shape == (0,)
-            assert end_empty.slice_dim0(0, 0).shape == (0, 4, 3)
+            assert end_empty.narrow(0, 0, 0).shape == (0, 4, 3)
             ft_zero_inner = FileBackedTensor(ref, offset, torch.float32, (5, 0))
-            assert ft_zero_inner.slice_dim0(1, 4).shape == (3, 0)
+            assert ft_zero_inner.narrow(0, 1, 3).shape == (3, 0)
 
             with pytest.raises(ValueError, match="Only one inferred"):
                 ft.reshape((-1, -1))
@@ -347,18 +356,32 @@ class TestFileBackedTensor:
                 end_empty.reshape((-1, 0))
             with pytest.raises(ValueError, match="Cannot reshape"):
                 end_empty.reshape(())
-            with pytest.raises(ValueError, match="out of range"):
-                ft.slice_dim0(-1, 2)
-            with pytest.raises(ValueError, match="out of range"):
-                ft.slice_dim0(3, 2)
-            with pytest.raises(ValueError, match="out of range"):
-                ft.slice_dim0(0, 7)
 
         # Verify actual reads match torch slicing/reshaping bit-for-bit.
-        assert torch.equal(r1.read_cpu(), src.reshape(2, 12, 3))
-        assert torch.equal(mid.read_cpu(), src[2:5])
+        assert torch.equal(r1.read_cpu(max_bytes=None), src.reshape(2, 12, 3))
+        assert torch.equal(mid.read_cpu(max_bytes=None), src.narrow(0, 2, 3))
         assert end_empty.read_bytes(max_bytes=0) == b""
-        assert end_empty.read_cpu().shape == (0, 4, 3)
+        assert end_empty.read_cpu(max_bytes=None).shape == (0, 4, 3)
+
+    def test_narrow_validation_errors(self, tmp_path: Path) -> None:
+        ref, offset, _ = _write_tensor_bytes(tmp_path / "narrow_err.bin", torch.zeros((6, 4), dtype=torch.float32))
+        ft = FileBackedTensor(ref, offset, torch.float32, (6, 4))
+        with pytest.raises(ValueError, match="dim=0"):
+            ft.narrow(1, 0, 2)  # type: ignore[arg-type]
+        with pytest.raises(TypeError, match="dim"):
+            ft.narrow(False, 0, 2)  # type: ignore[arg-type]
+        with pytest.raises(TypeError, match="start"):
+            ft.narrow(0, False, 2)  # type: ignore[arg-type]
+        with pytest.raises(TypeError, match="length"):
+            ft.narrow(0, 0, True)  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="out of range"):
+            ft.narrow(0, -1, 2)
+        with pytest.raises(ValueError, match="out of range"):
+            ft.narrow(0, 3, -1)
+        with pytest.raises(ValueError, match="out of range"):
+            ft.narrow(0, 0, 7)
+        with pytest.raises(ValueError, match="out of range"):
+            ft.narrow(0, 4, 3)
 
     @pytest.mark.parametrize(
         ("dtype", "shape"),
@@ -385,7 +408,7 @@ class TestFileBackedTensor:
         ft = FileBackedTensor(ref, 3, dtype, shape)
 
         with torch.inference_mode():
-            out = ft.read_cpu()
+            out = ft.read_cpu(max_bytes=None)
         assert not out.is_inference()
         assert out.device.type == "cpu"
         assert out.is_contiguous()
@@ -408,7 +431,7 @@ class TestFileBackedTensor:
 
         # Force multi-chunk streaming with a non-divisor trailing partial chunk.
         monkeypatch.setattr(file_tensor_mod, "_READ_CPU_CHUNK_BYTES", 17)
-        loaded = ft.read_cpu()
+        loaded = ft.read_cpu(max_bytes=None)
         assert loaded.untyped_storage().resizable()
         assert torch.equal(loaded, src)
         sub = loaded[:4]
@@ -437,7 +460,7 @@ class TestFileBackedTensor:
             with pytest.raises(ValueError, match="max_bytes"):
                 huge_ft.read_bytes(max_bytes=None)  # type: ignore[arg-type]
 
-        # Even with a huge max_bytes or unbounded read_cpu(), verify_fd runs BEFORE allocating bytearray(nbytes).
+        # Even with a huge max_bytes or unbounded read_cpu(max_bytes=None), verify_fd runs BEFORE allocating storage.
         tiny_real = tmp_path / "tiny_real.bin"
         tiny_real.write_bytes(b"tiny")
         st = tiny_real.stat()
@@ -453,7 +476,7 @@ class TestFileBackedTensor:
         with pytest.raises(OSError, match="size 4 !="):
             mismatched_ft.read_bytes(max_bytes=1 << 40)
         with pytest.raises(OSError, match="size 4 !="):
-            mismatched_ft.read_cpu()
+            mismatched_ft.read_cpu(max_bytes=None)
 
         # Non-regular POSIX FIFO is rejected non-blockingly by open_verified_file_ref.
         if sys.platform != "win32":
@@ -516,7 +539,7 @@ class TestFileBackedTensor:
         with pytest.raises(OSError, match="changed since FileRef"):
             ft.read_bytes(max_bytes=length)
         with pytest.raises(OSError, match="changed since FileRef"):
-            ft.read_cpu()
+            ft.read_cpu(max_bytes=None)
 
     def test_short_read_and_truncation_failure_paths(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -588,7 +611,7 @@ class TestFileBackedTensor:
 
         ft: FileBackedTensor | None = FileBackedTensor(ref, offset, torch.float32, (6, 4))
         reshaped: FileBackedTensor | None = ft.reshape((2, 12))
-        sliced: FileBackedTensor | None = ft.slice_dim0(1, 4)
+        sliced: FileBackedTensor | None = ft.narrow(0, 1, 3)
 
         w_ft = weakref.ref(ft)
         w_reshaped = weakref.ref(reshaped)
@@ -672,3 +695,84 @@ class TestReadFileSliceBuffered:
             read_file_slice_buffered(fs_ref, memoryview(bytearray(8)), view_nbytes=16)
         with pytest.raises(ValueError, match="exceeds _FileSlice length"):
             read_file_slice_buffered(fs_ref, memoryview(bytearray(16)), view_offset_bytes=1020, view_nbytes=16)
+
+
+class TestCheckpointTensorProtocol:
+    def test_uniform_protocol_across_torch_file_and_quantized_tensors(self, tmp_path: Path) -> None:
+        from piper_kernels.weights.convrot.int8 import ConvRotInt8Tensor
+        from piper_kernels.weights.convrot.trellis import ConvRotTrellisTensor
+
+        def inspect_and_partition(value: CheckpointTensor) -> tuple[tuple[int, ...], int, int, int, tuple[int, ...]]:
+            first, second = value.split((2, 4), dim=0)
+            narrowed = value.narrow(0, 2, 4)
+            assert first.shape[0] == 2
+            assert second.shape == narrowed.shape
+            assert second.dtype == value.dtype
+            assert second.ndim == value.ndim
+            assert second.numel() == narrowed.numel()
+            assert second.nbytes == narrowed.nbytes
+            return tuple(value.shape), value.ndim, value.numel(), value.nbytes, tuple(narrowed.shape)
+
+        dense = torch.arange(6 * 256, dtype=torch.bfloat16).reshape(6, 256)
+        ref, offset, _ = _write_tensor_bytes(tmp_path / "dense.bin", dense)
+        ft = FileBackedTensor(ref, offset, torch.bfloat16, (6, 256))
+
+        bitstreams = torch.randint(0, 256, (6, 1, 148), dtype=torch.uint8)
+        block_scales = torch.randint(0x20, 0x80, (6, 1), dtype=torch.uint8)
+        scale = torch.full((6, 1), 0.25, dtype=torch.float32)
+        qt = QuantizedCheckpointTensor(
+            ConvRotTrellisTensor,
+            storage={"bitstreams": bitstreams, "block_scales": block_scales, "scale": scale},
+            metadata={"block_size": 256, "group_size": 256, "dtype": torch.bfloat16},
+            active_type=ConvRotInt8Tensor,
+        )
+
+        dense_summary = inspect_and_partition(dense)
+        ft_summary = inspect_and_partition(ft)
+        qt_summary = inspect_and_partition(qt)
+
+        assert dense_summary == ((6, 256), 2, 6 * 256, 6 * 256 * 2, (4, 256))
+        assert ft_summary == dense_summary
+        assert qt_summary == (
+            (6, 256),
+            2,
+            6 * 256,
+            bitstreams.nbytes + block_scales.nbytes + scale.nbytes,
+            (4, 256),
+        )
+        assert qt.active_type is ConvRotInt8Tensor
+        assert not hasattr(qt, "logical_shape")
+        assert not hasattr(qt, "resolved_active_type")
+        assert not hasattr(qt, "slice_rows")
+        assert QuantizedCheckpointTensor.__match_args__ == ("wrapper_type", "storage", "metadata")
+
+        import dataclasses
+
+        direct_qt = dataclasses.replace(qt, active_type=ConvRotTrellisTensor)
+        assert direct_qt.active_type is ConvRotTrellisTensor
+        assert direct_qt.shape == qt.shape
+        with pytest.raises((TypeError, ValueError), match="shape"):
+            dataclasses.replace(qt, shape=(2, 256))
+
+    def test_quantized_active_type_roundtrips_for_non_transcoded_storage(self) -> None:
+        from piper_kernels.weights.nvfp4 import PiperNVFP4Tensor
+
+        base = PiperNVFP4Tensor.from_hp(
+            torch.randn(16, 64, dtype=torch.bfloat16), is_swizzled_scales=False
+        )
+        uncalibrated = PiperNVFP4Tensor(
+            base.qdata, base.scale, base.block_size, base.dtype, None, None, False, None
+        )
+        tensors, metadata = uncalibrated.as_storage()
+        entry = QuantizedCheckpointTensor(PiperNVFP4Tensor, tensors, metadata)
+        assert entry.active_type is PiperNVFP4Tensor
+
+        rebuilt = QuantizedCheckpointTensor(
+            PiperNVFP4Tensor, entry.storage, entry.metadata, active_type=entry.active_type
+        )
+        assert rebuilt == entry
+        narrowed = entry.narrow(0, 4, 8)
+        assert narrowed.shape == (8, 64)
+        assert narrowed.active_type is PiperNVFP4Tensor
+
+

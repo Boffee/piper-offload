@@ -59,7 +59,7 @@ def _entry_identity(entry: StateDictValue) -> tuple[object, ...] | None:
         return (
             "entry-quantized",
             entry.wrapper_type,
-            entry.resolved_active_type,
+            entry.active_type,
             tuple((key, optional_tensor_id(val)) for key, val in sorted(entry.storage.items())),
             tuple((key, metadata_key(val)) for key, val in sorted(entry.metadata.items())),
             entry.shape,

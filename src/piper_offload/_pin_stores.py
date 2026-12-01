@@ -83,7 +83,7 @@ def _page_rounded(nbytes: int) -> int:
 
 
 def _file_range_key(tensor: FileBackedTensor) -> tuple[FileRef, int, int]:
-    return (tensor.file, tensor.offset, tensor.nbytes)
+    return (tensor.file_ref, tensor.offset, tensor.nbytes)
 
 
 def _alloc_view_for_source(alloc: ArenaAllocation, source: FileBackedTensor) -> torch.Tensor:

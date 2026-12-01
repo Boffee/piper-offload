@@ -177,7 +177,7 @@ class _MixedBlock(nn.Module):
     def __init__(self, weights: dict[str, Any], *, meta: bool) -> None:
         super().__init__()
         for name, weight in weights.items():
-            shape = tuple(weight.logical_shape) if hasattr(weight, "logical_shape") else tuple(weight.shape)
+            shape = tuple(weight.shape)
             dtype = torch.bfloat16 if meta else getattr(weight, "dtype", torch.bfloat16)
             if meta:
                 param = nn.Parameter(torch.empty(shape, dtype=dtype, device="meta"), requires_grad=False)
@@ -580,9 +580,9 @@ def test_split_qkv_file_tensor_base_receives_partial_lora_on_cuda(tmp_path: Path
     m = LazyStateDict.open(ckpt)
     base_ft = cast(FileBackedTensor, m["qkv.weight"])
     file_store = ModelStore.from_state_dict({
-        "q.weight": base_ft.slice_dim0(0, 32),
-        "k.weight": base_ft.slice_dim0(32, 64),
-        "v.weight": base_ft.slice_dim0(64, 96),
+        "q.weight": base_ft.narrow(0, 0, 32),
+        "k.weight": base_ft.narrow(0, 32, 32),
+        "v.weight": base_ft.narrow(0, 64, 32),
     })
     shell = _make_split_qkv_shell(qkv, meta=True)
     off = file_store.bind(shell, OffloadConfig())
@@ -678,7 +678,10 @@ def test_builtin_quantized_entries_and_gguf_cuda_resident_and_streamed(
 
     res_ram = {"dense": fix.ram_weights["dense"].clone(), "cr_int8": fix.ram_weights["cr_int8"]}
     b0_ram = {"nv_unswiz": fix.ram_weights["nv_unswiz"], "ct_uni": fix.ram_weights["ct_uni"]}
-    b1_ram = {"ct_var": fix.ram_weights["ct_var"], "gg": cast(QuantizedCheckpointTensor, gg["weight"]).read_cpu()}
+    b1_ram = {
+        "ct_var": fix.ram_weights["ct_var"],
+        "gg": cast(QuantizedCheckpointTensor, gg["weight"]).read_cpu(max_bytes=None),
+    }
     ram_proto = _StackedFormatsModel(res_ram, b0_ram, b1_ram, meta=False).requires_grad_(False)
 
     entries: dict[str, Any] = {
@@ -736,7 +739,7 @@ def test_swizzled_nvfp4_and_convrot_nvfp4_entries_cuda(tmp_path: Path) -> None:
 def _make_nested_weight_block(weights: dict[str, Any], *, meta: bool) -> nn.Module:
     parent = nn.Module()
     for name, weight in weights.items():
-        shape = tuple(weight.logical_shape) if hasattr(weight, "logical_shape") else tuple(weight.shape)
+        shape = tuple(weight.shape)
         dtype = torch.bfloat16 if meta else getattr(weight, "dtype", torch.bfloat16)
         child = nn.Module()
         if meta:
@@ -758,7 +761,7 @@ def test_trellis_entry_file_row_widths_and_gguf_lora_cuda(
     fix = _create_all_formats_fixture(tmp_path)
     st = LazyStateDict.open(fix.safetensors_path)
     gg = LazyStateDict.open(fix.gguf_path)
-    gg_ram = cast(QuantizedCheckpointTensor, gg["weight"]).read_cpu()
+    gg_ram = cast(QuantizedCheckpointTensor, gg["weight"]).read_cpu(max_bytes=None)
     ram_w = {"tp_uni": fix.ram_weights["tp_uni"], "tp_var": fix.ram_weights["tp_var"], "gg": gg_ram}
     entries = {
         "tp_uni.weight": _trellis_entry_from_state_dict(st, "tp_uni", fix.ram_weights["tp_uni"]),

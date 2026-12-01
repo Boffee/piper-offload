@@ -140,12 +140,14 @@ See [formats](formats.md) for `QuantizedCheckpointTensor` handle-free loading, a
 [models](models.md#share-backing-across-models) for caching and binding reusable
 `ModelStore` instances.
 
-- **Bounded synchronous reads:** `LazyStateDict.read_bytes(name, *, max_bytes=...)`,
-  `LazyStateDict.read_tensor(name, *, max_bytes=...)`, and
-  `FileBackedTensor.read_bytes(*, max_bytes=...)` require an explicit `max_bytes`
-  bound. `QuantizedCheckpointTensor.slice_rows(start, end)` slices contiguous rows of
-  handle-free quantized entries (including GGUF checkpoints) in metadata without
-  eagerly copying or mapping the checkpoint.
+- **Bounded synchronous reads and dim-0 slicing:** `entry.read_cpu(max_bytes=...)`
+  on `FileBackedTensor` and `QuantizedCheckpointTensor` requires an explicit
+  `max_bytes` bound (`int` cap for untrusted inspection reads, or explicit
+  `max_bytes=None` for full-weight CPU materialization), and
+  `FileBackedTensor.read_bytes(max_bytes=...)` requires an integer cap.
+  `entry.narrow(0, start, length)` and `entry.split(sizes, dim=0)` slice
+  contiguous dim-0 ranges of handle-free descriptors (including GGUF checkpoints)
+  in metadata without eagerly copying or mapping the checkpoint.
 - **Leased streaming transfers:** Acquire a pageable transfer lease (reusing
   any existing Tier 2a/2b cache entries without requesting new pins) over
   `FileBackedTensor` slices with `TransferLease.start(manager, tensors, device)`,

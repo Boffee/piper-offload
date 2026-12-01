@@ -5,6 +5,28 @@ All notable changes to Piper Offload are documented here. Versions follow the po
 
 ## [Unreleased]
 
+### Changed
+
+- Breaking: Unified the `CheckpointTensor`, `FileBackedTensor`,
+  `QuantizedCheckpointTensor`, and `LazyStateDict` APIs ahead of `0.11.0`:
+  - Replaced `FileBackedTensor.slice_dim0(start, end)` and
+    `QuantizedCheckpointTensor.slice_rows(start, end)` with `narrow(0, start, length)`
+    (matching `torch.Tensor.narrow`) and exposed `ndim`, `nbytes`, `numel()`, and
+    `narrow(0, start, length)` on `CheckpointTensor`, `FileBackedTensor`, and
+    `QuantizedCheckpointTensor` (changing `FileBackedTensor.numel` from a property to a
+    method matching `torch.Tensor.numel()`).
+  - Removed duplicate public attributes: `FileBackedTensor` now exposes `.file_ref` only
+    (removing `.file` and renaming keyword argument `file=` to `file_ref=`, preserving
+    positional order), and `QuantizedCheckpointTensor` now exposes `.shape` and resolved
+    `.active_type` only (removing `.logical_shape` and `.resolved_active_type`).
+  - Removed redundant `LazyStateDict.read_tensor()` and `LazyStateDict.read_bytes()`
+    wrappers in favor of descriptor `entry.read_cpu(max_bytes=...)` (and
+    `FileBackedTensor.read_bytes(max_bytes=...)`, or
+    `entry.storage[slot].read_bytes(max_bytes=...)` on quantized entries), and made
+    `max_bytes: int | None` a required keyword-only argument on
+    `FileBackedTensor.read_cpu()` and `QuantizedCheckpointTensor.read_cpu()` (pass an
+    `int` cap or explicit `None`).
+
 ### Fixed
 
 - `FileBackedTensor.read_cpu()` now reads into resizable PyTorch CPU storage in bounded

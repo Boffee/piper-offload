@@ -393,15 +393,15 @@ def _prepare_gguf_slices(
     assert isinstance(weight, QuantizedCheckpointTensor)
     assert isinstance(bias, FileBackedTensor)
 
-    expected_packed = weight.read_cpu().packed  # type: ignore[attr-defined]
-    expected_bias = bias.read_cpu()
+    expected_packed = weight.read_cpu(max_bytes=None).packed  # type: ignore[attr-defined]
+    expected_bias = bias.read_cpu(max_bytes=None)
 
     row_ranges = ((0, 16), (16, 48), (48, 64))
     bias_ranges = ((0, 16), (16, 32), (48, 64))
     experts = [
         {
-            "qweight": weight.slice_rows(r0, r1).storage["packed"],
-            "bias": bias.slice_dim0(b0, b1),
+            "qweight": weight.narrow(0, r0, r1 - r0).storage["packed"],
+            "bias": bias.narrow(0, b0, b1 - b0),
         }
         for (r0, r1), (b0, b1) in zip(row_ranges, bias_ranges, strict=True)
     ]
@@ -425,7 +425,7 @@ def _assert_gguf_wave_matches(wave, expected: list[tuple[torch.Tensor, torch.Ten
 
 
 @pytest.mark.parametrize("device_name", _DEVICES)
-def test_gguf_state_dict_slice_rows_pin_manager_and_transfer(
+def test_gguf_state_dict_narrow_pin_manager_and_transfer(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     device_name: str,
@@ -452,7 +452,7 @@ def test_gguf_state_dict_slice_rows_pin_manager_and_transfer(
 
 
 @pytest.mark.parametrize("device_name", _DEVICES)
-def test_gguf_state_dict_slice_rows_expert_slab_pool_lazy_waves(
+def test_gguf_state_dict_narrow_expert_slab_pool_lazy_waves(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     device_name: str,

@@ -3,8 +3,9 @@
 ``LazyStateDict`` validates safetensors, sharded safetensors index, and
 GGUF v2/v3 headers, captures immutable :class:`FileRef` fingerprints, and
 closes every OS file descriptor before returning. Entries are exposed raw as
-:class:`FileBackedTensor` or :class:`QuantizedCheckpointTensor` descriptors, and bounded
-inspection reads open, verify, read, and close immediately.
+:class:`FileBackedTensor` or :class:`QuantizedCheckpointTensor` descriptors;
+synchronous inspection reads go directly through ``entry.read_cpu(max_bytes=...)``
+(or ``FileBackedTensor.read_bytes(max_bytes=...)`` for raw bytes).
 """
 
 import contextlib
@@ -20,10 +21,8 @@ from typing import Any, NoReturn, Self, TypeGuard, cast
 
 import torch
 from piper_kernels.gguf import GGUF_QUANT_SIZES, GGUFQuantizationType
-from piper_kernels.weights import QuantizedWeight
 from piper_kernels.weights.gguf import GgufTensor
 
-from ._host_region import _validate_int
 from .file_tensor import FileBackedTensor, FileRef
 from .quantized_checkpoint_tensor import QuantizedCheckpointTensor
 
@@ -99,10 +98,11 @@ class LazyStateDict(Mapping[str, FileBackedTensor | QuantizedCheckpointTensor]):
       2-D quantized matrices, and defer unsupported encodings or otherwise valid packed shapes
       with the wrong rank or zero columns until lookup.
 
-    Bounded inspection reads (:meth:`read_bytes` and :meth:`read_tensor`)
-    always require an explicit ``max_bytes`` cap enforced before allocation,
-    open the backing file, verify its :class:`FileRef`, read exact bytes, and
-    close the handle immediately.
+    Synchronous reads go directly through each descriptor's
+    :meth:`~piper_offload.FileBackedTensor.read_cpu` or
+    :meth:`~piper_offload.QuantizedCheckpointTensor.read_cpu` (and
+    :meth:`~piper_offload.FileBackedTensor.read_bytes` for raw bytes) with an
+    explicit ``max_bytes`` bound.
     """
 
     def __init__(
@@ -135,7 +135,7 @@ class LazyStateDict(Mapping[str, FileBackedTensor | QuantizedCheckpointTensor]):
         ref, raw_entries, metadata = _read_safetensors_file(raw_path)
         entries = {
             name: FileBackedTensor(
-                file=ref,
+                file_ref=ref,
                 offset=entry.offset,
                 dtype=entry.storage_dtype,
                 shape=entry.shape,
@@ -189,7 +189,7 @@ class LazyStateDict(Mapping[str, FileBackedTensor | QuantizedCheckpointTensor]):
                         f"tensor {tensor_name!r} assigned to shard {display_name!r} is missing from that shard"
                     )
                 built_entries[tensor_name] = FileBackedTensor(
-                    file=ref,
+                    file_ref=ref,
                     offset=raw_entry.offset,
                     dtype=raw_entry.storage_dtype,
                     shape=raw_entry.shape,
@@ -213,7 +213,7 @@ class LazyStateDict(Mapping[str, FileBackedTensor | QuantizedCheckpointTensor]):
             elif raw.quant_type is not None:
                 assert raw.packed_shape is not None
                 packed = FileBackedTensor(
-                    file=ref,
+                    file_ref=ref,
                     offset=raw.offset,
                     dtype=torch.uint8,
                     shape=raw.packed_shape,
@@ -229,7 +229,7 @@ class LazyStateDict(Mapping[str, FileBackedTensor | QuantizedCheckpointTensor]):
                 )
             else:
                 entries[name] = FileBackedTensor(
-                    file=ref,
+                    file_ref=ref,
                     offset=raw.offset,
                     dtype=raw.storage_dtype,
                     shape=raw.shape,
@@ -292,26 +292,6 @@ class LazyStateDict(Mapping[str, FileBackedTensor | QuantizedCheckpointTensor]):
             shard: dict(meta) if meta is not None else None
             for shard, meta in self._shard_metadata.items()
         }
-
-    def read_bytes(self, name: str, *, max_bytes: int) -> bytes:
-        """Read exact raw payload bytes for ``name``, enforcing ``nbytes <= max_bytes`` before allocation."""
-        entry = self[name]
-        if isinstance(entry, QuantizedCheckpointTensor):
-            if len(entry.storage) != 1:
-                raise CheckpointError(
-                    f"read_bytes requires a single-slot entry; {name!r} has {len(entry.storage)} slots."
-                )
-            slot = next(iter(entry.storage.values()))
-            if not isinstance(slot, FileBackedTensor):
-                raise CheckpointError(f"Entry {name!r} is not backed by a FileBackedTensor.")
-            return slot.read_bytes(max_bytes=max_bytes)
-        return entry.read_bytes(max_bytes=max_bytes)
-
-    def read_tensor(self, name: str, *, max_bytes: int) -> torch.Tensor | QuantizedWeight:
-        """Read ``name`` into CPU memory, enforcing ``nbytes <= max_bytes`` before allocation."""
-        _validate_int(max_bytes, "max_bytes", minimum=0)
-        entry = self[name]
-        return entry.read_cpu(max_bytes=max_bytes)
 
 
 # The GGUF v2 and v3 header, all little-endian: the magic "GGUF", a u32

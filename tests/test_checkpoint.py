@@ -81,7 +81,7 @@ def test_matches_safetensors_reader(sample) -> None:
         for name in tensors:
             entry = state_dict[name]
             assert isinstance(entry, FileBackedTensor)
-            torch.testing.assert_close(entry.read_cpu(), reference.get_tensor(name))
+            torch.testing.assert_close(entry.read_cpu(max_bytes=None), reference.get_tensor(name))
             assert _TAGS[entry.dtype] == reference.get_slice(name).get_dtype()
             assert list(entry.shape) == reference.get_slice(name).get_shape()
 
@@ -183,7 +183,7 @@ def test_scalars_and_empty_tensors(tmp_path: Path) -> None:
     state_dict = LazyStateDict.open(path)
     scalar = state_dict["scalar"]
     assert isinstance(scalar, FileBackedTensor)
-    assert scalar.shape == () and scalar.nbytes == 8 and scalar.read_cpu().item() == 3.0
+    assert scalar.shape == () and scalar.nbytes == 8 and scalar.read_cpu(max_bytes=8).item() == 3.0
     empty = state_dict["empty"]
     assert isinstance(empty, FileBackedTensor)
     assert empty.shape == (0,) and empty.dtype == torch.int64 and empty.nbytes == 0
@@ -204,7 +204,7 @@ def test_every_supported_dtype_round_trips(tmp_path: Path) -> None:
     _write(path, tensors)
     state_dict = LazyStateDict.open(path)
     for tag, expected in tensors.items():
-        actual = state_dict[tag].read_cpu()
+        actual = state_dict[tag].read_cpu(max_bytes=expected.nbytes)
         assert actual.dtype == expected.dtype
         assert _raw_bytes(actual) == _raw_bytes(expected)
 
@@ -289,22 +289,24 @@ def test_state_dict_single_safetensors_mapping_metadata_and_reads(sample) -> Non
             assert entry.file_ref.path in state_dict.shard_metadata()
             refs.add(entry.file_ref)
 
-            raw = state_dict.read_bytes(name, max_bytes=entry.nbytes)
+            raw = entry.read_bytes(max_bytes=entry.nbytes)
             assert raw == _raw_bytes(expected)
-            actual = state_dict.read_tensor(name, max_bytes=entry.nbytes)
+            actual = entry.read_cpu(max_bytes=entry.nbytes)
             assert isinstance(actual, torch.Tensor)
             assert actual.dtype == expected.dtype
             assert actual.shape == expected.shape
             torch.testing.assert_close(actual, expected)
 
         assert len(refs) == 1
+        assert not hasattr(state_dict, "read_tensor")
+        assert not hasattr(state_dict, "read_bytes")
         with pytest.raises(KeyError, match="no tensor 'missing'"):
             _ = state_dict["missing"]
 
     # close() / __exit__ are no-ops because no handle is retained.
     state_dict.close()
     torch.testing.assert_close(
-        state_dict.read_tensor("block.0.weight", max_bytes=tensors["block.0.weight"].nbytes),
+        state_dict["block.0.weight"].read_cpu(max_bytes=tensors["block.0.weight"].nbytes),
         tensors["block.0.weight"],
     )
 
@@ -332,17 +334,17 @@ def test_state_dict_single_safetensors_scalars_empty_and_all_dtypes(tmp_path: Pa
     assert isinstance(scalar_entry, FileBackedTensor)
     assert scalar_entry.shape == ()
     assert scalar_entry.ndim == 0
-    assert scalar_entry.numel == 1
+    assert scalar_entry.numel() == 1
     assert scalar_entry.nbytes == 8
-    scalar_val = state_dict.read_tensor("scalar", max_bytes=8)
+    scalar_val = scalar_entry.read_cpu(max_bytes=8)
     assert scalar_val.shape == () and scalar_val.item() == 3.5
 
     empty_entry = state_dict["empty_2d"]
     assert isinstance(empty_entry, FileBackedTensor)
     assert empty_entry.shape == (0, 5)
     assert empty_entry.nbytes == 0
-    assert state_dict.read_bytes("empty_2d", max_bytes=0) == b""
-    empty_val = state_dict.read_tensor("empty_2d", max_bytes=0)
+    assert empty_entry.read_bytes(max_bytes=0) == b""
+    empty_val = empty_entry.read_cpu(max_bytes=0)
     assert empty_val.shape == (0, 5) and empty_val.dtype == torch.float16
 
     # All supported safetensors dtypes round-trip identically.
@@ -359,29 +361,33 @@ def test_state_dict_single_safetensors_scalars_empty_and_all_dtypes(tmp_path: Pa
     _write(dtype_ckpt, dtype_tensors)
     dtype_state_dict = LazyStateDict.open(dtype_ckpt)
     for tag, expected in dtype_tensors.items():
-        actual = dtype_state_dict.read_tensor(tag, max_bytes=expected.nbytes)
+        actual = dtype_state_dict[tag].read_cpu(max_bytes=expected.nbytes)
         assert actual.dtype == expected.dtype
         assert _raw_bytes(actual) == _raw_bytes(expected)
 
 
-def test_state_dict_read_bytes_and_read_tensor_enforce_max_bytes_upfront(
+def test_descriptor_read_bytes_and_read_cpu_enforce_max_bytes_upfront(
     sample, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     path, tensors = sample
     state_dict = LazyStateDict.open(path)
+    entry = state_dict["block.0.weight"]
+    assert isinstance(entry, FileBackedTensor)
     weight = tensors["block.0.weight"]
     assert weight.nbytes == 96
 
-    # max_bytes is required and must be a non-negative int.
+    # max_bytes is required keyword-only on both read_bytes and read_cpu.
     with pytest.raises(TypeError):
-        state_dict.read_bytes("block.0.weight")  # type: ignore[call-arg]
+        entry.read_bytes()  # type: ignore[call-arg]
     with pytest.raises(TypeError):
-        state_dict.read_tensor("block.0.weight")  # type: ignore[call-arg]
-    for bad in (-1, True, None):
+        entry.read_cpu()  # type: ignore[call-arg]
+    for bad in (-1, True):
         with pytest.raises(ValueError, match="max_bytes"):
-            state_dict.read_bytes("block.0.weight", max_bytes=bad)  # type: ignore[arg-type]
+            entry.read_bytes(max_bytes=bad)  # type: ignore[arg-type]
         with pytest.raises(ValueError, match="max_bytes"):
-            state_dict.read_tensor("block.0.weight", max_bytes=bad)  # type: ignore[arg-type]
+            entry.read_cpu(max_bytes=bad)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="max_bytes"):
+        entry.read_bytes(max_bytes=None)  # type: ignore[arg-type]
 
     # Over-cap calls fail BEFORE any disk read or allocation.
     def fail_io(*_args: object, **_kwargs: object) -> None:
@@ -391,14 +397,15 @@ def test_state_dict_read_bytes_and_read_tensor_enforce_max_bytes_upfront(
         patch.setattr(file_tensor_module, "open_verified_file_ref", fail_io)
         patch.setattr(file_tensor_module, "_read_opened_exact", fail_io)
         with pytest.raises(ValueError, match="exceeding max_bytes=95"):
-            state_dict.read_bytes("block.0.weight", max_bytes=95)
+            entry.read_bytes(max_bytes=95)
         with pytest.raises(ValueError, match="exceeding max_bytes=0"):
-            state_dict.read_tensor("block.0.weight", max_bytes=0)
+            entry.read_cpu(max_bytes=0)
 
-    # Zero stateful state-dict-wide counter: repeated bounded reads keep succeeding.
+    # Zero stateful state-dict-wide counter: repeated bounded reads and explicit unbounded reads succeed.
     for _ in range(4):
-        assert len(state_dict.read_bytes("block.0.weight", max_bytes=96)) == 96
-        torch.testing.assert_close(state_dict.read_tensor("block.0.weight", max_bytes=96), weight)
+        assert len(entry.read_bytes(max_bytes=96)) == 96
+        torch.testing.assert_close(entry.read_cpu(max_bytes=96), weight)
+    torch.testing.assert_close(entry.read_cpu(max_bytes=None), weight)
 
 
 def test_state_dict_single_safetensors_allows_immediate_os_replace_and_detects_replacement(
@@ -416,27 +423,33 @@ def test_state_dict_single_safetensors_allows_immediate_os_replace_and_detects_r
     # 1. Replace immediately after open().
     orig1, repl1 = make_pair("after_open")
     m1 = LazyStateDict.open(orig1)
+    w1_entry = m1["w"]
+    assert isinstance(w1_entry, FileBackedTensor)
     repl1.replace(orig1)
     with pytest.raises(OSError, match="changed since FileRef was captured"):
-        m1.read_bytes("w", max_bytes=64)
+        w1_entry.read_bytes(max_bytes=64)
     with pytest.raises(OSError, match="changed since FileRef was captured"):
-        m1.read_tensor("w", max_bytes=64)
+        w1_entry.read_cpu(max_bytes=64)
 
     # 2. Replace immediately after read_bytes().
     orig2, repl2 = make_pair("after_read_bytes")
     m2 = LazyStateDict.open(orig2)
-    assert len(m2.read_bytes("w", max_bytes=64)) == 64
+    w2_entry = m2["w"]
+    assert isinstance(w2_entry, FileBackedTensor)
+    assert len(w2_entry.read_bytes(max_bytes=64)) == 64
     repl2.replace(orig2)
     with pytest.raises(OSError, match="changed since FileRef was captured"):
-        m2.read_bytes("w", max_bytes=64)
+        w2_entry.read_bytes(max_bytes=64)
 
-    # 3. Replace immediately after read_tensor().
-    orig3, repl3 = make_pair("after_read_tensor")
+    # 3. Replace immediately after read_cpu().
+    orig3, repl3 = make_pair("after_read_cpu")
     m3 = LazyStateDict.open(orig3)
-    torch.testing.assert_close(m3.read_tensor("w", max_bytes=64), torch.arange(16, dtype=torch.float32))
+    w3_entry = m3["w"]
+    assert isinstance(w3_entry, FileBackedTensor)
+    torch.testing.assert_close(w3_entry.read_cpu(max_bytes=64), torch.arange(16, dtype=torch.float32))
     repl3.replace(orig3)
     with pytest.raises(OSError, match="changed since FileRef was captured"):
-        m3.read_tensor("w", max_bytes=64)
+        w3_entry.read_cpu(max_bytes=64)
 
 
 @pytest.mark.parametrize(("header", "data", "message"), _BAD_HEADERS)
@@ -517,10 +530,10 @@ def test_state_dict_sharded_index_authoritative_weight_map_and_metadata(
     assert state_dict["scalar"].file_ref.path == shard1.resolve()
     assert state_dict["b"].file_ref.path == shard2.resolve()
     assert state_dict["empty"].file_ref.path == shard2.resolve()
-    torch.testing.assert_close(state_dict.read_tensor("a", max_bytes=w1.nbytes), w1)
-    torch.testing.assert_close(state_dict.read_tensor("b", max_bytes=w2.nbytes), w2)
-    assert state_dict.read_tensor("scalar", max_bytes=8).item() == 7.0
-    assert state_dict.read_tensor("empty", max_bytes=0).shape == (0, 4)
+    torch.testing.assert_close(state_dict["a"].read_cpu(max_bytes=w1.nbytes), w1)
+    torch.testing.assert_close(state_dict["b"].read_cpu(max_bytes=w2.nbytes), w2)
+    assert state_dict["scalar"].read_cpu(max_bytes=8).item() == 7.0
+    assert state_dict["empty"].read_cpu(max_bytes=0).shape == (0, 4)
 
     # Shards have differing __metadata__, so shard_metadata() records each while metadata() returns None.
     assert state_dict.metadata() is None
@@ -533,9 +546,9 @@ def test_state_dict_sharded_index_authoritative_weight_map_and_metadata(
     repl1 = tmp_path / "repl1.safetensors"
     _write(repl1, {"a": w1 + 5.0, "scalar": scalar + 1.0}, {"format": "pt"})
     repl1.replace(shard1)
-    torch.testing.assert_close(state_dict.read_tensor("b", max_bytes=w2.nbytes), w2)
+    torch.testing.assert_close(state_dict["b"].read_cpu(max_bytes=w2.nbytes), w2)
     with pytest.raises(OSError, match="changed since FileRef was captured"):
-        state_dict.read_tensor("a", max_bytes=w1.nbytes)
+        state_dict["a"].read_cpu(max_bytes=w1.nbytes)
 
 
 def test_state_dict_sharded_metadata_consistency_cases(tmp_path: Path) -> None:
@@ -694,9 +707,11 @@ def test_state_dict_sharded_supports_hf_hub_snapshot_symlink_layout(tmp_path: Pa
     assert list(state_dict) == ["a", "b"]
     assert state_dict["a"].file_ref.path == blob_s1.resolve()
     assert state_dict["b"].file_ref.path == blob_s2.resolve()
-    torch.testing.assert_close(state_dict.read_tensor("a", max_bytes=w1.nbytes), w1)
-    torch.testing.assert_close(state_dict.read_tensor("b", max_bytes=w2.nbytes), w2)
-    assert state_dict.read_bytes("a", max_bytes=w1.nbytes) == _raw_bytes(w1)
+    a_entry = state_dict["a"]
+    assert isinstance(a_entry, FileBackedTensor)
+    torch.testing.assert_close(a_entry.read_cpu(max_bytes=w1.nbytes), w1)
+    torch.testing.assert_close(state_dict["b"].read_cpu(max_bytes=w2.nbytes), w2)
+    assert a_entry.read_bytes(max_bytes=w1.nbytes) == _raw_bytes(w1)
     assert state_dict.metadata() is None
     assert state_dict.shard_metadata() == {
         blob_s1.resolve(): {"format": "pt", "shard": "1"},
