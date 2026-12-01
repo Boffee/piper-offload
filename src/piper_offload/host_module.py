@@ -50,14 +50,6 @@ from .pin_manager import HostSource, transfer_
 class ParameterTransform(Protocol):
     """Internal contract for activation-scoped parameter updates."""
 
-    def validate_parameter(self, param: nn.Parameter) -> None:
-        """Validate ``param`` and prepare any reusable execution state."""
-        ...
-
-    def validate_host_param(self, host: HostWeight) -> None:
-        """Validate bound host weight state without reading file backing."""
-        ...
-
     def apply_parameter(self, param: nn.Parameter) -> None:
         """Apply the prepared update to ``param`` in place."""
         ...
@@ -771,16 +763,6 @@ def _copy_buffers_to_target(
             continue
         transfer_(target, host, non_blocking=non_blocking)
         copied.add(key)
-
-
-def install_parameters(
-    module: nn.Module,
-    materialized_params: Mapping[str, nn.Parameter],
-) -> None:
-    """Install frozen parameter wrappers into ``module``'s registry."""
-    for name, materialized in materialized_params.items():
-        parent, leaf = resolve_parent_leaf(module, name)
-        _set_param(parent, leaf, materialized)
 
 
 def _named_parameters(module: nn.Module) -> dict[str, nn.Parameter]:

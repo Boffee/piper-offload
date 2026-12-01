@@ -1,41 +1,22 @@
-"""Tests for packed scratch staging and transcode permanent-update guards."""
+"""Tests for packed scratch staging and transfer priority."""
 
 import pytest
 import torch
-from piper_kernels.weights.convrot.int8 import ConvRotInt8Tensor
-from piper_kernels.weights.gguf import GgufTensor
 
 import piper_offload._host_weights as hw_mod
-from piper_offload import QuantizedCheckpointTensor
 from piper_offload._host_weights import (
     _bucketed_scratch_bytes,
     _stage_packed_tensors,
     alloc_gpu_target,
-    capture_host_value,
     make_cpu_param,
-    validate_permanent_update,
 )
 from piper_offload._transfer_priority import (
     _can_chunk,
     background_transfers,
     register_foreground_producer,
 )
-from tests.test_piper_quantized_adapter import _make_trellis_weight
 
 CUDA = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
-
-
-def test_transcoded_sources_reject_permanent_updates() -> None:
-    gguf = GgufTensor.from_quantized(torch.zeros((8, 36), dtype=torch.uint8), quant_type=2)
-    with pytest.raises(ValueError, match="Permanent updates to GgufTensor parameters"):
-        validate_permanent_update(gguf)
-
-    trellis = _make_trellis_weight(32, 64, block_size=16, group_size=64, seed=1)
-    tensors, meta = trellis.as_storage()
-    entry = QuantizedCheckpointTensor(type(trellis), tensors, meta, active_type=ConvRotInt8Tensor)
-    host = capture_host_value(entry)
-    with pytest.raises(ValueError, match="Permanent updates to transcoded ConvRotTrellisTensor"):
-        validate_permanent_update(host)
 
 
 def test_bucketed_scratch_bytes_bounds_rounding() -> None:

@@ -5,7 +5,7 @@ optional per-parameter adapter application.
 """
 
 import threading
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Sequence
 from contextlib import AbstractContextManager
 from typing import Self
 
@@ -13,13 +13,10 @@ import torch
 from torch import nn
 
 from ._devices import canonical_device
-from ._parameter_update import (
-    AdapterTargetUpdates,
-    group_adapter_updates,
-    plan_host_merge_targets,
-)
+from ._merge import plan_activation_overrides
 from .adapter import (
     Adapter,
+    AdapterStrength,
     resolve_adapter_strengths,
 )
 from .device_transfer import DeviceTransferContext
@@ -131,31 +128,6 @@ class ModelOffloader:
 
     # ------------------------------------------------------------------ API
 
-    def _build_parameter_overrides(
-        self,
-        active_device: torch.device,
-        updates: Mapping[str, AdapterTargetUpdates],
-        *,
-        stochastic_rounding: bool = True,
-    ) -> dict[str, ParameterOverride]:
-        if active_device.type != "cuda":
-            raise ValueError(
-                "ModelOffloader activation-scoped adapters require CUDA activation; "
-                f"got {active_device}."
-            )
-
-        hosts_by_name = self._partition.host_params()
-        targets = plan_host_merge_targets(
-            hosts_by_name,
-            updates,
-            stochastic_rounding=stochastic_rounding,
-        )
-        overrides: dict[str, ParameterOverride] = {}
-        for param_name, host, plan in targets:
-            plan.validate_host_param(host)
-            overrides[param_name] = ParameterOverride(source=plan.source, update=plan.update)
-        return overrides
-
     def register_forward_hook(
         self,
         module_name: str,
@@ -251,7 +223,7 @@ class ModelOffloader:
         device: torch.device | str | None = None,
         *,
         adapters: Sequence[Adapter] = (),
-        adapter_strengths: Sequence[float] | None = None,
+        adapter_strengths: Sequence[AdapterStrength] | None = None,
         stochastic_rounding: bool = True,
         vram_budget_bytes: int | _UseConfigBudget | None = _USE_CONFIG_BUDGET,
         vram_budget: VramBudget | None = None,
@@ -272,24 +244,20 @@ class ModelOffloader:
         (:class:`DeviceTransferContext`) to reuse an existing open per-device
         CUDA copy stream and staging worker matching ``device``.
 
-        ``adapters`` and their optional ``adapter_strengths`` apply in-place on
-        CUDA for this activation only. Exact-zero strengths are inactive and
-        create no updates. Adapters that allow partial targets apply only to
-        parameters managed by this offloader; strict adapters reject any absent
-        target. Partial adapters also skip deltas to meta parameters without an
-        active value provider, unless another delta requires that source.
-        ``stochastic_rounding`` uses stochastic requantization for quantized
-        merge targets by default; pass ``False`` for deterministic rounding.
-        Parameter values populate frozen floating-point meta parameters from
-        registered physical representations. Such a meta target is materialized
-        only while its parameter value is active. Deltas from other adapters may
-        modify the supplied value, subject to its representation's merge
-        capabilities. Value scaling and deltas combine before terminal
-        quantized encoding. Because the offloader owns one model runtime, a
-        second activation before :meth:`deactivate` raises
-        :class:`ModelRuntimeInUseError` immediately. If a prior session could not
-        finish releasing (see :attr:`failed`), activation first retries that
-        release; if it fails again, activation raises
+        ``adapters`` and their optional ``adapter_strengths`` (scalar ``float``
+        or longest-prefix per-path ``Mapping[str, float]``) apply in-place on
+        CUDA for this activation only. Zero strengths are inactive and skip
+        their targets. Adapters that allow partial targets ignore parameter
+        names absent from this offloader; strict adapters reject absent active
+        targets. Any nonzero delta targeting a ``meta`` parameter materializes
+        it from logical zeros (or from a quantized adapter weight when
+        provided). ``stochastic_rounding`` uses stochastic requantization for
+        quantized merge targets by default; pass ``False`` for deterministic
+        rounding. Because the offloader owns one model runtime, a second
+        activation before :meth:`deactivate` raises
+        :class:`ModelRuntimeInUseError` immediately. If a prior session could
+        not finish releasing (see :attr:`failed`), activation first retries
+        that release; if it fails again, activation raises
         :class:`ModelRuntimeFailedError` before activating any component.
         """
         active_device, _ = _validate_activation_resources(
@@ -314,19 +282,25 @@ class ModelOffloader:
                         "ModelOffloader cannot activate: releasing what its prior CUDA "
                         "session kept failed again. Recreate the CUDA worker."
                     ) from error
-            self._active_device = active_device
             active_adapters = resolve_adapter_strengths(adapters, adapter_strengths)
-            updates = group_adapter_updates(active_adapters, self.param_names) if active_adapters else {}
             parameter_overrides: dict[str, ParameterOverride] | None = None
-            if updates:
-                parameter_overrides = self._build_parameter_overrides(
-                    active_device,
-                    updates,
+            if active_adapters:
+                planned = plan_activation_overrides(
+                    active_adapters,
+                    self._partition.host_params(),
                     stochastic_rounding=stochastic_rounding,
                 )
+                if planned:
+                    if active_device.type != "cuda":
+                        raise ValueError(
+                            "ModelOffloader activation-scoped adapters require CUDA activation; "
+                            f"got {active_device}."
+                        )
+                    parameter_overrides = planned
             resident_overrides, unit_overrides = self._partition.route_overrides(
                 parameter_overrides
             )
+            self._active_device = active_device
             self._engine.activate(
                 active_device,
                 resident_overrides=resident_overrides,

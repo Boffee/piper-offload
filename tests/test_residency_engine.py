@@ -27,7 +27,6 @@ from piper_offload import (
     OffloadConfig,
     QuantizedCheckpointTensor,
     auto_offload_paths,
-    merge_adapter,
 )
 from piper_offload._host_weights import (
     capture_host_param,
@@ -908,7 +907,13 @@ class TestResidencyEngineCuda:
         try:
             x = torch.randn(2, 16, device="cuda")
             reference = reference.cuda()
-            merge_adapter(reference, [(lora, 1.0)])
+            for idx in range(3):
+                d = lora.targets[f"blocks.{idx}.weight"]
+                assert d.lora_a is not None and d.lora_b is not None
+                assert isinstance(d.lora_a, torch.Tensor) and isinstance(d.lora_b, torch.Tensor)
+                cast(nn.Linear, reference.blocks[idx]).weight.data.addmm_(
+                    d.lora_b.cuda(), d.lora_a.cuda(), alpha=d.lora_scale
+                )
             with torch.inference_mode():
                 expected = reference(x).clone()
 
@@ -1069,7 +1074,12 @@ class TestResidencyEngineCuda:
         try:
             x = torch.randn(2, 16, device="cuda")
             ref = ref.cuda()
-            merge_adapter(ref, [(lora, 1.0)])
+            d0 = lora.targets["blocks.0.weight"]
+            assert d0.lora_a is not None and d0.lora_b is not None
+            assert isinstance(d0.lora_a, torch.Tensor) and isinstance(d0.lora_b, torch.Tensor)
+            cast(nn.Linear, ref.blocks[0]).weight.data.addmm_(
+                d0.lora_b.cuda(), d0.lora_a.cuda(), alpha=d0.lora_scale
+            )
             with torch.inference_mode():
                 expected = ref(x).clone()
 

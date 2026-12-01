@@ -1,118 +1,117 @@
 """Reusable host-backed model adapter resources.
 
-An :class:`Adapter` captures a canonical state dict containing low-rank LoRA
-factors, full-rank parameter deltas, exact-name values for meta parameters,
-or a combination. It owns storage and target metadata only; in-place merge
-execution lives in the parameter-update modules.
+An :class:`Adapter` captures a state dict of low-rank LoRA factors
+(``.lora_A.weight``, ``.lora_B.weight``, optional ``.alpha``) and/or dense
+parameter deltas (any bare model parameter name, including quantized weights
+for ``meta`` parameters). Strength is extrinsic and may be a scalar ``float``
+or a per-path ``Mapping[str, float]`` applied post-alpha at activation time.
 """
 
+from __future__ import annotations
+
 import math
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Literal, Self
 
 import torch
+from piper_kernels.weights import QuantizedWeight
 
-from ._host_weights import StateDictValue, param_representation
+from ._host_weights import (
+    HostWeight,
+    StateDictValue,
+    capture_host_tensor,
+    capture_host_value,
+    param_representation,
+    validate_quantized_active_dtype,
+    weight_cache_bytes,
+)
 from .file_tensor import FileBackedTensor
-from .lora import _validate_factor_pair
-from .parameter_delta import ParameterDelta, _validate_dense_source
-from .parameter_value import ParameterValue, _validate_value_source
+from .pin_manager import HostSource
+from .quantized_checkpoint_tensor import QuantizedCheckpointTensor
 
 __all__ = [
     "Adapter",
-    "AdapterTarget",
+    "AdapterStrength",
 ]
 
-type AdapterTarget = ParameterDelta | ParameterValue
+type AdapterStrength = float | Mapping[str, float]
+"""Scalar or longest-prefix per-path strength applied to an adapter at activation."""
 
-type _InputPart = Literal["a", "b", "alpha", "dense", "value"]
-type _TargetInputs = dict[_InputPart, StateDictValue]
-type _PlainSource = torch.Tensor | FileBackedTensor
+type _NormalizedStrength = float | dict[str, float]
+type _InputPart = Literal["a", "b", "alpha", "dense"]
+
+# Reserved LoRA input suffixes; every other key is an exact model parameter name.
+_LORA_SUFFIXES: tuple[tuple[str, _InputPart], ...] = (
+    (".lora_A.weight", "a"),
+    (".lora_B.weight", "b"),
+    (".alpha", "alpha"),
+)
 
 
 @dataclass(frozen=True, slots=True)
-class _DeltaInputs:
-    """Validated additive inputs for one target, captured after every target validates."""
+class _Delta:
+    """Immutable host-backed update for one exact parameter name."""
 
-    a: _PlainSource | None
-    b: _PlainSource | None
-    dense: _PlainSource | None
-    alpha: _PlainSource | None
+    lora_a: HostSource | None = None
+    lora_b: HostSource | None = None
+    lora_scale: float = 1.0
+    dense: HostWeight | None = None
+
+    @property
+    def cache_bytes(self) -> int:
+        total = 0
+        if self.lora_a is not None:
+            total += self.lora_a.nbytes
+        if self.lora_b is not None:
+            total += self.lora_b.nbytes
+        if self.dense is not None:
+            total += weight_cache_bytes(self.dense)
+        return total
 
 
-# Reserved input suffix, target suffix, and role within that parameter.
-_INPUT_SUFFIXES: tuple[tuple[str, str, _InputPart], ...] = (
-    (".lora_A.weight", ".weight", "a"),
-    (".lora_B.weight", ".weight", "b"),
-    (".alpha", ".weight", "alpha"),
-    (".delta.weight", ".weight", "dense"),
-    (".delta.bias", ".bias", "dense"),
-)
+@dataclass(frozen=True, slots=True)
+class _ValidatedTarget:
+    lora_a: HostSource | None
+    lora_b: HostSource | None
+    alpha: HostSource | None
+    dense: StateDictValue | None
 
 
 class Adapter:
     """Reusable immutable host-backed model adapter resource.
 
-    :meth:`from_state_dict` accepts frozen PyTorch tensors, :class:`FileBackedTensor`
-    descriptors, and :class:`QuantizedCheckpointTensor` descriptors in one mapping.
-    LoRA and delta suffixes identify low-rank factors and full-rank additive
-    updates. Every other key supplies the complete value for a meta parameter.
-    CPU inputs are validated and captured into host storage without copying
-    compatible complete allocations or non-empty views into non-resizable
-    storage; device tensors and incompatible CPU layouts are copied. File-backed
-    entries retain only handle-free file references (reading only scalar
-    ``.alpha`` metadata up to 16 bytes at capture). The optional ``dtype`` casts
-    in-memory dense inputs; ``FileBackedTensor`` inputs and structured parameter
-    values must already match ``dtype`` because casting cannot happen without
-    decoding or reading payloads.
+    Construct with :meth:`from_state_dict`, which accepts frozen PyTorch
+    tensors, :class:`FileBackedTensor` descriptors, and
+    :class:`QuantizedCheckpointTensor` descriptors in one mapping:
 
-    Satisfies :class:`~piper_offload.protocols.ResourceStore`, so it can be
-    registered in :class:`~piper_offload.ResourceCache` for budget tracking and
-    policy-driven eviction. Active merge sessions and permanent merges read the
-    same immutable backing and may overlap. Parameter values populate only
-    frozen floating-point meta parameters.
+    - ``<prefix>.lora_A.weight`` and ``<prefix>.lora_B.weight`` form a low-rank
+      delta targeting ``<prefix>.weight``. An optional ``<prefix>.alpha`` scalar
+      gives that pair an intrinsic ``alpha / rank`` scale (default ``1.0``).
+    - Every other key is an exact model parameter name carrying a full-rank
+      additive delta (plain floating-point tensor or :class:`FileBackedTensor`)
+      or a quantized weight (:class:`QuantizedCheckpointTensor` or
+      :class:`~piper_kernels.weights.QuantizedWeight`, valid for ``meta``
+      parameters).
 
-    Strength is extrinsic and supplied when the adapter is activated or
-    permanently merged. It always scales parameter deltas. Complete parameter
-    values remain unchanged by default and can explicitly opt into strength
-    scaling. For one parameter, an adapter supplies either a value or a delta.
-    Merge application can combine one value with deltas from other adapters,
-    validating their arithmetic against the supplied representation.
-
-    State dict keys must already use model parameter paths.
-    Any key remapping and removal of non-adapter metadata are the caller's
-    responsibility.
-
-    ``allow_partial_targets`` is an explicit application policy for adapters
-    that intentionally span separately loaded or optional model components.
-    When enabled, absent target names are ignored. Merge application also
-    skips deltas to meta parameters without an active complete value, leaving
-    them meta. Any strict delta on the same target still requires a source.
-    Physical targets and active supplied values retain normal validation.
+    Satisfies :class:`~piper_offload.protocols.ResourceStore` for
+    :class:`~piper_offload.ResourceCache` budget tracking and eviction.
+    Strength is extrinsic and supplied at activation time as either a scalar
+    ``float`` or a longest-prefix per-path ``Mapping[str, float]``.
     """
 
     def __init__(
         self,
-        targets: Mapping[str, AdapterTarget],
+        targets: Mapping[str, _Delta],
         *,
         allow_partial_targets: bool = False,
     ) -> None:
-        captured_targets = dict(targets)
-        if not captured_targets:
+        captured = dict(targets)
+        if not captured:
             raise ValueError("Adapter resource contains no targets")
-        for target_key, target in captured_targets.items():
-            if not isinstance(target_key, str) or not target_key:
-                raise ValueError("Adapter target names must be non-empty strings")
-            if not isinstance(target, (ParameterDelta, ParameterValue)):
-                raise ValueError(
-                    "Adapter targets must be ParameterDelta or ParameterValue instances; "
-                    f"target {target_key!r} has {type(target).__name__}."
-                )
-
-        self._targets = MappingProxyType(captured_targets)
-        self._cache_bytes = sum(target.cache_bytes for target in self._targets.values())
+        self._targets = MappingProxyType(captured)
+        self._cache_bytes = sum(delta.cache_bytes for delta in self._targets.values())
         self._allow_partial_targets = allow_partial_targets
 
     @classmethod
@@ -122,41 +121,16 @@ class Adapter:
         *,
         dtype: torch.dtype | None = None,
         allow_partial_targets: bool = False,
-        scale_parameter_values: bool = False,
     ) -> Self:
-        """Validate and capture factor, delta, and/or parameter-value entries.
+        """Validate and capture LoRA and/or dense entries without reading weight payloads.
 
-        Keys ending in ``.lora_A.weight`` and ``.lora_B.weight`` form factor
-        targets, and a matching ``.alpha`` scalar gives that target its
-        intrinsic ``alpha / rank`` magnitude. A checkpoint that states its
-        alpha out of band, such as in safetensors metadata, states it per
-        factor here, the same way it states the factors themselves. Carrying
-        the magnitude means a caller need not fold it into the factors: folding
-        requires eager host arithmetic that forces reading a file-backed
-        checkpoint tensor into RAM instead of streaming directly from disk.
-
-        Keys ending in ``.delta.weight`` or ``.delta.bias`` are
-        full-rank additive updates targeting the corresponding model weight or
-        bias. Factors and deltas are plain tensors or :class:`FileBackedTensor`
-        entries. Every other key is an exact model parameter name whose entry
-        is the complete dense or supported prequantized value for a meta
-        parameter: a tensor, :class:`FileBackedTensor`, or :class:`QuantizedCheckpointTensor`.
-        ``scale_parameter_values=True`` multiplies those complete values by
-        an active adapter's strength; by default they remain unchanged.
-        A zero-strength adapter remains inactive.
-
-        ``dtype`` casts in-memory plain tensors. ``FileBackedTensor`` inputs and
-        structured values must already use it, because casting them would
-        require reading or decoding their payloads.
-
-        Every target's key structure, then every entry's type, dtype, shape,
-        and scalar ``.alpha`` metadata, is validated before any ``.alpha``
-        scalar is read from disk (at most 16 bytes) or any entry is captured.
-        File-backed factors, deltas, and values stay on disk. Compatible
-        complete pageable CPU allocations and non-empty views into
-        non-resizable storage transfer to the resulting resource. The caller
-        must not mutate input tensors after construction. Device tensors and
-        incompatible CPU layouts are copied.
+        Every target's key structure, type, dtype, shape, and ``.alpha``
+        metadata is validated before reading any file-backed ``.alpha`` scalar
+        (at most 16 bytes) or capturing any tensor. Compatible pageable CPU
+        allocations and non-empty views into non-resizable storage transfer
+        without copying; device tensors and incompatible CPU layouts are copied.
+        ``dtype`` casts in-memory plain tensors; ``FileBackedTensor`` and
+        quantized inputs must already match ``dtype``.
         """
         if not isinstance(state_dict, Mapping):
             raise TypeError(
@@ -164,22 +138,29 @@ class Adapter:
             )
         if dtype is not None and not dtype.is_floating_point:
             raise ValueError(f"Adapter dtype must be floating-point, got {dtype}.")
+        grouped = _group_target_inputs(state_dict)
+        if not grouped:
+            raise ValueError("Adapter resource contains no targets")
         validated = {
             name: _validate_target(name, parts, dtype=dtype)
-            for name, parts in _group_target_inputs(state_dict).items()
+            for name, parts in grouped.items()
+        }
+        lora_scales = {
+            name: (
+                _read_alpha_scalar(entry.alpha) / int(entry.lora_a.shape[0])
+                if entry.alpha is not None and entry.lora_a is not None
+                else 1.0
+            )
+            for name, entry in validated.items()
         }
         targets = {
-            name: _capture_target(
-                target,
-                dtype=dtype,
-                scale_parameter_values=scale_parameter_values,
-            )
-            for name, target in validated.items()
+            name: _capture_target(entry, lora_scale=lora_scales[name], dtype=dtype)
+            for name, entry in validated.items()
         }
         return cls(targets, allow_partial_targets=allow_partial_targets)
 
     @property
-    def targets(self) -> Mapping[str, AdapterTarget]:
+    def targets(self) -> Mapping[str, _Delta]:
         """Immutable exact parameter-name to update mapping."""
         return self._targets
 
@@ -189,57 +170,109 @@ class Adapter:
 
     @property
     def allow_partial_targets(self) -> bool:
-        """Whether to skip absent names and additive merges into unpopulated meta targets."""
+        """Whether to ignore targets absent from the activated model."""
         return self._allow_partial_targets
 
 
-def active_adapter_pairs[T](pairs: Iterable[tuple[T, float]]) -> list[tuple[T, float]]:
-    """Keep nonzero strengths in request order, including repeated adapters."""
-    active: list[tuple[T, float]] = []
-    for adapter, requested_strength in pairs:
-        strength = float(requested_strength)
-        if strength != 0.0:
-            active.append((adapter, strength))
+# --- per-path strength resolution -------------------------------------------
+
+
+def _validate_strength_scalar(value: object, context: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise TypeError(f"{context} must be a real number; got {type(value).__name__}.")
+    result = float(value)
+    if not math.isfinite(result):
+        raise ValueError(f"{context} must be finite; got {result}.")
+    return result
+
+
+def _validate_strength_path(path: object) -> str:
+    if not isinstance(path, str):
+        raise TypeError(f"Adapter strength path keys must be str; got {type(path).__name__}.")
+    if path and any(not seg or seg.strip() != seg for seg in path.split(".")):
+        raise ValueError(
+            "Adapter strength path keys must be '' or dotted attribute paths "
+            f"without blank or whitespace-padded segments; got {path!r}."
+        )
+    return path
+
+
+def normalize_adapter_strength(strength: AdapterStrength) -> _NormalizedStrength:
+    """Validate and snapshot one scalar or per-path adapter strength."""
+    if isinstance(strength, Mapping):
+        return {
+            _validate_strength_path(key): _validate_strength_scalar(
+                val, f"Adapter strength for {key!r}"
+            )
+            for key, val in strength.items()
+        }
+    return _validate_strength_scalar(strength, "Adapter strength")
+
+
+def is_active_strength(strength: float | Mapping[str, float]) -> bool:
+    """Return whether ``strength`` can produce any nonzero target contribution."""
+    if isinstance(strength, Mapping):
+        return any(val != 0.0 for val in strength.values())
+    return strength != 0.0
+
+
+def resolve_param_strength(
+    strength: float | Mapping[str, float],
+    param_name: str,
+) -> float:
+    """Resolve the effective scalar strength for ``param_name``.
+
+    For a mapping, the longest matching ``.``-delimited prefix wins (exact
+    parameter name > submodule path > ``""`` default); unmatched paths resolve
+    to ``0.0``.
+    """
+    if not isinstance(strength, Mapping):
+        return float(strength)
+    prefix = param_name
+    while True:
+        val = strength.get(prefix)
+        if val is not None:
+            return val
+        dot = prefix.rfind(".")
+        if dot == -1:
+            break
+        prefix = prefix[:dot]
+    return strength.get("", 0.0)
+
+
+def resolve_adapter_strengths[T](
+    adapters: Sequence[T],
+    strengths: Sequence[AdapterStrength] | None,
+) -> list[tuple[T, _NormalizedStrength]]:
+    """Pair adapters or specs with normalized strengths, dropping all-zero entries."""
+    if strengths is None:
+        return [(adapter, 1.0) for adapter in adapters]
+    active: list[tuple[T, _NormalizedStrength]] = []
+    for adapter, raw_strength in zip(adapters, strengths, strict=True):
+        normalized = normalize_adapter_strength(raw_strength)
+        if is_active_strength(normalized):
+            active.append((adapter, normalized))
     return active
 
 
-def resolve_adapter_strengths[T](adapters: Sequence[T], strengths: Sequence[float] | None) -> list[tuple[T, float]]:
-    """Pair adapters or cache specs with their requested strengths before use."""
-    if strengths is None:
-        return [(adapter, 1.0) for adapter in adapters]
-    return active_adapter_pairs(zip(adapters, strengths, strict=True))
+# --- state-dict parsing, validation, and capture ----------------------------
 
 
 def _target_and_part(key: str) -> tuple[str, _InputPart]:
-    for suffix, target_suffix, part in _INPUT_SUFFIXES:
+    for suffix, part in _LORA_SUFFIXES:
         if key.endswith(suffix):
             base = key.removesuffix(suffix)
             if not base:
                 raise ValueError(f"Adapter target names must be non-empty: {key!r}.")
-            return base + target_suffix, part
+            return f"{base}.weight", part
     if not key:
-        raise ValueError("Parameter value target names must be non-empty")
-    return key, "value"
+        raise ValueError("Adapter target names must be non-empty.")
+    return key, "dense"
 
 
-def _group_target_inputs[ValueT](state_dict: Mapping[str, ValueT]) -> dict[str, dict[_InputPart, ValueT]]:
-    groups: dict[str, dict[_InputPart, ValueT]] = {}
-    # Preserve Adapter.targets order: A-factor order, then remaining deltas, then values.
-    order: dict[_InputPart, list[str]] = {"a": [], "dense": [], "value": []}
-    for key, value in state_dict.items():
-        if not isinstance(key, str):
-            raise TypeError(f"Adapter input keys must be strings; got {type(key).__name__}.")
-        name, part = _target_and_part(key)
-        groups.setdefault(name, {})[part] = value
-        if part in order:
-            order[part].append(name)
-
-    _validate_part_structure(groups)
-    return {name: groups[name] for names in order.values() for name in names}
-
-
-def _validate_part_structure[ValueT](groups: dict[str, dict[_InputPart, ValueT]]) -> None:
-    """Check every target's key combinations before inspecting payloads or metadata."""
+def _validate_part_pairing(
+    groups: Mapping[str, Mapping[_InputPart, StateDictValue]],
+) -> None:
     a_only: list[str] = []
     b_only: list[str] = []
     orphaned: list[str] = []
@@ -261,31 +294,73 @@ def _validate_part_structure[ValueT](groups: dict[str, dict[_InputPart, ValueT]]
             "its .lora_A.weight and .lora_B.weight."
         )
 
-    for name, parts in groups.items():
-        if "value" in parts and len(parts) > 1:
-            raise ValueError(f"Adapter target {name!r} cannot contain both a parameter delta and a value.")
+
+def _group_target_inputs(
+    state_dict: Mapping[str, StateDictValue],
+) -> dict[str, dict[_InputPart, StateDictValue]]:
+    groups: dict[str, dict[_InputPart, StateDictValue]] = {}
+    order_a: list[str] = []
+    order_dense: list[str] = []
+    for key, value in state_dict.items():
+        if not isinstance(key, str):
+            raise TypeError(f"Adapter input keys must be strings; got {type(key).__name__}.")
+        name, part = _target_and_part(key)
+        groups.setdefault(name, {})[part] = value
+        if part == "a":
+            order_a.append(name)
+        elif part == "dense":
+            order_dense.append(name)
+
+    _validate_part_pairing(groups)
+    return {name: groups[name] for name in (*order_a, *order_dense)}
 
 
-def _validate_alpha_source(base: str, alpha: object) -> _PlainSource:
+def _validate_plain_source(
+    label: str,
+    source: object,
+    *,
+    dtype: torch.dtype | None,
+) -> HostSource:
+    if isinstance(source, FileBackedTensor):
+        if not source.dtype.is_floating_point:
+            raise ValueError(f"{label} must be floating-point; got {source.dtype}.")
+        if dtype is not None and source.dtype is not dtype:
+            raise ValueError(
+                f"Cannot cast FileBackedTensor {label} from {source.dtype} to {dtype} "
+                "without reading file data."
+            )
+        return source
+    if isinstance(source, torch.Tensor):
+        if source.requires_grad:
+            raise ValueError(f"{label} must be frozen (requires_grad=False).")
+        rep = param_representation(source)
+        if type(rep) is not torch.Tensor:
+            raise ValueError(f"{label} must be a plain torch.Tensor; got {type(rep).__name__}.")
+        if rep.is_meta:
+            raise ValueError(f"{label} must own physical values, not meta storage.")
+        if rep.layout is not torch.strided:
+            raise ValueError(f"{label} must have strided layout; got {rep.layout}.")
+        if not rep.is_floating_point():
+            raise ValueError(f"{label} must be floating-point; got {rep.dtype}.")
+        return rep
+    raise TypeError(
+        f"{label} must be a plain torch.Tensor or FileBackedTensor; got {type(source).__name__}."
+    )
+
+
+def _validate_alpha_source(base: str, alpha: object) -> HostSource:
     if isinstance(alpha, FileBackedTensor):
         if math.prod(alpha.shape) != 1:
-            raise ValueError(
-                f"LoRA alpha for {base!r} must be a scalar; got shape {alpha.shape}."
-            )
+            raise ValueError(f"LoRA alpha for {base!r} must be a scalar; got shape {alpha.shape}.")
         if alpha.nbytes > 16:
-            raise ValueError(
-                f"LoRA alpha for {base!r} exceeds 16 bytes ({alpha.nbytes} bytes)."
-            )
+            raise ValueError(f"LoRA alpha for {base!r} exceeds 16 bytes ({alpha.nbytes} bytes).")
         if alpha.dtype.is_complex or alpha.dtype is torch.bool:
-            raise ValueError(
-                f"LoRA alpha for {base!r} must be a real scalar; got {alpha.dtype}."
-            )
+            raise ValueError(f"LoRA alpha for {base!r} must be a real scalar; got {alpha.dtype}.")
         return alpha
     if isinstance(alpha, torch.Tensor):
         if type(param_representation(alpha)) is not torch.Tensor:
             raise ValueError(
-                f"LoRA alpha for {base!r} must be a plain torch.Tensor; "
-                f"got {type(alpha).__name__}."
+                f"LoRA alpha for {base!r} must be a plain torch.Tensor; got {type(alpha).__name__}."
             )
         if alpha.requires_grad:
             raise ValueError(f"LoRA alpha for {base!r} must be frozen (requires_grad=False).")
@@ -298,9 +373,7 @@ def _validate_alpha_source(base: str, alpha: object) -> _PlainSource:
                 f"LoRA alpha for {base!r} must be a scalar; got shape {tuple(alpha.shape)}."
             )
         if alpha.is_complex() or alpha.dtype is torch.bool:
-            raise ValueError(
-                f"LoRA alpha for {base!r} must be a real scalar; got {alpha.dtype}."
-            )
+            raise ValueError(f"LoRA alpha for {base!r} must be a real scalar; got {alpha.dtype}.")
         value = float(alpha.item())
         if not math.isfinite(value):
             raise ValueError(f"LoRA scaling must be finite; got {value}.")
@@ -311,52 +384,121 @@ def _validate_alpha_source(base: str, alpha: object) -> _PlainSource:
     )
 
 
-def _validate_target(
+def _validate_quantized_compute_dtype(
     name: str,
-    parts: _TargetInputs,
+    compute: torch.dtype,
     *,
     dtype: torch.dtype | None,
-) -> StateDictValue | _DeltaInputs:
-    """Validate one structurally checked target without reading payloads or ``.alpha``."""
-    if "value" in parts:
-        value = parts["value"]
-        _validate_value_source(value, dtype=dtype)
-        return value
-    a = b = alpha = dense = None
+) -> None:
+    if not compute.is_floating_point:
+        raise ValueError(
+            f"Adapter entry {name!r} must have a floating-point compute dtype; got {compute}."
+        )
+    if dtype is not None and compute is not dtype:
+        raise ValueError(
+            f"Quantized adapter entry {name!r} is encoded for compute dtype {compute}; "
+            f"cannot cast to {dtype}."
+        )
+
+
+def _validate_dense_entry(
+    name: str,
+    source: object,
+    *,
+    dtype: torch.dtype | None,
+) -> StateDictValue:
+    if isinstance(source, FileBackedTensor):
+        return _validate_plain_source(f"Adapter entry {name!r}", source, dtype=dtype)
+    if isinstance(source, QuantizedCheckpointTensor):
+        _validate_quantized_compute_dtype(name, source.dtype, dtype=dtype)
+        return source
+    if isinstance(source, torch.Tensor):
+        if source.requires_grad:
+            raise ValueError(f"Adapter entry {name!r} must be frozen (requires_grad=False).")
+        rep = param_representation(source)
+        if rep.is_meta:
+            raise ValueError(f"Adapter entry {name!r} must own physical values, not meta storage.")
+        if type(rep) is torch.Tensor:
+            if rep.layout is not torch.strided:
+                raise ValueError(f"Adapter entry {name!r} must have strided layout; got {rep.layout}.")
+            if not rep.is_floating_point():
+                raise ValueError(f"Adapter entry {name!r} must be floating-point; got {rep.dtype}.")
+            return source
+        if isinstance(rep, QuantizedWeight):
+            _validate_quantized_compute_dtype(name, validate_quantized_active_dtype(rep), dtype=dtype)
+            return source
+        raise ValueError(f"Adapter entry {name!r} has unsupported tensor type {type(rep).__name__}.")
+    raise TypeError(
+        f"Adapter entry {name!r} must be torch.Tensor, FileBackedTensor, or "
+        f"QuantizedCheckpointTensor; got {type(source).__name__}."
+    )
+
+
+def _validate_target(
+    name: str,
+    parts: Mapping[_InputPart, StateDictValue],
+    *,
+    dtype: torch.dtype | None,
+) -> _ValidatedTarget:
+    lora_a = lora_b = alpha = None
+    dense: StateDictValue | None = None
     if "a" in parts:
-        # Pairing was checked by _validate_part_structure.
-        a, b = _validate_factor_pair(parts["a"], parts["b"], dtype=dtype)
+        lora_a = _validate_plain_source("LoRA A", parts["a"], dtype=dtype)
+        lora_b = _validate_plain_source("LoRA B", parts["b"], dtype=dtype)
+        shape_a = tuple(lora_a.shape)
+        shape_b = tuple(lora_b.shape)
+        if len(shape_a) != 2 or len(shape_b) != 2 or shape_a[0] != shape_b[1]:
+            raise ValueError(
+                f"LoRA factor shape mismatch: A.shape={shape_a}, B.shape={shape_b}. "
+                "Expected A=(rank, in_dim), B=(out_dim, rank) with A.shape[0] == B.shape[1]."
+            )
         if "alpha" in parts:
             alpha = _validate_alpha_source(name.removesuffix(".weight"), parts["alpha"])
-            if a.shape[0] == 0:
+            if shape_a[0] == 0:
                 raise ValueError("A rank-0 LoRA factor has no rank for its alpha to scale.")
     if "dense" in parts:
-        dense = _validate_dense_source(parts["dense"], dtype=dtype)
-    return _DeltaInputs(a=a, b=b, dense=dense, alpha=alpha)
+        dense = _validate_dense_entry(name, parts["dense"], dtype=dtype)
+    return _ValidatedTarget(lora_a=lora_a, lora_b=lora_b, alpha=alpha, dense=dense)
 
 
-def _read_alpha_scalar(alpha: _PlainSource) -> float:
-    if isinstance(alpha, FileBackedTensor):
-        return float(alpha.read_cpu(max_bytes=16).item())
-    return float(alpha.item())
+def _capture_plain(source: HostSource, *, dtype: torch.dtype | None) -> HostSource:
+    if isinstance(source, FileBackedTensor):
+        return source
+    tensor = source if dtype is None or source.dtype is dtype else source.to(dtype=dtype)
+    return capture_host_tensor(tensor)
+
+
+def _read_alpha_scalar(alpha: HostSource) -> float:
+    value = float(alpha.read_cpu(max_bytes=16).item()) if isinstance(alpha, FileBackedTensor) else float(alpha.item())
+    if not math.isfinite(value):
+        raise ValueError(f"LoRA scaling must be finite; got {value}.")
+    return value
 
 
 def _capture_target(
-    target: StateDictValue | _DeltaInputs,
+    entry: _ValidatedTarget,
     *,
+    lora_scale: float,
     dtype: torch.dtype | None,
-    scale_parameter_values: bool,
-) -> AdapterTarget:
-    if not isinstance(target, _DeltaInputs):
-        return ParameterValue.from_tensor(
-            target,
-            dtype=dtype,
-            scale_with_strength=scale_parameter_values,
-        )
-    return ParameterDelta.from_tensors(
-        a=target.a,
-        b=target.b,
-        dense=target.dense,
-        dtype=dtype,
-        lora_alpha=None if target.alpha is None else _read_alpha_scalar(target.alpha),
-    )
+) -> _Delta:
+    lora_a: HostSource | None = None
+    lora_b: HostSource | None = None
+    if entry.lora_a is not None and entry.lora_b is not None:
+        lora_a = _capture_plain(entry.lora_a, dtype=dtype)
+        lora_b = _capture_plain(entry.lora_b, dtype=dtype)
+
+    dense: HostWeight | None = None
+    if entry.dense is not None:
+        if isinstance(entry.dense, FileBackedTensor):
+            dense = entry.dense
+        elif isinstance(entry.dense, QuantizedCheckpointTensor):
+            dense = capture_host_value(entry.dense)
+        else:
+            rep = param_representation(entry.dense)
+            dense = (
+                _capture_plain(rep, dtype=dtype)
+                if type(rep) is torch.Tensor
+                else capture_host_value(entry.dense)
+            )
+
+    return _Delta(lora_a=lora_a, lora_b=lora_b, lora_scale=lora_scale, dense=dense)

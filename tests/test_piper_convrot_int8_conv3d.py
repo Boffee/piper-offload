@@ -9,13 +9,13 @@ from piper_offload._host_weights import (
     capture_host_param,
     copy_to_gpu,
     make_cpu_param,
+    merge_capabilities,
     storage_sources,
     target_layout,
     tensor_id,
-    validate_dense_merge,
-    validate_lora_merge,
     weight_cache_bytes,
 )
+from piper_offload._merge import MergeOp
 
 CUDA = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 
@@ -98,14 +98,17 @@ class TestConv3dWeight:
     @pytest.mark.parametrize("operation", ["dense", "lora"])
     def test_weight_updates_are_rejected_before_staging(self, operation):
         weight = self._weight()
+        caps = merge_capabilities(weight)
+        assert not caps.add
+        assert not caps.addmm
 
-        def validate():
-            if operation == "dense":
-                return validate_dense_merge(weight)
-            return validate_lora_merge(weight)
+        if operation == "dense":
+            op = MergeOp(denses=[(torch.zeros(weight.shape, dtype=torch.float16), 1.0)])
+        else:
+            op = MergeOp(loras=[(torch.zeros(1, 3, dtype=torch.float16), torch.zeros(3, 1, dtype=torch.float16), 1.0)])
 
         with pytest.raises(ValueError, match="does not support in-place"):
-            validate()
+            op.validate(weight)
 
     def test_offload_rejects_unrepresented_matrix_transpose(self):
         weight = _convrot_cls().from_hp(torch.ones(8, 64), group_size=64).t()

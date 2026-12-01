@@ -87,9 +87,8 @@ Keep latency and throughput measurements in [benchmarks](../benchmarks).
 | KV chunk pool | VRAM-only descending fixed-drawer KV-chunk manager (`produce`/`read`/`discard`) and `EMPTY`-only frontier reclaim | [kv_chunk_pool.py](../src/piper_offload/kv_chunk_pool.py) |
 | Shared slab pool helpers | Internal CUDA `StreamLease` / `_WaveReleaseTracker` lifecycle helpers shared by Layer 2 pools | [_slab_pool_common.py](../src/piper_offload/_slab_pool_common.py) |
 | Shared Layer 1 substrate | Multi-reader/writer `StreamLease`, shared `DeviceTransferContext`, `VramBudget` coordinator, and single-`uint8` `Uint8DualArena` (`SlotSchema`, `LowSlotLayout`/`HighSlotLayout`, peer frontier reclaimers) + `TypedSidePool` | [stream_lease.py](../src/piper_offload/stream_lease.py), [device_transfer.py](../src/piper_offload/device_transfer.py), [vram_budget.py](../src/piper_offload/vram_budget.py), [dual_arena.py](../src/piper_offload/dual_arena.py) |
-| Host weights | Capture, account for, transfer, and merge `torch.Tensor`, `FileBackedTensor`, and `QuantizedCheckpointTensor` host weights | [_host_weights.py](../src/piper_offload/_host_weights.py) |
-| Model adapters | Immutable LoRA, delta, and value resources merged during weight loading and permanent merge | [adapter.py](../src/piper_offload/adapter.py), [merge.py](../src/piper_offload/merge.py) |
-| Parameter updates | Select merge targets and sources, validate them, and plan arithmetic for activation and permanent merge | [_parameter_update.py](../src/piper_offload/_parameter_update.py), [lora.py](../src/piper_offload/lora.py) |
+| Host weights | Capture, account for, transfer, and merge `torch.Tensor`, `FileBackedTensor`, `QuantizedCheckpointTensor`, and virtual `ZeroWeight` host weights | [_host_weights.py](../src/piper_offload/_host_weights.py) |
+| Model adapters & merge | Immutable LoRA/dense/quantized adapter resources, per-path strength resolution, activation preflight, and in-place CUDA `MergeOp` execution | [adapter.py](../src/piper_offload/adapter.py), [_merge.py](../src/piper_offload/_merge.py) |
 | Pin manager | Transfer leases over `torch.Tensor` and `FileBackedTensor` sources, Tier 2a/2b file-slab cache, Direct I/O checkpoint fill, sticky bounce streaming, buffered fallback, and budget accounting | [pin_manager.py](../src/piper_offload/pin_manager.py), [_pin_stores.py](../src/piper_offload/_pin_stores.py) |
 | Transfer priority | Background host-to-device copies wait while foreground transfers move data | [_transfer_priority.py](../src/piper_offload/_transfer_priority.py) |
 | Host arena & direct I/O | Page-aligned direct file reader with 32-idle-handle `FileRef` LRU, OS host region ownership, `PinnedHostBuffer` direct host registration, Tier 2a/2b slab arena, and pinned bounce ring staging | [_direct_io.py](../src/piper_offload/_direct_io.py), [_host_region.py](../src/piper_offload/_host_region.py), [_bounce_ring.py](../src/piper_offload/_bounce_ring.py), [host_arena.py](../src/piper_offload/host_arena.py) |
@@ -111,9 +110,8 @@ retains captured host state.
 An `Adapter` is an immutable model-update resource. Host parameters are stored
 directly as plain `torch.Tensor`, `FileBackedTensor`, or
 `QuantizedCheckpointTensor` values, with closed-dispatch movement and format
-arithmetic in [_host_weights.py](../src/piper_offload/_host_weights.py).
-Activation load plans and permanent merge share parameter-update planning. Each
-path owns its allocations, leases, and installation of results.
+arithmetic in [_host_weights.py](../src/piper_offload/_host_weights.py) and
+activation-time planning/execution in [_merge.py](../src/piper_offload/_merge.py).
 
 The offloader cleans up partial activation. If construction fails past preflight
 checks, discard the partially modified model. See

@@ -10,8 +10,6 @@ from piper_offload import (
     Adapter,
     ModelOffloader,
     QuantizedCheckpointTensor,
-    ScaledLoRAFactor,
-    merge_adapter,
 )
 from piper_offload._host_weights import (
     alloc_gpu_target,
@@ -19,15 +17,14 @@ from piper_offload._host_weights import (
     compute_dtype,
     copy_to_gpu,
     make_cpu_param,
+    merge_capabilities,
     merge_dense_,
     merge_lora_,
     target_layout,
     tensor_id,
-    validate_dense_merge,
-    validate_lora_merge,
     weight_cache_bytes,
 )
-from piper_offload._parameter_update import ParameterUpdate
+from piper_offload._merge import MergeOp, plan_activation_overrides
 from tests.conftest import activated_model
 
 _param_target_layout = target_layout
@@ -160,16 +157,16 @@ class TestPiperNvfp4Adapter:
         param = nn.Parameter(piper_w, requires_grad=False)
         a = torch.randn(rank, cols, dtype=piper_w.dtype)
         b = torch.randn(rows, rank, dtype=piper_w.dtype)
-        transform = ParameterUpdate(
-            lora_factors=[ScaledLoRAFactor.from_tensors(a, b, 0.25)],
-            source_scale=beta,
+        transform = MergeOp(
+            loras=[(a, b, 0.25)],
+            beta=beta,
         )
         expected = piper_w.clone()
         expected.addmm_(b.to(device), a.to(device), alpha=0.25, beta=beta)
         qdata_ptr = piper_w.qdata.data_ptr()
         scale_ptr = piper_w.scale.data_ptr()
 
-        transform.validate_parameter(param)
+        transform.validate(piper_w)
         transform.apply_parameter(param)
 
         assert param.data.qdata.data_ptr() == qdata_ptr
@@ -182,12 +179,10 @@ class TestPiperNvfp4Adapter:
     def test_parameter_delta_uses_kernel_add_in_place(self, with_lora: bool) -> None:
         rows, cols, rank = 16, 64, 4
         piper_w, _dense = _make_piper_nvfp4(rows=rows, cols=cols)
-        model = nn.Module()
-        model.lin = nn.Linear(cols, rows, bias=False, dtype=piper_w.dtype)
-        model.lin.weight = nn.Parameter(piper_w, requires_grad=False)
+        param = nn.Parameter(piper_w, requires_grad=False)
         dense = torch.randn(rows, cols)
         strength = -0.25
-        state_dict = {"lin.delta.weight": dense}
+        state_dict: dict[str, torch.Tensor] = {"lin.weight": dense}
         expected_update = torch.zeros(rows, cols, dtype=piper_w.dtype)
         expected_update.add_(dense.to(piper_w.dtype), alpha=strength)
         if with_lora:
@@ -202,13 +197,16 @@ class TestPiperNvfp4Adapter:
         qdata_ptr = piper_w.qdata.data_ptr()
         scale_ptr = piper_w.scale.data_ptr()
         adapter = Adapter.from_state_dict(state_dict)
+        host = capture_host_param(param, repoint_plain=False)
+        overrides = plan_activation_overrides([(adapter, strength)], {"lin.weight": host}, stochastic_rounding=False)
+        ovr = overrides["lin.weight"]
+        assert ovr.update is not None
+        ovr.update.apply_parameter(param)
 
-        assert merge_adapter(model, [(adapter, strength)], stochastic_rounding=False) == 1
-
-        assert model.lin.weight.data.qdata.data_ptr() == qdata_ptr
-        assert model.lin.weight.data.scale.data_ptr() == scale_ptr
-        assert torch.equal(model.lin.weight.data.qdata, expected.qdata)
-        assert torch.equal(model.lin.weight.data.scale.view(torch.uint8), expected.scale.view(torch.uint8))
+        assert param.data.qdata.data_ptr() == qdata_ptr
+        assert param.data.scale.data_ptr() == scale_ptr
+        assert torch.equal(param.data.qdata, expected.qdata)
+        assert torch.equal(param.data.scale.view(torch.uint8), expected.scale.view(torch.uint8))
 
     def test_merge_forwards_coefficients_and_rounding_seed(
         self,
@@ -263,27 +261,22 @@ class TestPiperNvfp4Adapter:
             per_tensor_scale=torch.tensor([0.2, 0.4], dtype=torch.float32).view(2, 1, 1),
             is_swizzled_scales=True,
         )
-        with pytest.raises(ValueError, match="does not support in-place"):
-            validate_lora_merge(w3)
-        with pytest.raises(ValueError, match="does not support in-place"):
-            validate_dense_merge(w3)
+        caps = merge_capabilities(w3)
+        assert not caps.addmm and not caps.add
 
         w2, _ = _make_piper_nvfp4(rows=16, cols=64, is_swizzled_scales=False)
         wt = w2.t()
         assert wt.transposed
         with pytest.raises(NotImplementedError, match="transposed weight"):
-            validate_lora_merge(wt)
-        with pytest.raises(NotImplementedError, match="transposed weight"):
-            validate_dense_merge(wt)
+            merge_capabilities(wt)
 
     def test_preflight_rejects_non_scalar_per_tensor_scale_atomically(self) -> None:
         base: Any = _make_piper_nvfp4(rows=16, cols=64, is_swizzled_scales=False)[0]
         base.per_tensor_scale = torch.tensor([0.2, 0.4], dtype=torch.float32).view(2, 1, 1)
-        model = nn.Module()
-        model.good = nn.Linear(16, 4, bias=False, dtype=torch.bfloat16).requires_grad_(False)
-        model.good.weight.fill_(1.0)
-        model.bad = nn.Linear(64, 16, bias=False, dtype=torch.bfloat16).requires_grad_(False)
-        model.bad.weight = nn.Parameter(base, requires_grad=False)
+        hosts = {
+            "good.weight": torch.ones(4, 16, dtype=torch.bfloat16),
+            "bad.weight": base,
+        }
         lora = Adapter.from_state_dict(
             {
                 "good.lora_A.weight": torch.ones(2, 16, dtype=torch.bfloat16),
@@ -294,14 +287,13 @@ class TestPiperNvfp4Adapter:
         )
         dense = Adapter.from_state_dict(
             {
-                "good.delta.weight": torch.ones(4, 16, dtype=torch.bfloat16),
-                "bad.delta.weight": torch.ones(16, 64, dtype=torch.bfloat16),
+                "good.weight": torch.ones(4, 16, dtype=torch.bfloat16),
+                "bad.weight": torch.ones(16, 64, dtype=torch.bfloat16),
             }
         )
         for adapter in (lora, dense):
             with pytest.raises(ValueError, match="per_tensor_scale"):
-                merge_adapter(model, [(adapter, 1.0)])
-            torch.testing.assert_close(model.good.weight, torch.ones_like(model.good.weight), rtol=0, atol=0)
+                plan_activation_overrides([(adapter, 1.0)], hosts)
 
     def test_flat_scale_update_parity_and_atomic_3d_rejection(self) -> None:
         piper_cls = _piper_cls()
@@ -317,8 +309,8 @@ class TestPiperNvfp4Adapter:
             capture_host_param(nn.Parameter(flat_weight, requires_grad=False), repoint_plain=False),
             QuantizedCheckpointTensor,
         )
-        validate_lora_merge(flat_weight)
-        validate_dense_merge(flat_weight)
+        caps = merge_capabilities(flat_weight)
+        assert caps.addmm and caps.add
         delta = torch.randn(16, 64, dtype=base.dtype) * 0.05
         merge_dense_(base, delta, 1.0)
         merge_dense_(flat_weight, delta, 1.0)
@@ -329,11 +321,10 @@ class TestPiperNvfp4Adapter:
             per_tensor_scale=torch.tensor([0.2, 0.4], dtype=torch.float32).view(2, 1, 1),
             is_swizzled_scales=True,
         )
-        model = nn.Module()
-        model.good = nn.Linear(16, 4, bias=False, dtype=torch.bfloat16).requires_grad_(False)
-        model.good.weight.fill_(1.0)
-        model.bad = nn.Module()
-        model.bad.weight = nn.Parameter(w3, requires_grad=False)
+        hosts = {
+            "good.weight": torch.ones(4, 16, dtype=torch.bfloat16),
+            "bad.weight": capture_host_param(nn.Parameter(w3, requires_grad=False), repoint_plain=False),
+        }
         lora = Adapter.from_state_dict(
             {
                 "good.lora_A.weight": torch.ones(2, 16, dtype=torch.bfloat16),
@@ -344,14 +335,13 @@ class TestPiperNvfp4Adapter:
         )
         dense = Adapter.from_state_dict(
             {
-                "good.delta.weight": torch.ones(4, 16, dtype=torch.bfloat16),
-                "bad.delta.weight": torch.ones(2, 16, 64, dtype=torch.bfloat16),
+                "good.weight": torch.ones(4, 16, dtype=torch.bfloat16),
+                "bad.weight": torch.ones(2, 16, 64, dtype=torch.bfloat16),
             }
         )
         for adapter in (lora, dense):
             with pytest.raises(ValueError, match="does not support"):
-                merge_adapter(model, [(adapter, 1.0)])
-            torch.testing.assert_close(model.good.weight, torch.ones_like(model.good.weight), rtol=0, atol=0)
+                plan_activation_overrides([(adapter, 1.0)], hosts)
 
     def test_from_storage_validates_subclass_identity(self) -> None:
         cr_mod = pytest.importorskip("piper_kernels.weights.convrot.nvfp4")
@@ -379,8 +369,8 @@ class TestPiperNvfp4Adapter:
     def test_advertises_expected_capabilities(self) -> None:
         source, _ = _make_piper_nvfp4()
 
-        validate_lora_merge(source)
-        validate_dense_merge(source)
+        caps = merge_capabilities(source)
+        assert caps.addmm and caps.add and not caps.broadcast
 
     @SM120
     def test_model_offloader_cuda_forward_preserves_piper_nvfp4(self) -> None:

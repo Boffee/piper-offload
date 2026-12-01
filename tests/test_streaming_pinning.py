@@ -9,33 +9,27 @@ from torch import nn
 
 from tests.test_checkpoint import _write as _write_safetensors
 
-import piper_offload.merge as merge_module
 import piper_offload.pin_manager as pin_module
 from piper_offload._direct_io import DirectFileReader
 from piper_offload.host_arena import ArenaAllocation
 from piper_offload import (
-    Adapter,
     BlockCompileConfig,
     LazyStateDict,
     ModelOffloader,
     ModelStore,
     OffloadConfig,
-    ParameterDelta,
-    merge_adapter,
-    ParameterValue,
     PinManager,
     QuantizedCheckpointTensor,
-    ScaledLoRAFactor,
 )
 from piper_offload._host_registration import RuntimeHostRegistration
 from piper_offload._host_weights import (
     capture_host_param,
+    capture_host_value,
     logical_shape,
-    materialize_cpu_param,
     param_representation,
     storage_sources,
 )
-from piper_offload._parameter_update import ParameterUpdate, build_parameter_transform
+from piper_offload._merge import MergeOp
 from piper_offload.host_module import HostModuleStore, ParameterOverride
 from piper_offload.target_lease import CudaTargetLease
 from tests._block_compile_helpers import _BlockModel, _make_offloader
@@ -66,7 +60,6 @@ def pins(monkeypatch: pytest.MonkeyPatch):
     backend = RecordingBackend()
     manager = PinManager(64 * 1024**2, backend=backend)
     monkeypatch.setattr(pin_module, "host_pin_manager", manager)
-    monkeypatch.setattr(merge_module, "host_pin_manager", manager)
     yield manager, backend
     manager.clear()
     assert manager.stats.active_leases == 0
@@ -162,7 +155,6 @@ def test_budget_fallback_keeps_streamed_results_correct(
     backend = RecordingBackend()
     manager = PinManager(budget, max_private_bytes=0, slab_bytes=block_bytes, backend=backend)
     monkeypatch.setattr(pin_module, "host_pin_manager", manager)
-    monkeypatch.setattr(merge_module, "host_pin_manager", manager)
     value = torch.randn(2, 64)
     expected = model(value)
     offloader, shell = _make_file_offloader(tmp_path, model)
@@ -190,7 +182,6 @@ def test_another_component_evicts_only_released_registrations(
     backend = RecordingBackend()
     manager = PinManager(slab, max_private_bytes=0, slab_bytes=slab, backend=backend)
     monkeypatch.setattr(pin_module, "host_pin_manager", manager)
-    monkeypatch.setattr(merge_module, "host_pin_manager", manager)
     first, _ = _make_file_offloader(tmp_path, first_model, name="first.safetensors")
     second, _ = _make_file_offloader(tmp_path, _BlockModel(num_blocks=2, width=64), name="second.safetensors")
     try:
@@ -266,34 +257,12 @@ def test_transfer_sources_include_parameter_transform_backing() -> None:
     module = nn.Linear(8, 4, bias=False)
     module.requires_grad_(False)
     instance = HostModuleStore.from_module(module).bind(module)
-    factor = ScaledLoRAFactor.from_tensors(
-        torch.randn(2, 8),
-        torch.randn(4, 2),
-        0.5,
-    )
-    delta = ParameterDelta.from_tensors(
-        a=torch.randn(2, 8),
-        b=torch.randn(4, 2),
-        dense=torch.randn(4, 8),
-    )
+    a = torch.randn(2, 8)
+    b = torch.randn(4, 2)
+    dense = torch.randn(4, 8)
     cases = (
-        (
-            ParameterUpdate(lora_factors=[factor]),
-            (factor.a, factor.b),
-        ),
-        (
-            build_parameter_transform(
-                [delta.scaled(0.25)],
-                source_scale=1.0,
-                stochastic_rounding=False,
-                target_key="",
-            ),
-            (
-                delta.lora.a,
-                delta.lora.b,
-                delta.dense,
-            ),
-        ),
+        (MergeOp(loras=[(a, b, 0.5)]), (a, b)),
+        (MergeOp(loras=[(a, b, 0.25)], denses=[(dense, 0.25)]), (a, b, dense)),
     )
 
     for transform, expected in cases:
@@ -312,7 +281,7 @@ def test_quantized_replacements_pin_payload_and_metadata_without_conversion(
     manager, backend = pins
     source = _make_quantized(kind)
     expected = _to_dense(source).cpu()
-    mem_backing = ParameterValue.from_tensor(source).backing
+    mem_backing = capture_host_value(source)
     assert isinstance(mem_backing, QuantizedCheckpointTensor)
     raw_tensors = {
         name: slot
@@ -327,7 +296,7 @@ def test_quantized_replacements_pin_payload_and_metadata_without_conversion(
         storage={name: state_dict[name] for name in raw_tensors},
         metadata=dict(mem_backing.metadata),
     )
-    backing = ParameterValue.from_tensor(q_entry).backing
+    backing = capture_host_value(q_entry)
 
     class _Unit(nn.Module):
         def __init__(self) -> None:
@@ -693,89 +662,6 @@ def test_file_tensor_checkpoint_streams_from_owned_copies(compiled, pins, tmp_pa
             torch.compiler.reset()
 
 
-def _sample_lora_adapter(tmp_path: Path) -> Adapter:
-    state = {}
-    for index in range(2):
-        state[f"blocks.{index}.proj.lora_A.weight"] = torch.randn(2, 8)
-        state[f"blocks.{index}.proj.lora_B.weight"] = torch.randn(8, 2)
-    path = tmp_path / "lora.safetensors"
-    _write_safetensors(path, state)
-    state_dict = LazyStateDict.open(path)
-    return Adapter.from_state_dict({name: state_dict[name] for name in state_dict})
-
-
-def _factor_tensors(adapter: Adapter):
-    return [
-        tensor
-        for target in adapter.targets.values()
-        for host in (target.lora.a, target.lora.b)
-        for tensor in storage_sources(host)
-    ]
-
-
-@CUDA
-def test_permanent_merge_on_a_cuda_model_leases_pinned_factors(tmp_path: Path, pins) -> None:
-    manager, backend = pins
-    adapter = _sample_lora_adapter(tmp_path)
-    factors = _factor_tensors(adapter)
-    with manager.acquire(factors):
-        pass
-    assert manager.stats.registrations == len(factors)
-    registered = len(backend.registrations)
-    assert registered > 0
-    model = _BlockModel()
-    expected = {}
-    for name, target in adapter.targets.items():
-        a, b = (materialize_cpu_param(host).data for host in (target.lora.a, target.lora.b))
-        expected[name] = model.get_parameter(name).detach() + 0.5 * (b @ a)
-    model.cuda()
-    assert merge_adapter(model, [(adapter, 0.5)]) == 2
-    assert manager.stats.active_leases == 0
-    assert len(backend.registrations) == registered
-    for name, weight in expected.items():
-        torch.testing.assert_close(model.get_parameter(name).detach().cpu(), weight)
-
-
-@CUDA
-def test_permanent_merge_leases_sources_during_apply(tmp_path: Path, pins, monkeypatch) -> None:
-    from piper_offload import transfer_
-
-    manager, _backend = pins
-    adapter = _sample_lora_adapter(tmp_path)
-    factors = _factor_tensors(adapter)
-    with manager.acquire(factors):
-        pass
-    assert manager.stats.registrations == len(factors)
-    original_validate = ParameterUpdate.validate_parameter
-    original_apply = ParameterUpdate.apply_parameter
-    staged: list[int] = []
-    leases_seen: list[tuple[str, int]] = []
-
-    def tracking_validate(update, param) -> None:
-        leases_seen.append(("validate", manager.stats.active_leases))
-        original_validate(update, param)
-
-    def staging_apply(update, param) -> None:
-        leases_seen.append(("apply", manager.stats.active_leases))
-        original_apply(update, param)
-        for tensor in update.storage_tensors():
-            transfer_(
-                torch.empty(tensor.shape, dtype=tensor.dtype, device="cuda"),
-                tensor,
-                non_blocking=True,
-            )
-            staged.append(id(tensor))
-
-    monkeypatch.setattr(ParameterUpdate, "validate_parameter", tracking_validate)
-    monkeypatch.setattr(ParameterUpdate, "apply_parameter", staging_apply)
-    model = _BlockModel().cuda()
-    assert merge_adapter(model, [(adapter, 0.5)]) == 2
-    assert ("validate", 0) in leases_seen
-    assert any(phase == "apply" and active > 0 for phase, active in leases_seen)
-    assert sorted(staged) == sorted(id(tensor) for tensor in factors)
-    assert manager.stats.active_leases == 0
-
-
 @CUDA
 def test_rotating_file_tensor_models_promotes_between_tier2a_and_tier2b(tmp_path, monkeypatch) -> None:
     """Two streamed checkpoints over a budget that holds one rotate via Tier 2b without re-reading disk."""
@@ -812,7 +698,6 @@ def test_rotating_file_tensor_models_promotes_between_tier2a_and_tier2b(tmp_path
         backend=backend,
     )
     monkeypatch.setattr(pin_module, "host_pin_manager", manager)
-    monkeypatch.setattr(merge_module, "host_pin_manager", manager)
 
     rotation = [
         (store.bind(shell, OffloadConfig(offload_paths=("blocks",))), inputs, expected)

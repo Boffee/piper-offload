@@ -13,8 +13,7 @@
   per-device CUDA VRAM budgets, reusable async transfer streams, global expert
   slab residency, and high-end VRAM KV-chunk slots across models and pools.
 - :class:`ResourceCache` and :class:`ObjectSpec` support other cached resources.
-- :class:`Adapter` holds reusable model updates; :func:`merge_adapter` applies
-  them permanently.
+- :class:`Adapter` holds reusable model updates applied at CUDA activation.
 - :class:`LazyStateDict`, :class:`FileRef`, :class:`FileBackedTensor`,
   :class:`QuantizedCheckpointTensor`, and :data:`host_pin_manager` provide handle-free
   checkpoint backing and host transfer controls.
@@ -30,7 +29,7 @@ maps implementation ownership and extension points.
 
 from ._host_registration import HostRegistrationError
 from ._host_weights import StateDictValue, requires_activation
-from .adapter import Adapter, AdapterTarget
+from .adapter import Adapter, AdapterStrength
 from .block_compile import BlockCompileConfig
 from .checkpoint import (
     CheckpointError,
@@ -46,18 +45,11 @@ from .dual_arena import (
 from .expert_slab_pool import ExpertPoolStats, ExpertSlabPool, ExpertWave
 from .file_tensor import FileBackedTensor, FileRef
 from .kv_chunk_pool import KvBatch, KvChunkPool, KvPoolStats
-from .lora import LoRAFactor, ScaledLoRAFactor
-from .merge import merge_adapter
 from .model_cache import ModelCache
 from .model_offloader import ModelOffloader, ModelRuntimeFailedError, ModelRuntimeInUseError
 from .model_store import EntrySchema, ModelStore
 from .mps_weights import MpsWeights
 from .offload_config import OffloadConfig, auto_offload_paths
-from .parameter_delta import ParameterDelta, ScaledParameterDelta
-from .parameter_value import (
-    ParameterValue,
-    ScaledParameterValue,
-)
 from .pin_manager import PinLease, PinManager, PinStats, host_pin_manager, transfer_
 from .protocols import (
     ResourceBinding,
@@ -91,7 +83,7 @@ from .vram_budget import (
 __all__ = [
     "Adapter",
     "AdapterSpec",
-    "AdapterTarget",
+    "AdapterStrength",
     "ArenaCapacityError",
     "BlockCompileConfig",
     "CacheError",
@@ -115,7 +107,6 @@ __all__ = [
     "KvPoolStats",
     "LRUEvictionPolicy",
     "LazyStateDict",
-    "LoRAFactor",
     "ModelCache",
     "ModelOffloader",
     "ModelRuntimeFailedError",
@@ -126,8 +117,6 @@ __all__ = [
     "MpsWeights",
     "ObjectSpec",
     "OffloadConfig",
-    "ParameterDelta",
-    "ParameterValue",
     "PinLease",
     "PinManager",
     "PinStats",
@@ -141,9 +130,6 @@ __all__ = [
     "ResourceSpec",
     "ResourceStore",
     "ResourceTooLargeError",
-    "ScaledLoRAFactor",
-    "ScaledParameterDelta",
-    "ScaledParameterValue",
     "SlotSchema",
     "StateDictValue",
     "Uint8DualArena",
@@ -153,7 +139,6 @@ __all__ = [
     "auto_offload_paths",
     "derive_seed",
     "host_pin_manager",
-    "merge_adapter",
     "requires_activation",
     "transfer_",
 ]

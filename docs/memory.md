@@ -114,8 +114,7 @@ and reconstruction metadata. Capture alone never registers memory.
 
 Factory-produced tensors must not be mutated afterwards. Models must be frozen
 (`requires_grad=False`) before capture, and captured host bytes are immutable.
-`merge_adapter()` copies a mapped target before modifying it. **Piper never
-writes into a file mapping.**
+**Piper never writes into a file mapping.**
 
 [`LazyStateDict`](../src/piper_offload/checkpoint.py) parses single
 `.safetensors`, sharded `*.safetensors.index.json`, and `.gguf` headers without

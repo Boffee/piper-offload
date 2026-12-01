@@ -25,7 +25,7 @@ from piper_offload import (
     ResourceCache,
     ResourceStore,
 )
-from piper_offload._parameter_update import group_adapter_updates
+from piper_offload._merge import plan_activation_overrides
 from piper_offload.host_module import HostModuleInstance, ParameterOverride
 from tests.conftest import activated_model, offloaded_units, residency_engine, resident_instance
 
@@ -664,8 +664,7 @@ def _plan_lora_merge(
     offloader: ModelOffloader,
     adapter: Adapter,
 ) -> dict[str, ParameterOverride]:
-    updates = group_adapter_updates([(adapter, 1.0)], offloader.param_names)
-    return offloader._build_parameter_overrides(torch.device("cuda"), updates)
+    return plan_activation_overrides([(adapter, 1.0)], offloader._partition.host_params())
 
 
 class _UnsupportedTensor(torch.Tensor):
