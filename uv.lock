@@ -1,5 +1,5 @@
 version = 1
-revision = 3
+revision = 5
 requires-python = ">=3.14"
 resolution-markers = [
     "sys_platform == 'linux'",
@@ -384,30 +384,23 @@ wheels = [
     { url = "https://files.pythonhosted.org/packages/f0/00/26317e8e324d340be3799a701bb87748ace97d1fd7d8cf80c27315ecf8bf/piper_kernels-0.9.0rc2-py3-none-any.whl", hash = "sha256:0265907cc9bff8cac35a52d1c362ec46730143afbc51c9d5137ca14a46b7b9b8", size = 853534, upload-time = "2026-11-30T04:15:41.773Z" },
 ]
 
+[package.optional-dependencies]
+triton = [
+    { name = "triton-windows", marker = "sys_platform == 'win32'" },
+]
+
 [[package]]
 name = "piper-offload"
 version = "0.11.0rc2"
 source = { editable = "." }
 dependencies = [
-    { name = "piper-kernels" },
+    { name = "piper-kernels", extra = ["triton"] },
     { name = "torch", version = "2.15.0", source = { registry = "https://pypi.org/simple" }, marker = "sys_platform != 'linux' and sys_platform != 'win32'" },
     { name = "torch", version = "2.15.0+cu132", source = { registry = "https://download.pytorch.org/whl/cu132" }, marker = "sys_platform == 'linux' or sys_platform == 'win32'" },
 ]
 
-[package.optional-dependencies]
-all = [
-    { name = "triton-windows", marker = "sys_platform == 'win32'" },
-]
-gguf = [
-    { name = "triton-windows", marker = "sys_platform == 'win32'" },
-]
-triton = [
-    { name = "triton-windows", marker = "sys_platform == 'win32'" },
-]
-
 [package.dev-dependencies]
 dev = [
-    { name = "piper-offload", extra = ["triton"] },
     { name = "pre-commit" },
     { name = "pyright" },
     { name = "pytest" },
@@ -417,18 +410,13 @@ dev = [
 
 [package.metadata]
 requires-dist = [
-    { name = "piper-kernels", specifier = ">=0.9.0rc2,<0.10" },
-    { name = "piper-offload", extras = ["gguf"], marker = "extra == 'all'" },
-    { name = "piper-offload", extras = ["triton"], marker = "extra == 'gguf'" },
+    { name = "piper-kernels", extras = ["triton"], specifier = ">=0.9.0rc2,<0.10" },
     { name = "torch", marker = "sys_platform != 'linux' and sys_platform != 'win32'", specifier = ">=2.15,<2.16" },
     { name = "torch", marker = "sys_platform == 'linux' or sys_platform == 'win32'", specifier = ">=2.15,<2.16", index = "https://download.pytorch.org/whl/cu132" },
-    { name = "triton-windows", marker = "sys_platform == 'win32' and extra == 'triton'", specifier = ">=3.9,<3.10" },
 ]
-provides-extras = ["gguf", "triton", "all"]
 
 [package.metadata.requires-dev]
 dev = [
-    { name = "piper-offload", extras = ["triton"] },
     { name = "pre-commit", specifier = ">=4.6.1" },
     { name = "pyright", specifier = ">=1.1.411" },
     { name = "pytest", specifier = "~=9.1" },
