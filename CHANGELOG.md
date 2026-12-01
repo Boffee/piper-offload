@@ -5,6 +5,8 @@ All notable changes to Piper Offload are documented here. Versions follow the po
 
 ## [Unreleased]
 
+## [0.11.0rc2] - 2026-12-01
+
 ### Changed
 
 - Breaking: Unified the `CheckpointTensor`, `FileBackedTensor`,
@@ -1263,7 +1265,8 @@ under 0.9.0rc1, 0.9.0rc2, and 0.9.0rc3 below.
 - Python 3.14, PyTorch 2.13, TorchAO 0.18, Apache-2.0 licensing, and the Piper Offload package
   identity.
 
-[Unreleased]: https://github.com/Boffee/piper-offload/compare/v0.11.0rc1...HEAD
+[Unreleased]: https://github.com/Boffee/piper-offload/compare/v0.11.0rc2...HEAD
+[0.11.0rc2]: https://github.com/Boffee/piper-offload/compare/v0.11.0rc1...v0.11.0rc2
 [0.11.0rc1]: https://github.com/Boffee/piper-offload/compare/v0.10.0rc16...v0.11.0rc1
 [0.10.0rc16]: https://github.com/Boffee/piper-offload/compare/v0.10.0rc15...v0.10.0rc16
 [0.10.0rc15]: https://github.com/Boffee/piper-offload/compare/v0.10.0rc14...v0.10.0rc15
