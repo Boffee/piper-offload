@@ -577,7 +577,7 @@ class TestCustomQuantizedWeightSubclass:
 
         state = _capture_quantized(w)
         with pytest.raises(NotImplementedError, match="does not implement contiguous row slicing"):
-            state.slice_rows(0, 8)
+            state.narrow(0, 0, 8)
 
         class MixedNet(nn.Module):
             def __init__(self) -> None:

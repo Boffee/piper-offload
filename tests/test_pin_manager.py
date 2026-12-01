@@ -62,7 +62,7 @@ def _checkpoint(tmp_path: Path, nbytes: int, name: str = "model") -> FileBackedT
 
 
 def _src_cpu(source: HostSource) -> torch.Tensor:
-    return source.read_cpu() if isinstance(source, FileBackedTensor) else source
+    return source.read_cpu(max_bytes=None) if isinstance(source, FileBackedTensor) else source
 
 
 def _transferred(manager: PinManager, tensor: HostSource) -> torch.Tensor:
@@ -312,7 +312,7 @@ def test_aliases_share_whole_allocation_and_reference_counts(
 ) -> None:
     manager = PinManager(4 * PAGE, max_private_bytes=8 * PAGE, slab_bytes=2 * PAGE, backend=backend)
     tensor = _checkpoint(tmp_path, 2 * PAGE)
-    view = FileBackedTensor(tensor.file, tensor.offset, torch.int16, (tensor.nbytes // 2,))
+    view = FileBackedTensor(tensor.file_ref, tensor.offset, torch.int16, (tensor.nbytes // 2,))
     first = manager.acquire([tensor, view, tensor])
     second = manager.acquire([view])
     assert len(backend.register_calls) == 1
@@ -466,7 +466,7 @@ def test_pageable_storage_waits_for_all_active_leases_before_registration(
 ) -> None:
     manager = PinManager(0, max_private_bytes=0, slab_bytes=PAGE, backend=backend)
     tensor = _checkpoint(tmp_path, PAGE, "wait_pageable")
-    alias = FileBackedTensor(tensor.file, tensor.offset, torch.int16, (tensor.nbytes // 2,))
+    alias = FileBackedTensor(tensor.file_ref, tensor.offset, torch.int16, (tensor.nbytes // 2,))
     first = manager.acquire([tensor])
     manager.max_pinned_bytes = PAGE
     second = manager.acquire([alias])
@@ -560,7 +560,7 @@ def test_forget_ignores_uncached_plain_tensors(backend: FakeBackend, tmp_path: P
 def test_forget_waits_for_active_alias_lease(backend: FakeBackend, tmp_path: Path) -> None:
     manager = PinManager(4 * PAGE, max_private_bytes=0, slab_bytes=PAGE, backend=backend)
     tensor = _checkpoint(tmp_path, PAGE, "forget_alias")
-    alias = FileBackedTensor(tensor.file, tensor.offset, torch.int16, (tensor.nbytes // 2,))
+    alias = FileBackedTensor(tensor.file_ref, tensor.offset, torch.int16, (tensor.nbytes // 2,))
     with manager.acquire([tensor]):
         pass
     lease = manager.acquire([alias])
@@ -750,7 +750,7 @@ def test_rejected_range_stays_pageable_without_evicting_or_skipping_other_storag
             assert runtime.last_error == 0
             assert manager.stats.pinned_bytes == 2 * PAGE
             assert manager.stats.registration_failures == 1
-            torch.testing.assert_close(_transferred(manager, rejected), rejected.read_cpu())
+            torch.testing.assert_close(_transferred(manager, rejected), rejected.read_cpu(max_bytes=None))
         count_before = len(attempts)
         with manager.acquire([cached, fresh]) as lease:
             assert lease.registered_bytes == 2 * PAGE
@@ -879,7 +879,7 @@ def test_real_failed_registration_does_not_poison_later_torch_work() -> None:
 def test_real_registration_copy_and_unregistration(tmp_path: Path) -> None:
     manager = PinManager(4 * PAGE, slab_bytes=2 * PAGE)
     tensor = _checkpoint(tmp_path, 2 * PAGE, "real_reg")
-    expected = tensor.read_cpu()
+    expected = tensor.read_cpu(max_bytes=None)
     target = torch.empty(tensor.shape, dtype=tensor.dtype, device="cuda")
     stream = torch.cuda.Stream()
     lease = manager.acquire([tensor])
@@ -1005,7 +1005,7 @@ def test_transfer_lease_holds_its_storage_until_synchronization_succeeds(backend
 
 def test_checkpoint_storage_pins_through_an_owned_copy(backend: FakeBackend, tmp_path) -> None:
     tensor = _checkpoint(tmp_path, 2 * PAGE - 100)
-    expected_full = tensor.read_cpu()
+    expected_full = tensor.read_cpu(max_bytes=None)
     manager = PinManager(4 * PAGE, max_private_bytes=8 * PAGE, slab_bytes=2 * PAGE, backend=backend)
     (anonymous,) = _tensors((0, PAGE))
     with manager.acquire([tensor, anonymous]) as lease:
@@ -1025,7 +1025,7 @@ def test_checkpoint_storage_pins_through_an_owned_copy(backend: FakeBackend, tmp
             bytes_[300] = (expected_full[300].item() + 1) % 256
             expected_i16 = torch.frombuffer(bytearray(bytes_), dtype=torch.uint8).view(torch.int16)
         assert _transferred(manager, tensor)[300] != expected_full[300]
-        as_i16 = FileBackedTensor(tensor.file, tensor.offset, torch.int16, (tensor.nbytes // 2,))
+        as_i16 = FileBackedTensor(tensor.file_ref, tensor.offset, torch.int16, (tensor.nbytes // 2,))
         torch.testing.assert_close(_transferred(manager, as_i16), expected_i16)
         torch.testing.assert_close(_transferred(manager, anonymous), anonymous)
     manager.clear()
@@ -1038,7 +1038,7 @@ def test_checkpoint_storage_pins_through_an_owned_copy(backend: FakeBackend, tmp
 @pytest.mark.parametrize("budget", [0, 2 * PAGE])
 def test_real_rocm_checkpoint_transfer_uses_owned_copy_or_pageable_fallback(tmp_path, budget: int) -> None:
     tensor = _checkpoint(tmp_path, 2 * PAGE - 100)
-    original = tensor.read_cpu()
+    original = tensor.read_cpu(max_bytes=None)
     manager = PinManager(budget)
     destination = torch.empty(tensor.shape, dtype=tensor.dtype, device="cuda")
     stream = torch.cuda.Stream()
@@ -1054,7 +1054,7 @@ def test_real_rocm_checkpoint_transfer_uses_owned_copy_or_pageable_fallback(tmp_
         stream.synchronize()
         manager.clear()
     assert manager.stats.pinned_bytes == 0
-    torch.testing.assert_close(tensor.read_cpu(), original, rtol=0, atol=0)
+    torch.testing.assert_close(tensor.read_cpu(max_bytes=None), original, rtol=0, atol=0)
 
 
 def test_copy_eviction_reuses_pinned_slab_without_unregistration(backend: FakeBackend, tmp_path) -> None:
@@ -1074,7 +1074,7 @@ def test_copy_eviction_reuses_pinned_slab_without_unregistration(backend: FakeBa
         assert backend.unregister_calls == []
         assert len(backend.register_calls) == 1
         assert manager.stats.pinned_bytes == 2 * PAGE
-        torch.testing.assert_close(_transferred(manager, second), second.read_cpu())
+        torch.testing.assert_close(_transferred(manager, second), second.read_cpu(max_bytes=None))
     manager.clear()
     assert backend.unregister_calls == [backend.register_calls[0][0]]
 
@@ -1098,7 +1098,7 @@ def test_sliced_fill_covers_the_copy_through_short_reads(backend: FakeBackend, t
     with manager.acquire([tensor]) as lease:
         assert lease.registered_bytes == 8 * PAGE
         assert manager.stats.pinned_bytes == 8 * PAGE
-        torch.testing.assert_close(_transferred(manager, tensor), tensor.read_cpu())
+        torch.testing.assert_close(_transferred(manager, tensor), tensor.read_cpu(max_bytes=None))
     assert len(reads) > 1
     covered = 0
     for start, end in sorted((off, off + cnt) for off, cnt in reads if cnt > 0):
@@ -1122,7 +1122,7 @@ def test_copies_of_one_acquisition_pack_into_slab_and_batch_read(
         assert backend.register_calls[0][1] == 14 * PAGE
         assert len(direct_reads) == 3
         for tensor in (first, second, third):
-            torch.testing.assert_close(_transferred(manager, tensor), tensor.read_cpu())
+            torch.testing.assert_close(_transferred(manager, tensor), tensor.read_cpu(max_bytes=None))
     manager.clear()
 
 
@@ -1371,8 +1371,8 @@ def test_one_failed_fill_leaves_the_other_copies_registered(
     with warnings, manager.acquire([first, second]) as lease:
         assert (lease.registered_bytes, lease.pageable_bytes) == (2 * PAGE, 2 * PAGE)
         assert manager.stats.pinned_bytes == 2 * PAGE
-        torch.testing.assert_close(_transferred(manager, first), first.read_cpu())
-        torch.testing.assert_close(_transferred(manager, second), second.read_cpu())
+        torch.testing.assert_close(_transferred(manager, first), first.read_cpu(max_bytes=None))
+        torch.testing.assert_close(_transferred(manager, second), second.read_cpu(max_bytes=None))
     assert "injected read failure" in caplog.text
     manager.clear()
 
@@ -1434,7 +1434,7 @@ def test_failed_copy_unregistration_retains_slab_and_detaches(backend: FakeBacke
 
 def test_synchronous_transfer_of_pinned_storage_needs_no_lease(backend: FakeBackend, tmp_path) -> None:
     tensor = _checkpoint(tmp_path, 2 * PAGE)
-    expected = tensor.read_cpu()
+    expected = tensor.read_cpu(max_bytes=None)
     manager = PinManager(4 * PAGE, slab_bytes=2 * PAGE, backend=backend)
     with manager.acquire([tensor]):
         pass
@@ -1451,7 +1451,7 @@ def test_synchronous_transfer_of_pinned_storage_needs_no_lease(backend: FakeBack
 @CUDA
 def test_asynchronous_transfer_of_pinned_storage_requires_a_lease(backend: FakeBackend, tmp_path) -> None:
     tensor = _checkpoint(tmp_path, 2 * PAGE)
-    expected = tensor.read_cpu()
+    expected = tensor.read_cpu(max_bytes=None)
     (anonymous,) = _tensors((0, PAGE))
     anonymous.fill_(11)
     manager = PinManager(4 * PAGE, slab_bytes=2 * PAGE, backend=backend)
@@ -1548,7 +1548,7 @@ def test_tier2a_demotion_to_tier2b_and_in_ram_promotion(
         assert lease2.registered_bytes == 2 * PAGE
         assert manager.stats.pinned_bytes == 2 * PAGE
         assert manager.stats.private_copy_bytes == 2 * PAGE
-        torch.testing.assert_close(_transferred(manager, second), second.read_cpu())
+        torch.testing.assert_close(_transferred(manager, second), second.read_cpu(max_bytes=None))
     assert len(direct_reads) == 2
 
     # Re-acquiring first promotes from Tier 2b in RAM with zero disk reads and no unregistration.
@@ -1559,7 +1559,7 @@ def test_tier2a_demotion_to_tier2b_and_in_ram_promotion(
         assert manager.stats.pinned_bytes == 2 * PAGE
         assert manager.stats.private_copy_bytes == 2 * PAGE
         assert backend.unregister_calls == []
-        torch.testing.assert_close(_transferred(manager, first), first.read_cpu())
+        torch.testing.assert_close(_transferred(manager, first), first.read_cpu(max_bytes=None))
     manager.clear()
     assert (manager.stats.pinned_bytes, manager.stats.private_copy_bytes) == (0, 0)
 
@@ -1609,7 +1609,7 @@ def test_max_pinned_bytes_reduction_demotes_tier2a_and_preserves_active_leases(
         assert lease.registered_bytes == 4 * PAGE
         assert direct_reads == []
         for tensor in (first, second):
-            torch.testing.assert_close(_transferred(manager, tensor), tensor.read_cpu())
+            torch.testing.assert_close(_transferred(manager, tensor), tensor.read_cpu(max_bytes=None))
     manager.clear()
 
 
@@ -1649,11 +1649,11 @@ def test_tier2b_forget_and_lease_retention(backend: FakeBackend, tmp_path) -> No
     assert manager.stats.private_copy_bytes == 2 * PAGE
 
     # Held pageable lease protects Tier 2b copy until lease closes even after forget([first]).
-    alias = FileBackedTensor(first.file, first.offset, torch.int16, (first.nbytes // 2,))
+    alias = FileBackedTensor(first.file_ref, first.offset, torch.int16, (first.nbytes // 2,))
     lease = manager.acquire([alias], pin=False)
     manager.forget([first])
     assert manager.stats.private_copy_bytes == 2 * PAGE
-    assert torch.equal(_transferred(manager, alias), alias.read_cpu())
+    assert torch.equal(_transferred(manager, alias), alias.read_cpu(max_bytes=None))
     del alias
     lease.close()
     assert manager.stats.private_copy_bytes == 0
@@ -1677,8 +1677,8 @@ def test_direct_io_aligns_large_unaligned_and_coalesces_small(
     manager = PinManager(4 * 1024 * 1024, backend=backend)
     with manager.acquire([large, small]) as lease:
         assert lease.registered_bytes == large.nbytes + small.nbytes
-        torch.testing.assert_close(_transferred(manager, large), large.read_cpu())
-        torch.testing.assert_close(_transferred(manager, small), small.read_cpu())
+        torch.testing.assert_close(_transferred(manager, large), large.read_cpu(max_bytes=None))
+        torch.testing.assert_close(_transferred(manager, small), small.read_cpu(max_bytes=None))
     by_len = {length: (pad, aligned) for length, pad, aligned in seen_reqs}
     assert by_len[large.nbytes] == (0, False)
     assert by_len[small.nbytes] == (0, False)
@@ -1689,7 +1689,7 @@ def test_tier2b_cpu_transfer_reads_private_copy_without_registration(
     backend: FakeBackend, tmp_path,
 ) -> None:
     first = _checkpoint(tmp_path, 2 * PAGE, "first")
-    first_expected = first.read_cpu()
+    first_expected = first.read_cpu(max_bytes=None)
     second = _checkpoint(tmp_path, 2 * PAGE, "second")
     manager = PinManager(2 * PAGE, max_private_bytes=4 * PAGE, slab_bytes=2 * PAGE, backend=backend)
     with manager.acquire([first]):
@@ -1710,7 +1710,7 @@ def test_tier2b_cpu_transfer_reads_private_copy_without_registration(
 def test_tier2b_cuda_transfer_streams_via_bounce_ring(backend: FakeBackend, tmp_path) -> None:
     nbytes = 512 * 1024
     first = _checkpoint(tmp_path, nbytes, "first")
-    first_expected = first.read_cpu()
+    first_expected = first.read_cpu(max_bytes=None)
     second = _checkpoint(tmp_path, nbytes, "second")
     manager = PinManager(
         nbytes + 256 * 1024,
@@ -1749,7 +1749,7 @@ def test_tier2b_cuda_transfer_streams_via_bounce_ring(backend: FakeBackend, tmp_
 def test_direct_disk_to_bounce_ring_to_cuda_uses_zero_tier2_ram(backend: FakeBackend, tmp_path) -> None:
     nbytes = 512 * 1024
     ckpt = _checkpoint(tmp_path, nbytes, "direct_stream")
-    expected = ckpt.read_cpu()
+    expected = ckpt.read_cpu(max_bytes=None)
     manager = PinManager(
         2 * 1024 * 1024,
         bounce_slots=8,
@@ -1768,7 +1768,7 @@ def test_direct_disk_to_bounce_ring_to_cuda_uses_zero_tier2_ram(backend: FakeBac
         assert manager.stats.bounce_bytes > 0
 
         # Synchronous unleased FileBackedTensor transfer also works and synchronizes before return.
-        sub = ckpt.slice_dim0(8192, 8192 + 300 * 1024)
+        sub = ckpt.narrow(0, 8192, 300 * 1024)
         sub_dst = torch.empty(sub.shape, dtype=sub.dtype, device="cuda")
         manager.transfer(sub_dst, sub, non_blocking=False)
         torch.testing.assert_close(sub_dst.cpu(), expected[8192 : 8192 + 300 * 1024])
@@ -1780,9 +1780,9 @@ def test_direct_disk_to_bounce_ring_to_cuda_uses_zero_tier2_ram(backend: FakeBac
 def test_bounce_ring_respects_budget_and_overflow_headroom(backend: FakeBackend, tmp_path) -> None:
     nbytes = 512 * 1024
     first = _checkpoint(tmp_path, nbytes, "first")
-    first_expected = first.read_cpu()
+    first_expected = first.read_cpu(max_bytes=None)
     second = _checkpoint(tmp_path, nbytes, "second")
-    second_expected = second.read_cpu()
+    second_expected = second.read_cpu(max_bytes=None)
     manager = PinManager(
         nbytes + 256 * 1024,
         max_private_bytes=nbytes,
@@ -1956,7 +1956,7 @@ def test_concurrent_acquire_demote_promote_transfer_and_clear_stress(
     backend: FakeBackend, tmp_path,
 ) -> None:
     ckpts = [_checkpoint(tmp_path, 2 * PAGE, f"stress{i}") for i in range(5)]
-    expected_ckpts = [c.read_cpu() for c in ckpts]
+    expected_ckpts = [c.read_cpu(max_bytes=None) for c in ckpts]
     anon = _tensors((0, PAGE), (2 * PAGE, PAGE))
     manager = PinManager(4 * PAGE, max_private_bytes=8 * PAGE, slab_bytes=2 * PAGE, backend=backend)
     errors: list[BaseException] = []
@@ -2036,7 +2036,7 @@ def test_interrupted_lease_close_retry_preserves_accounting(
     a = _checkpoint(tmp_path, PAGE, "int_close_a")
     b = _checkpoint(tmp_path, PAGE, "int_close_b")
     c = _checkpoint(tmp_path, PAGE, "int_close_c")
-    a_view = FileBackedTensor(a.file, a.offset, torch.uint8, (PAGE,))
+    a_view = FileBackedTensor(a.file_ref, a.offset, torch.uint8, (PAGE,))
     local_manager = PinManager(2 * PAGE, max_private_bytes=0, slab_bytes=PAGE, backend=backend)
     init_lease = local_manager.acquire([a])
     init_lease.close()
@@ -2083,8 +2083,8 @@ def test_leased_async_transfer_reuses_preresolved_view_without_manager_lock(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     ckpt = _checkpoint(tmp_path, 2 * PAGE, "preresolved")
-    expected_ckpt = ckpt.read_cpu()
-    as_i16 = FileBackedTensor(ckpt.file, ckpt.offset, torch.int16, (ckpt.nbytes // 2,))
+    expected_ckpt = ckpt.read_cpu(max_bytes=None)
+    as_i16 = FileBackedTensor(ckpt.file_ref, ckpt.offset, torch.int16, (ckpt.nbytes // 2,))
     manager = PinManager(4 * PAGE, backend=backend)
     view_calls = 0
     original_view = ArenaAllocation.contiguous_view
@@ -2140,7 +2140,7 @@ def test_leased_async_transfer_reuses_preresolved_view_without_manager_lock(
             manager.transfer(fake_cuda_dst, as_i16, non_blocking=True)  # type: ignore[arg-type]
             assert view_calls == 2
             assert transferred[-1][0] == reg_ptr
-            assert torch.equal(transferred[-1][1], as_i16.read_cpu())
+            assert torch.equal(transferred[-1][1], as_i16.read_cpu(max_bytes=None))
             assert slab_ptr in backend.registered
 
         with pytest.raises(RuntimeError, match="outside a lease"):
@@ -2371,7 +2371,7 @@ def test_open_lease_failure_rolls_back_created_and_promoted_cleanly(
     def concurrent_acquire() -> None:
         with manager.acquire([ckpt]) as lease:
             waiter_result.append(lease.registered_bytes)
-            torch.testing.assert_close(_transferred(manager, ckpt), ckpt.read_cpu())
+            torch.testing.assert_close(_transferred(manager, ckpt), ckpt.read_cpu(max_bytes=None))
         worker_done.set()
 
     def drive_waiter() -> None:
@@ -2686,7 +2686,7 @@ def test_transient_transfer_enforces_lowered_budget_when_external_lease_closes(
     backend: FakeBackend, tmp_path: Path,
 ) -> None:
     src = _checkpoint(tmp_path, 2 * PAGE, "transient_src")
-    expected = src.read_cpu()
+    expected = src.read_cpu(max_bytes=None)
     manager = PinManager(4 * PAGE, max_private_bytes=0, slab_bytes=2 * PAGE, backend=backend)
     ext_lease = manager.acquire([src])
     manager.max_pinned_bytes = 0
@@ -2861,8 +2861,8 @@ def test_eager_tier2b_promotion_streams_multi_tensor_batch_under_tight_private_b
         assert lease.registered_bytes == 4 * PAGE
         assert direct_reads == []
         assert manager.stats.private_copy_bytes == 0
-        torch.testing.assert_close(_transferred(manager, a), a.read_cpu())
-        torch.testing.assert_close(_transferred(manager, b), b.read_cpu())
+        torch.testing.assert_close(_transferred(manager, a), a.read_cpu(max_bytes=None))
+        torch.testing.assert_close(_transferred(manager, b), b.read_cpu(max_bytes=None))
     monkeypatch.undo()
     assert peak_priv <= 4 * PAGE
     assert manager.stats.pinned_bytes <= 4 * PAGE
@@ -2879,7 +2879,7 @@ def test_eager_tier2b_promotion_streams_multi_tensor_batch_under_tight_private_b
         assert lease2.registered_bytes == 2 * PAGE
         assert mgr2.stats.pinned_bytes == 2 * PAGE
         assert mgr2.stats.private_copy_bytes == 0
-        torch.testing.assert_close(_transferred(mgr2, a), a.read_cpu())
+        torch.testing.assert_close(_transferred(mgr2, a), a.read_cpu(max_bytes=None))
     mgr2.clear()
     assert backend.registered == {}
 
@@ -2922,7 +2922,7 @@ def test_sector_larger_than_page_pins_via_tier2a(
     monkeypatch.setattr(manager._reader, "sector_size", lambda _f: 2 * PAGE)
     with manager.acquire([ckpt_8k]) as lease:
         assert lease.registered_bytes == 2 * PAGE
-        torch.testing.assert_close(_transferred(manager, ckpt_8k), ckpt_8k.read_cpu())
+        torch.testing.assert_close(_transferred(manager, ckpt_8k), ckpt_8k.read_cpu(max_bytes=None))
     manager.clear()
     assert backend.registered == {}
 
@@ -3238,7 +3238,7 @@ def _make_file_tensor(
     with path.open("rb") as f:
         ref = FileRef.from_fd(path, f.fileno())
     ft = FileBackedTensor(
-        file=ref,
+        file_ref=ref,
         offset=offset_pad,
         dtype=contig.dtype,
         shape=tuple(contig.shape),
@@ -3326,7 +3326,7 @@ def test_file_tensor_overlapping_slices_and_scalar_bypass_pointer_overlap_checks
     expected = torch.arange(2 * PAGE // 4, dtype=torch.float32).reshape(4, -1)
     expected_scalar = torch.tensor(3.25, dtype=torch.float32)
     ft, _ = _make_file_tensor(tmp_path, expected, "ft_parent", offset_pad=64)
-    sub = ft.slice_dim0(1, 3)
+    sub = ft.narrow(0, 1, 2)
     ft_scalar, _ = _make_file_tensor(tmp_path, expected_scalar, "ft_scalar", offset_pad=16)
 
     manager = PinManager(6 * PAGE, max_private_bytes=0, slab_bytes=2 * PAGE, backend=backend)
@@ -3348,7 +3348,7 @@ def test_file_tensor_shared_range_typed_views_and_forget(
 ) -> None:
     expected_f32 = torch.arange(2 * PAGE // 4, dtype=torch.float32).reshape(8, -1)
     ft_f32, _ = _make_file_tensor(tmp_path, expected_f32, "shared_range", offset_pad=32)
-    ft_u8: FileBackedTensor | None = FileBackedTensor(ft_f32.file, ft_f32.offset, torch.uint8, (ft_f32.nbytes,))
+    ft_u8: FileBackedTensor | None = FileBackedTensor(ft_f32.file_ref, ft_f32.offset, torch.uint8, (ft_f32.nbytes,))
     ft_reshaped: FileBackedTensor | None = ft_f32.reshape((-1,))
     expected_u8 = expected_f32.view(torch.uint8).reshape(-1)
     file_key = (ft_f32.file_ref, ft_f32.offset, ft_f32.nbytes)
@@ -3727,7 +3727,7 @@ def test_file_tensor_paused_sync_transfer_does_not_authorize_unleased_async_cuda
 ) -> None:
     expected = torch.arange(2 * PAGE // 4, dtype=torch.float32)
     ft1, _ = _make_file_tensor(tmp_path, expected, "sync_auth_guard")
-    ft2 = FileBackedTensor(ft1.file, ft1.offset, ft1.dtype, ft1.shape)
+    ft2 = FileBackedTensor(ft1.file_ref, ft1.offset, ft1.dtype, ft1.shape)
 
     manager = PinManager(4 * PAGE, max_private_bytes=0, slab_bytes=2 * PAGE)
     sync_dst = torch.zeros_like(expected)
@@ -3994,7 +3994,7 @@ def test_concurrent_pin_false_waits_on_in_flight_tier2b_to_tier2a_promotion(
 
         assert not errors and len(pageable_results) == 1
         assert pageable_results[0][:2] == (2 * PAGE, 0)
-        torch.testing.assert_close(pageable_results[0][2], first.read_cpu())
+        torch.testing.assert_close(pageable_results[0][2], first.read_cpu(max_bytes=None))
         assert direct_reads == [] and manager.stats.pinned_bytes == manager.stats.private_copy_bytes == 2 * PAGE
         assert manager._file_cache.entries[_file_range_key(first)].tier is Tier.PINNED
         assert manager._file_cache.entries[_file_range_key(second)].tier is Tier.PRIVATE
@@ -4044,7 +4044,7 @@ def test_concurrent_fast_acquire_during_tier2a_demotion_aborts_demote_cleanly(
         assert entry.leases == 1 and entry.pin_leases == 1
         assert manager.stats.pinned_bytes == 2 * PAGE
         assert manager.stats.private_copy_bytes == 0
-        torch.testing.assert_close(_transferred(manager, first), first.read_cpu())
+        torch.testing.assert_close(_transferred(manager, first), first.read_cpu(max_bytes=None))
 
         # Closing the reacquired lease enforces max_pinned_bytes=0 and demotes to Tier 2b cleanly.
         reacquired.pop().close()

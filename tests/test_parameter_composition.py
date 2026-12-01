@@ -801,8 +801,8 @@ def test_file_backed_composition_on_meta_preserves_checkpoint_bytes(tmp_path: Pa
         ):
             torch.testing.assert_close(model.weight.cpu(), source * 0.5 + strength * dense)
         assert model.weight.is_meta
-    torch.testing.assert_close(file_value.read_cpu(), source)
-    torch.testing.assert_close(file_delta.read_cpu(), dense)
+    torch.testing.assert_close(file_value.read_cpu(max_bytes=None), source)
+    torch.testing.assert_close(file_delta.read_cpu(max_bytes=None), dense)
     assert path.read_bytes() == before
 
 

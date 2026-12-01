@@ -110,19 +110,23 @@ handles every `piper_kernels.weights.QuantizedWeight` subclass uniformly via the
   `QuantizedCheckpointTensor(wrapper_type, storage, metadata, logical_shape=None, *, active_type=None)`
   passes `FileBackedTensor` or RAM storage slots into `ModelStore.from_state_dict()` and
   `Adapter.from_state_dict()` without reading or reconstructing quantized tensors
-  until activation or explicit CPU extraction. `QuantizedCheckpointTensor.slice_rows(start, end)`
-  slices contiguous rows in metadata via `QuantizedWeight.row_slice_plan()`, and
-  any `cpu_validated_slots` (such as variable-row trellis `row_widths`) are
-  validated before GPU transcoding or CPU extraction.
+  until activation or explicit CPU extraction (`read_cpu(max_bytes=...)`). Its
+  canonical `.shape` and resolved `.active_type` attributes match runtime metadata,
+  `narrow(0, start, length)` / `split(sizes, dim=0)` slice contiguous rows in
+  metadata via `QuantizedWeight.row_slice_plan()`, and any `cpu_validated_slots`
+  (such as variable-row trellis `row_widths`) are validated before GPU transcoding
+  or CPU extraction.
 
 Use the `CheckpointTensor` protocol in converters that need a weight's logical
-`shape`, `dtype`, and `split(sizes, dim=0)`. For example,
-`q, k, v = weight.split((q_rows, k_rows, v_rows), dim=0)` works with a dense
-PyTorch tensor or either checkpoint descriptor. The sizes must cover all rows.
+`shape`, `dtype`, `ndim`, `numel()`, stored `nbytes`, `narrow(0, start, length)`,
+and `split(sizes, dim=0)`. For example,
+`q, k, v = weight.split((q_rows, k_rows, v_rows), dim=0)` and
+`q = weight.narrow(0, 0, q_rows)` work identically with a dense PyTorch tensor or
+either checkpoint descriptor. For `split()`, sizes must cover all rows.
 For packed weights, the format's row layout determines which boundaries are
 valid. Swizzled NVFP4, for example, requires 128-row alignment at interior cuts.
-A split preserves the packed representation and may read small layout fields
-such as Trellis row widths.
+A narrow or split preserves the packed representation and may read small layout
+fields such as Trellis row widths.
 
 ## Load a GGUF checkpoint
 
@@ -143,16 +147,17 @@ print(weight.shape, weight.nbytes)
 ```
 
 For a quantized weight, `state_dict[name]` returns a `QuantizedCheckpointTensor` backed by
-`piper_kernels.weights.gguf.GgufTensor` whose `shape` (`logical_shape`)
-describes the logical weight, `nbytes` measures its packed checkpoint storage,
-and `storage["packed"]` is the handle-free `FileBackedTensor` of packed bytes.
+`piper_kernels.weights.gguf.GgufTensor` whose `shape` describes the logical
+weight, `nbytes` measures its packed checkpoint storage, and `storage["packed"]`
+is the handle-free `FileBackedTensor` of packed bytes.
 Plain F32, F16, and BF16 entries return `FileBackedTensor` descriptors. Pass entries
 directly to `ModelStore.from_state_dict()` to keep weights handle-free and lazy
-on disk, or call `weight.read_cpu()` / `state_dict.read_tensor(name, max_bytes=...)`
-when you need an explicit CPU `GgufTensor` or tensor. Encoded rows must remain
-intact when splitting or regrouping weights; `QuantizedCheckpointTensor.slice_rows(start, end)`
-slices contiguous rows in metadata without reading disk. See [memory](memory.md)
-for handle-free checkpoint loading and transfer controls.
+on disk, or call `weight.read_cpu(max_bytes=...)` when you need an explicit CPU
+`GgufTensor` or tensor. Encoded rows must remain intact when splitting or
+regrouping weights; `weight.narrow(0, start, length)` and
+`weight.split(sizes, dim=0)` slice contiguous rows in metadata without reading
+disk. See [memory](memory.md) for handle-free checkpoint loading and transfer
+controls.
 
 `GgufTensor` weights require CUDA activation to execute (transcoding into
 `ConvRotInt8Tensor`); `requires_activation(weight)` lets loaders detect this on

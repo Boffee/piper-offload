@@ -2731,5 +2731,5 @@ class TestIntrinsicLoRAScale:
         assert isinstance(b_ft, FileBackedTensor)
         assert a_ft == state_dict["target.lora_A.weight"]
         assert b_ft == state_dict["target.lora_B.weight"]
-        torch.testing.assert_close(a_ft.read_cpu(), raw_a, atol=0, rtol=0)
-        torch.testing.assert_close(b_ft.read_cpu(), raw_b, atol=0, rtol=0)
+        torch.testing.assert_close(a_ft.read_cpu(max_bytes=None), raw_a, atol=0, rtol=0)
+        torch.testing.assert_close(b_ft.read_cpu(max_bytes=None), raw_b, atol=0, rtol=0)

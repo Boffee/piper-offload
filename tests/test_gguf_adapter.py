@@ -96,7 +96,7 @@ class TestGGUFSource:
         assert packed.data_ptr() == rep.packed.data_ptr()
         torch.testing.assert_close(packed, rep.packed)
         assert state.wrapper_type is GgufTensor
-        assert state.resolved_active_type is ConvRotInt8Tensor
+        assert state.active_type is ConvRotInt8Tensor
         assert state.shape == (4, 64)
         assert weight_cache_bytes(state) == packed.nbytes
         assert type(packed) is torch.Tensor
@@ -397,7 +397,7 @@ class TestDirectConversion:
                 active_type=torch.Tensor,
             )
 
-    def test_quantized_entry_slice_rows_convrot_int8(self) -> None:
+    def test_quantized_entry_narrow_convrot_int8(self) -> None:
         w = ConvRotInt8Tensor.from_quantized(
             torch.randint(-127, 127, (32, 64), dtype=torch.int8),
             torch.rand((32, 1), dtype=torch.float32) * 0.05 + 0.01,
@@ -406,9 +406,11 @@ class TestDirectConversion:
         )
         tensors, meta = w.as_storage()
         entry = QuantizedCheckpointTensor(ConvRotInt8Tensor, tensors, dict(meta))
-        sliced = entry.slice_rows(8, 24)
+        sliced = entry.narrow(0, 8, 16)
         assert sliced.shape == (16, 64)
-        loaded = sliced.read_cpu()
+        assert sliced.ndim == 2
+        assert sliced.numel() == 16 * 64
+        loaded = sliced.read_cpu(max_bytes=None)
         assert isinstance(loaded, ConvRotInt8Tensor)
         assert torch.equal(loaded.qdata, w.qdata[8:24])
         assert torch.equal(loaded.scale, w.scale[8:24])
@@ -494,7 +496,7 @@ class TestDirectConversion:
         packed = torch.randint(-64, 64, (16, 32), dtype=torch.int8)
         scale = torch.rand((16, 1), dtype=torch.float32) * 0.05 + 0.01
         entry = QuantizedCheckpointTensor(_DenseTranscodeWeight, {"packed": packed, "scale": scale}, {})
-        assert entry.resolved_active_type is torch.Tensor
+        assert entry.active_type is torch.Tensor
 
         model = nn.Linear(32, 16, bias=False, device="meta").requires_grad_(False)
         offloader = ModelStore.from_state_dict({"weight": entry}).bind(model)

@@ -11,12 +11,12 @@ from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Self, cast
+from typing import Literal, Self, cast
 
 import torch
 
 from ._host_region import _validate_int
-from .checkpoint_tensor import split_ranges
+from .checkpoint_tensor import narrow_range, split_ranges
 
 _MAX_BUFFERED_CHUNK_BYTES = 1 << 29  # 512 MiB per buffered readinto/pread call
 _READ_CPU_CHUNK_BYTES = 4 * 1024 * 1024  # 4 MiB staging chunk for resizable CPU reads
@@ -328,18 +328,20 @@ class FileBackedTensor:
 
     Holds no OS file descriptor, no stride, and no storage offset. The payload
     occupies ``[offset, offset + nbytes)`` with
-    ``nbytes == numel * dtype.itemsize``, and construction rejects ranges that
-    fall outside ``file.size``.
+    ``nbytes == numel() * dtype.itemsize``, and construction rejects ranges that
+    fall outside ``file_ref.size``.
     """
 
-    file: FileRef
+    file_ref: FileRef
     offset: int
     dtype: torch.dtype
     shape: tuple[int, ...]
 
     def __post_init__(self) -> None:
-        if not isinstance(self.file, FileRef):
-            raise TypeError(f"FileBackedTensor.file must be a FileRef, got {type(self.file).__name__}.")
+        if not isinstance(self.file_ref, FileRef):
+            raise TypeError(
+                f"FileBackedTensor.file_ref must be a FileRef, got {type(self.file_ref).__name__}."
+            )
         _validate_int(self.offset, "FileBackedTensor.offset", minimum=0)
         if not isinstance(self.dtype, torch.dtype):
             raise TypeError(f"FileBackedTensor.dtype must be a torch.dtype, got {type(self.dtype).__name__}.")
@@ -348,26 +350,20 @@ class FileBackedTensor:
         for dim in self.shape:
             _validate_int(dim, "FileBackedTensor.shape dimension", minimum=0)
         end = self.offset + self.nbytes
-        if end > self.file.size:
+        if end > self.file_ref.size:
             raise ValueError(
                 f"FileBackedTensor [{self.offset}, {end}) with shape {self.shape} and dtype {self.dtype} "
-                f"exceeds FileRef size {self.file.size} for {self.file.path}."
+                f"exceeds FileRef size {self.file_ref.size} for {self.file_ref.path}."
             )
-
-    @property
-    def file_ref(self) -> FileRef:
-        """The immutable :class:`FileRef` backing this tensor (alias of :attr:`file`)."""
-        return self.file
 
     @property
     def nbytes(self) -> int:
         """Exact byte size of the contiguous tensor payload."""
-        return math.prod(self.shape) * self.dtype.itemsize
+        return self.numel() * self.dtype.itemsize
 
     def _span(self) -> _FileSlice:
-        return _FileSlice(self.file, self.offset, self.nbytes)
+        return _FileSlice(self.file_ref, self.offset, self.nbytes)
 
-    @property
     def numel(self) -> int:
         """Total number of logical elements (``1`` for scalar ``()``, ``0`` for empty tensors)."""
         return math.prod(self.shape)
@@ -394,7 +390,7 @@ class FileBackedTensor:
                 raise ValueError(f"Reshape dimension must be >= -1, got {dim}.")
             dims.append(dim)
 
-        current_numel = self.numel
+        current_numel = self.numel()
         if infer_idx is not None:
             known = math.prod(d for d in dims if d != -1)
             if known == 0 or current_numel % known != 0:
@@ -407,26 +403,21 @@ class FileBackedTensor:
                 f"Cannot reshape FileBackedTensor of {current_numel} elements into shape {tuple(dims)}."
             )
 
-        return FileBackedTensor(self.file, self.offset, self.dtype, tuple(dims))
+        return FileBackedTensor(self.file_ref, self.offset, self.dtype, tuple(dims))
 
-    def split(self, sizes: tuple[int, ...], /, dim: int = 0) -> tuple[FileBackedTensor, ...]:
+    def split(self, sizes: tuple[int, ...], /, dim: Literal[0] = 0) -> tuple[FileBackedTensor, ...]:
         """Partition logical output rows into handle-free descriptors."""
-        return tuple(self.slice_dim0(start, end) for start, end in split_ranges(self.shape, sizes, dim))
+        return tuple(
+            self.narrow(0, start, end - start)
+            for start, end in split_ranges(self.shape, sizes, dim)
+        )
 
-    def slice_dim0(self, start: int, end: int) -> FileBackedTensor:
-        """Return a metadata-only contiguous dim-0 byte sub-slice for ``0 <= start <= end <= shape[0]``."""
-        if self.ndim == 0:
-            raise ValueError("Cannot slice_dim0 on a 0-D scalar FileBackedTensor.")
-        _validate_exact_int(start, "start")
-        _validate_exact_int(end, "end")
-        dim0 = self.shape[0]
-        if start < 0 or end < start or end > dim0:
-            raise ValueError(
-                f"slice_dim0 bounds [{start}, {end}) out of range for dim-0 size {dim0}."
-            )
+    def narrow(self, dim: Literal[0], start: int, length: int) -> FileBackedTensor:
+        """Return a metadata-only contiguous dim-0 byte sub-slice ``[start, start + length)``."""
+        s, e = narrow_range(self.shape, dim, start, length)
         row_bytes = math.prod(self.shape[1:]) * self.dtype.itemsize
-        new_shape = (end - start, *self.shape[1:])
-        return FileBackedTensor(self.file, self.offset + start * row_bytes, self.dtype, new_shape)
+        new_shape = (e - s, *self.shape[1:])
+        return FileBackedTensor(self.file_ref, self.offset + s * row_bytes, self.dtype, new_shape)
 
     def _enforce_max_bytes(self, max_bytes: int | None, *, required: bool) -> None:
         if not required and max_bytes is None:
@@ -449,8 +440,13 @@ class FileBackedTensor:
                 _read_opened_exact(handle, self.offset, mv)
         return bytes(buf)
 
-    def read_cpu(self, *, max_bytes: int | None = None) -> torch.Tensor:
-        """Read exact payload into an owned CPU tensor via open -> verify -> positional read -> close."""
+    def read_cpu(self, *, max_bytes: int | None) -> torch.Tensor:
+        """Read exact payload into an owned CPU tensor via open -> verify -> positional read -> close.
+
+        Requires an explicit ``max_bytes`` bound: pass an integer cap to bound
+        untrusted reads before allocation, or ``max_bytes=None`` for an
+        explicitly unbounded full-tensor read.
+        """
         self._enforce_max_bytes(max_bytes, required=False)
         if self.nbytes == 0:
             with torch.inference_mode(False):

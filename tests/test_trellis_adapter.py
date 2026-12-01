@@ -107,7 +107,7 @@ def _variable_row_entry(
 
 
 def _decode(entry: QuantizedCheckpointTensor) -> ConvRotInt8Tensor:
-    weight = entry.read_cpu()
+    weight = entry.read_cpu(max_bytes=None)
     assert isinstance(weight, ConvRotTrellisTensor)
     tensors, metadata = weight.as_storage()
     cuda_weight = ConvRotTrellisTensor.from_storage(
@@ -123,7 +123,11 @@ class TestTrellisTranscodeSource:
     def test_entry_presents_logical_weight_and_transcoded_target_layout(self) -> None:
         entry = _trellis_entry(0, blocks=2, act_scale=0.05)
         assert entry.shape == (ROWS, 2 * BLOCK_SIZE)
-        assert entry.resolved_active_type is ConvRotInt8Tensor
+        assert entry.ndim == 2
+        assert entry.numel() == ROWS * 2 * BLOCK_SIZE
+        assert entry.active_type is ConvRotInt8Tensor
+        assert not hasattr(entry, "logical_shape")
+        assert not hasattr(entry, "resolved_active_type")
         assert entry.nbytes == ROWS * 2 * 148 + ROWS * 2 + ROWS * 4 + 4
 
         host = capture_host_value(entry)
@@ -142,8 +146,8 @@ class TestTrellisTranscodeSource:
             metadata=meta,
             active_type=ConvRotInt8Tensor,
         )
-        assert direct.resolved_active_type is ConvRotTrellisTensor
-        assert transcoded.resolved_active_type is ConvRotInt8Tensor
+        assert direct.active_type is ConvRotTrellisTensor
+        assert transcoded.active_type is ConvRotInt8Tensor
         assert direct != transcoded
 
         # ModelStore.from_state_dict must not coalesce distinct active_types over identical storage.
@@ -172,13 +176,13 @@ class TestTrellisTranscodeSource:
         assert target_layout(uniform) != target_layout(other_group_size)
         assert target_layout(uniform) != target_layout(with_act_scale)
 
-    def test_slice_rows_uniform_and_variable_row_preserves_active_type_and_act_scale(self) -> None:
+    def test_narrow_uniform_and_variable_row_preserves_active_type_and_act_scale(self) -> None:
         uniform = _trellis_entry(6, blocks=2, num_bytes=148, act_scale=0.2)
-        u_slice = uniform.slice_rows(16, 48)
+        u_slice = uniform.narrow(0, 16, 32)
         assert u_slice.shape == (32, 2 * BLOCK_SIZE)
-        assert u_slice.resolved_active_type is ConvRotInt8Tensor
+        assert u_slice.active_type is ConvRotInt8Tensor
         assert "act_per_tensor_scale" in u_slice.storage
-        u_loaded = u_slice.read_cpu()
+        u_loaded = u_slice.read_cpu(max_bytes=None)
         assert isinstance(u_loaded, ConvRotTrellisTensor)
         assert u_loaded.shape == (32, 2 * BLOCK_SIZE)
         assert u_loaded.act_per_tensor_scale is not None
@@ -187,8 +191,8 @@ class TestTrellisTranscodeSource:
         variable = _variable_row_entry(7, blocks=2, act_scale=0.3)
         _, v_slice, _ = variable.split((16, 32, ROWS - 48))
         assert v_slice.shape == (32, 2 * BLOCK_SIZE)
-        assert v_slice.resolved_active_type is ConvRotInt8Tensor
-        v_loaded = v_slice.read_cpu()
+        assert v_slice.active_type is ConvRotInt8Tensor
+        v_loaded = v_slice.read_cpu(max_bytes=None)
         assert isinstance(v_loaded, ConvRotTrellisTensor)
         assert v_loaded.row_widths is not None
         assert v_loaded.row_widths.shape == (32,)
@@ -219,7 +223,7 @@ class TestTrellisTranscodeSource:
             offloader.activate("cpu")
 
     def test_rejects_activation_merge_for_direct_trellis(self) -> None:
-        weight = _trellis_entry(9).read_cpu()
+        weight = _trellis_entry(9).read_cpu(max_bytes=None)
         model = nn.Sequential(nn.Linear(BLOCK_SIZE, ROWS, bias=False))
         model[0].weight = nn.Parameter(weight, requires_grad=False)
         offloader = ModelOffloader.from_module(model)
@@ -660,7 +664,7 @@ class TestTrellisActivation:
             active_type=ConvRotInt8Tensor,
         )
         assert not requires_activation(file_entry)
-        assert not requires_activation(file_entry.read_cpu())
+        assert not requires_activation(file_entry.read_cpu(max_bytes=None))
         host = capture_host_value(file_entry)
         gpu_target = alloc_gpu_target(host, torch.device("cuda"))
 

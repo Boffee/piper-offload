@@ -29,7 +29,7 @@ from pathlib import Path
 import _process_memory as process_memory
 import torch
 
-from piper_offload import FileBackedTensor, GgufEntry, LazyStateDict, PinManager
+from piper_offload import FileBackedTensor, LazyStateDict, PinManager, QuantizedCheckpointTensor
 from piper_offload._direct_io import DirectReadRequest
 from piper_offload._host_registration import RuntimeHostRegistration
 
@@ -43,7 +43,7 @@ def _chunks(tensors: list[FileBackedTensor]) -> Iterator[FileBackedTensor]:
         nbytes = tensor.nbytes
         for start in range(0, nbytes, CHUNK):
             length = min(CHUNK, nbytes - start)
-            yield FileBackedTensor(tensor.file, tensor.offset + start, torch.uint8, (length,))
+            yield FileBackedTensor(tensor.file_ref, tensor.offset + start, torch.uint8, (length,))
 
 
 class _Timed(RuntimeHostRegistration):
@@ -134,9 +134,13 @@ def _expected_chunk_edges(chunks: list[FileBackedTensor]) -> list[tuple[int, int
         if not chunk.nbytes:
             edges.append(None)
             continue
-        first_byte = int(FileBackedTensor(chunk.file, chunk.offset, torch.uint8, (1,)).read_cpu()[0].item())
+        first_byte = int(
+            FileBackedTensor(chunk.file_ref, chunk.offset, torch.uint8, (1,)).read_cpu(max_bytes=1)[0].item()
+        )
         last_byte = int(
-            FileBackedTensor(chunk.file, chunk.offset + chunk.nbytes - 1, torch.uint8, (1,)).read_cpu()[0].item()
+            FileBackedTensor(chunk.file_ref, chunk.offset + chunk.nbytes - 1, torch.uint8, (1,)).read_cpu(
+                max_bytes=1
+            )[0].item()
         )
         edges.append((first_byte, last_byte))
     return edges
@@ -193,7 +197,10 @@ def _run(path: Path, device: torch.device, private_gib: float) -> dict[str, obje
         if name.startswith(EXCLUDED_PREFIXES):
             continue
         entry = state_dict[name]
-        tensors.append(entry.data if isinstance(entry, GgufEntry) else entry)
+        if isinstance(entry, QuantizedCheckpointTensor):
+            tensors.extend(slot for slot in entry.storage.values() if isinstance(slot, FileBackedTensor))
+        else:
+            tensors.append(entry)
     chunks = list(_chunks(tensors))
     expected_edges = _expected_chunk_edges(chunks)
     process_memory.drop_from_cache(path)

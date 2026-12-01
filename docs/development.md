@@ -76,7 +76,7 @@ Keep latency and throughput measurements in [benchmarks](../benchmarks).
 | Part | Responsibility | Main source |
 |---|---|---|
 | Resource cache | Specs, stores, accounting, resource leases, eviction | [resource_cache.py](../src/piper_offload/resource_cache.py), [resource_specs.py](../src/piper_offload/resource_specs.py) |
-| Handle-free file tensors | Immutable `FileRef` fingerprints, contiguous `FileBackedTensor` descriptors (`file`, `offset`, `dtype`, `shape`), and exact positional buffered reads | [file_tensor.py](../src/piper_offload/file_tensor.py) |
+| Handle-free file tensors | Immutable `FileRef` fingerprints, contiguous `FileBackedTensor` descriptors (`file_ref`, `offset`, `dtype`, `shape`), and exact positional buffered reads | [file_tensor.py](../src/piper_offload/file_tensor.py) |
 | Checkpoint reader and tensors | Open a handle-free `LazyStateDict` from safetensors or GGUF and split logical tensor rows through the `CheckpointTensor` protocol | [checkpoint.py](../src/piper_offload/checkpoint.py), [checkpoint_tensor.py](../src/piper_offload/checkpoint_tensor.py), [quantized_checkpoint_tensor.py](../src/piper_offload/quantized_checkpoint_tensor.py) |
 | Model cache | Lease adapters and a model, then activate the model for a use | [model_cache.py](../src/piper_offload/model_cache.py) |
 | Model store and offload config | Capture flat frozen host backing once (`from_module` or handle-free `from_state_dict`), report `EntrySchema`, and configure/bind offload topologies | [model_store.py](../src/piper_offload/model_store.py), [offload_config.py](../src/piper_offload/offload_config.py) |
