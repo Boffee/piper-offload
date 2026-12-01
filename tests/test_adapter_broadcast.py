@@ -7,24 +7,40 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
-from tests.test_checkpoint import _write as _write_safetensors
-
-import piper_offload._parameter_update as parameter_update_impl
+import piper_offload._merge as merge_impl
 from piper_offload import (
     Adapter,
     BlockCompileConfig,
-    LazyStateDict,
     FileBackedTensor,
+    LazyStateDict,
+    ModelOffloader,
     ModelStore,
     OffloadConfig,
-    ParameterDelta,
-    ParameterValue,
-    merge_adapter,
 )
-from piper_offload._host_weights import merge_dense_ as _orig_merge_dense_
+from piper_offload._host_weights import (
+    capture_host_param,
+    merge_dense_ as _orig_merge_dense_,
+)
+from piper_offload._merge import MergeOp, plan_activation_overrides
 from tests.conftest import activated_model
+from tests.test_checkpoint import _write as _write_safetensors
 
 CUDA = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+
+
+def _apply_via_plan(
+    model: nn.Module,
+    adapters: list[tuple[Adapter, float]],
+) -> None:
+    hosts = {
+        name: capture_host_param(p, repoint_plain=False)
+        for name, p in model.named_parameters(remove_duplicate=False)
+    }
+    overrides = plan_activation_overrides(adapters, hosts)
+    params = dict(model.named_parameters(remove_duplicate=False))
+    for name, ovr in overrides.items():
+        if ovr.update is not None:
+            ovr.update.apply_parameter(params[name])
 
 
 @pytest.mark.parametrize(
@@ -38,7 +54,7 @@ CUDA = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
         ((2, 0, 4), [(1, 4)]),
     ],
 )
-def test_permanent_lora_broadcast(target_shape, product_shapes):
+def test_lora_broadcast_arithmetic(target_shape, product_shapes):
     model = nn.Module()
     model.weight = nn.Parameter(torch.randn(target_shape, dtype=torch.float64), requires_grad=False)
     before = model.weight.detach().clone()
@@ -53,12 +69,26 @@ def test_permanent_lora_broadcast(target_shape, product_shapes):
         b = torch.randn(rows, rank, dtype=torch.float64)
         alpha = rank * 1.5 if index == 0 else None
         strength = 0.375 if index == 0 else -0.5
-        delta = ParameterDelta.from_tensors(a=a, b=b, lora_alpha=alpha)
-        adapters.append((Adapter({"weight": delta}), strength))
+        sd: dict[str, torch.Tensor] = {
+            "lora_A.weight": a,
+            "lora_B.weight": b,
+        }
+        # Module-less parameter uses a wrapper container for .lora_A/.lora_B naming.
+        del sd
+        adapter = Adapter.from_state_dict(
+            {
+                "p.lora_A.weight": a,
+                "p.lora_B.weight": b,
+                **({"p.alpha": torch.tensor(alpha, dtype=torch.float64)} if alpha is not None else {}),
+            }
+        )
+        adapters.append((adapter, strength))
         sources.extend([(a, a.clone()), (b, b.clone())])
         expected += strength * (1.5 if alpha is not None else 1.0) * (b @ a)
 
-    assert merge_adapter(model, adapters) == 1
+    wrapped = nn.Module()
+    wrapped.p = model
+    _apply_via_plan(wrapped, adapters)
     assert model.weight is original
     assert model.weight.data_ptr() == pointer
     torch.testing.assert_close(model.weight, expected)
@@ -78,43 +108,49 @@ def test_permanent_lora_broadcast(target_shape, product_shapes):
         ((2, 0, 4), (1, 4)),
     ],
 )
-def test_permanent_dense_broadcast(target_shape, source_shape):
+def test_dense_broadcast_arithmetic(target_shape, source_shape):
     model = nn.Module()
     model.weight = nn.Parameter(torch.randn(target_shape), requires_grad=False)
     before = model.weight.detach().clone()
     source = torch.randn(source_shape)
-    adapter = Adapter({"weight": ParameterDelta.from_tensors(dense=source)})
+    adapter = Adapter.from_state_dict({"weight": source})
 
-    assert merge_adapter(model, [(adapter, -0.375)]) == 1
+    _apply_via_plan(model, [(adapter, -0.375)])
     torch.testing.assert_close(model.weight, before - 0.375 * source)
 
 
 def test_mixed_broadcast_combines_different_shapes_in_one_compact_update(monkeypatch):
+    inner = nn.Module()
+    inner.weight = nn.Parameter(torch.randn(2, 5, 3, 4, dtype=torch.float64), requires_grad=False)
     model = nn.Module()
-    model.weight = nn.Parameter(torch.randn(2, 5, 3, 4, dtype=torch.float64), requires_grad=False)
-    before = model.weight.detach().clone()
+    model.p = inner
+    before = inner.weight.detach().clone()
     a = torch.randn(2, 4, dtype=torch.float64)
     b = torch.randn(1, 2, dtype=torch.float64)
     column = torch.randn(3, 1, dtype=torch.float64)
     scalar = torch.tensor(0.125, dtype=torch.float64)
-    first = Adapter({"weight": ParameterDelta.from_tensors(a=a, b=b, dense=column, lora_alpha=3.0)})
-    second = Adapter({"weight": ParameterDelta.from_tensors(dense=scalar)})
+    first = Adapter.from_state_dict({
+        "p.lora_A.weight": a,
+        "p.lora_B.weight": b,
+        "p.alpha": torch.tensor(3.0, dtype=torch.float64),
+        "p.weight": column,
+    })
+    second = Adapter.from_state_dict({"p.weight": scalar})
     updates = []
 
     def record_merge(target, update, alpha, *, beta=1.0, rounding_seed=None):
-        if target.data_ptr() == model.weight.data_ptr():
+        if target.data_ptr() == inner.weight.data_ptr():
             updates.append(update.shape)
         _orig_merge_dense_(target, update, alpha, beta=beta, rounding_seed=rounding_seed)
 
-    monkeypatch.setattr(parameter_update_impl, "merge_dense_", record_merge)
-    assert merge_adapter(model, [(first, 0.5), (second, -0.75)]) == 1
+    monkeypatch.setattr(merge_impl, "merge_dense_", record_merge)
+    _apply_via_plan(model, [(first, 0.5), (second, -0.75)])
 
-    # Independent head updates exercise composition without reproducing packing.
     expected = torch.stack([
         head + 0.5 * (1.5 * (b @ a) + column) - 0.75 * scalar
         for head in before.reshape(-1, 3, 4)
     ]).reshape_as(before)
-    torch.testing.assert_close(model.weight, expected)
+    torch.testing.assert_close(inner.weight, expected)
     assert updates == [(3, 4)]  # No update allocation per stacked head.
 
 
@@ -122,16 +158,18 @@ def test_mixed_broadcast_combines_different_shapes_in_one_compact_update(monkeyp
 def test_broadcast_lora_rounds_product_before_addition(dtype):
     a = torch.tensor([[0.75, 0.333]], dtype=dtype)
     b = torch.tensor([[0.667], [1.25]], dtype=dtype)
+    inner = nn.Module()
+    inner.weight = nn.Parameter(torch.full((3, 2, 2), 2.0, dtype=dtype), requires_grad=False)
     model = nn.Module()
-    model.weight = nn.Parameter(torch.full((3, 2, 2), 2.0, dtype=dtype), requires_grad=False)
-    base = model.weight.detach().clone()
-    adapter = Adapter({"weight": ParameterDelta.from_tensors(a=a, b=b)})
+    model.p = inner
+    base = inner.weight.detach().clone()
+    adapter = Adapter.from_state_dict({"p.lora_A.weight": a, "p.lora_B.weight": b})
 
-    merge_adapter(model, [(adapter, -0.5)])
+    _apply_via_plan(model, [(adapter, -0.5)])
 
     rounded_product = (b.float() @ a.float()).to(dtype)
     expected = (base.float() - 0.5 * rounded_product.float()).to(dtype)
-    torch.testing.assert_close(model.weight, expected, rtol=0, atol=0)
+    torch.testing.assert_close(inner.weight, expected, rtol=0, atol=0)
 
 
 @pytest.mark.parametrize(
@@ -143,23 +181,21 @@ def test_broadcast_lora_rounds_product_before_addition(dtype):
 )
 @pytest.mark.parametrize("with_dense", [False, True], ids=["factor-only", "mixed"])
 def test_broadcast_merge_preserves_compute_dtype_under_autocast(device, autocast_dtype, with_dense):
-    model = nn.Module()
     shape = (3, 2, 2)
-    model.weight = nn.Parameter(torch.ones(shape, device=device, dtype=torch.float32), requires_grad=False)
+    param = nn.Parameter(torch.ones(shape, device=device, dtype=torch.float32), requires_grad=False)
     # 300 * 300 overflows FP16 and loses precision in BF16, but is exact in FP32.
-    # A full-shape dense term also exercises the broadcast product in mixed merges.
-    delta = ParameterDelta.from_tensors(
-        a=torch.full((1, 2), 300.0),
-        b=torch.full((2, 1), 300.0),
-        dense=torch.full(shape, 2.0) if with_dense else None,
-    )
+    a = torch.full((1, 2), 300.0)
+    b = torch.full((2, 1), 300.0)
+    denses = ((torch.full(shape, 2.0), 1.0),) if with_dense else ()
+    op = MergeOp(loras=((a, b, 1.0),), denses=denses)
+    op.validate(torch.ones(shape, dtype=torch.float32))
 
     with torch.autocast(device_type=device, dtype=autocast_dtype):
-        merge_adapter(model, [(Adapter({"weight": delta}), 1.0)])
+        op.apply_parameter(param)
         assert torch.is_autocast_enabled(device)
 
-    expected = torch.full_like(model.weight, 90003.0 if with_dense else 90001.0)
-    torch.testing.assert_close(model.weight, expected, rtol=0, atol=0)
+    expected = torch.full_like(param, 90003.0 if with_dense else 90001.0)
+    torch.testing.assert_close(param, expected, rtol=0, atol=0)
 
 
 @pytest.mark.parametrize(
@@ -170,19 +206,18 @@ def test_broadcast_merge_preserves_compute_dtype_under_autocast(device, autocast
         ((3, 4), (1, 3, 4), ValueError, "would expand the target"),
     ],
 )
-def test_dense_shape_rejection_precedes_all_mutation(target_shape, source_shape, error, message):
-    model = nn.Module()
-    model.first = nn.Parameter(torch.zeros(3, 4), requires_grad=False)
-    model.second = nn.Parameter(torch.zeros(target_shape), requires_grad=False)
-    adapter = Adapter({
-        "first": ParameterDelta.from_tensors(dense=torch.ones(())),
-        "second": ParameterDelta.from_tensors(dense=torch.ones(source_shape)),
+def test_dense_shape_rejection_during_preflight(target_shape, source_shape, error, message):
+    hosts = {
+        "first": torch.zeros(3, 4),
+        "second": torch.zeros(target_shape),
+    }
+    adapter = Adapter.from_state_dict({
+        "first": torch.ones(()),
+        "second": torch.ones(source_shape),
     })
 
     with pytest.raises(error, match=message):
-        merge_adapter(model, [(adapter, 1.0)])
-    assert torch.count_nonzero(model.first) == 0
-    assert torch.count_nonzero(model.second) == 0
+        plan_activation_overrides([(adapter, 1.0)], hosts)
 
 
 @pytest.mark.parametrize(
@@ -194,23 +229,27 @@ def test_dense_shape_rejection_precedes_all_mutation(target_shape, source_shape,
     ],
 )
 def test_lora_cannot_expand_target_or_mismatch_dimensions(target_shape, error, message):
-    model = nn.Module()
-    model.weight = nn.Parameter(torch.zeros(target_shape), requires_grad=False)
-    adapter = Adapter({"weight": ParameterDelta.from_tensors(a=torch.ones(1, 4), b=torch.ones(2, 1))})
+    hosts = {"p.weight": torch.zeros(target_shape)}
+    adapter = Adapter.from_state_dict({
+        "p.lora_A.weight": torch.ones(1, 4),
+        "p.lora_B.weight": torch.ones(2, 1),
+    })
 
     with pytest.raises(error, match=message):
-        merge_adapter(model, [(adapter, 1.0)])
-    assert torch.count_nonzero(model.weight) == 0
+        plan_activation_overrides([(adapter, 1.0)], hosts)
 
 
+@CUDA
 @pytest.mark.parametrize("source_shape", [(3, 4), (1, 3, 4), ()])
-def test_complete_values_remain_exact_shape(source_shape):
+def test_broadcast_dense_delta_materializes_meta_target(source_shape):
     model = nn.Module()
     model.weight = nn.Parameter(torch.empty(2, 3, 4, device="meta"), requires_grad=False)
-    adapter = Adapter({"weight": ParameterValue.from_tensor(torch.ones(source_shape))})
-
-    with pytest.raises(ValueError, match="Parameter value shape mismatch"):
-        merge_adapter(model, [(adapter, 1.0)])
+    offloader = ModelOffloader.from_module(model)
+    source = torch.randn(source_shape)
+    adapter = Adapter.from_state_dict({"weight": source})
+    with activated_model(offloader, "cuda", adapters=[adapter], adapter_strengths=[0.5]):
+        expected = torch.broadcast_to(source.cuda() * 0.5, (2, 3, 4))
+        torch.testing.assert_close(model.weight, expected)
     assert model.weight.is_meta
 
 
@@ -222,25 +261,22 @@ def test_quantized_broadcast_requires_explicit_capability(kind):
         torch.randn(4, 16, dtype=torch.bfloat16),
         group_size=16,
     )
-    before = weight.dequantize()
-    model = nn.Module()
-    model.first = nn.Parameter(torch.zeros(4, 16), requires_grad=False)
-    model.weight = nn.Parameter(weight, requires_grad=False)
-    delta = ParameterDelta.from_tensors(
-        a=torch.ones(1, 16, dtype=torch.bfloat16) if kind != "dense" else None,
-        b=torch.ones(1, 1, dtype=torch.bfloat16) if kind != "dense" else None,
-        dense=(
-            torch.ones(4, 16, dtype=torch.bfloat16)
-            if kind == "mixed"
-            else (torch.ones((), dtype=torch.bfloat16) if kind == "dense" else None)
-        ),
-    )
-    adapter = Adapter({"first": ParameterDelta.from_tensors(dense=torch.ones(())), "weight": delta})
+    hosts = {
+        "first": torch.zeros(4, 16),
+        "p.weight": capture_host_param(nn.Parameter(weight, requires_grad=False), repoint_plain=False),
+    }
+    sd: dict[str, torch.Tensor] = {"first": torch.ones(())}
+    if kind != "dense":
+        sd["p.lora_A.weight"] = torch.ones(1, 16, dtype=torch.bfloat16)
+        sd["p.lora_B.weight"] = torch.ones(1, 1, dtype=torch.bfloat16)
+    if kind == "mixed":
+        sd["p.weight"] = torch.ones(4, 16, dtype=torch.bfloat16)
+    elif kind == "dense":
+        sd["p.weight"] = torch.ones((), dtype=torch.bfloat16)
+    adapter = Adapter.from_state_dict(sd)
 
     with pytest.raises(ValueError, match="does not support broadcast"):
-        merge_adapter(model, [(adapter, 1.0)])
-    assert torch.count_nonzero(model.first) == 0
-    torch.testing.assert_close(weight.dequantize(), before)
+        plan_activation_overrides([(adapter, 1.0)], hosts)
 
 
 class _StackedBlock(nn.Module):
@@ -269,8 +305,9 @@ class _StackedModel(nn.Module):
 def _assert_file_delta_sources(adapter, sources):
     expected_spans = {(ft.file, ft.offset, ft.nbytes) for ft in sources.values()}
     for delta in adapter.targets.values():
-        assert isinstance(delta, ParameterDelta)
-        backings = [] if delta.lora is None else [delta.lora.a, delta.lora.b]
+        backings = []
+        if delta.lora_a is not None and delta.lora_b is not None:
+            backings.extend([delta.lora_a, delta.lora_b])
         if delta.dense is not None:
             backings.append(delta.dense)
         for backing in backings:
@@ -323,8 +360,8 @@ def test_broadcast_activation_restores_file_model_and_sources(
         key: value
         for prefix in dense_prefixes
         for key, value in (
-            (f"{prefix}.delta.weight", entries["weight_delta"]),
-            (f"{prefix}.delta.bias", entries["bias_delta"]),
+            (f"{prefix}.weight", entries["weight_delta"]),
+            (f"{prefix}.bias", entries["bias_delta"]),
         )
     } | {
         "blocks.0.lora_A.weight": entries["second_a"],

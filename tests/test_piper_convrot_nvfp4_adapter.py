@@ -10,8 +10,6 @@ from piper_offload import (
     Adapter,
     ModelOffloader,
     QuantizedCheckpointTensor,
-    ScaledLoRAFactor,
-    merge_adapter,
 )
 from piper_offload._host_weights import (
     alloc_gpu_target,
@@ -19,15 +17,14 @@ from piper_offload._host_weights import (
     compute_dtype,
     copy_to_gpu,
     make_cpu_param,
+    merge_capabilities,
     merge_dense_,
     merge_lora_,
     target_layout,
     tensor_id,
-    validate_dense_merge,
-    validate_lora_merge,
     weight_cache_bytes,
 )
-from piper_offload._parameter_update import ParameterUpdate
+from piper_offload._merge import MergeOp, plan_activation_overrides
 from tests.conftest import activated_model
 
 _param_target_layout = target_layout
@@ -179,16 +176,16 @@ class TestPiperConvRotNVFP4Adapter:
         param = nn.Parameter(convrot, requires_grad=False)
         a = torch.randn(rank, cols, dtype=convrot.dtype)
         b = torch.randn(rows, rank, dtype=convrot.dtype)
-        transform = ParameterUpdate(
-            lora_factors=[ScaledLoRAFactor.from_tensors(a, b, 0.25)],
-            source_scale=beta,
+        transform = MergeOp(
+            loras=[(a, b, 0.25)],
+            beta=beta,
         )
         expected = convrot.clone()
         expected.addmm_(b.to(device), a.to(device), alpha=0.25, beta=beta)
         qdata_ptr = convrot.qdata.data_ptr()
         scale_ptr = convrot.scale.data_ptr()
 
-        transform.validate_parameter(param)
+        transform.validate(convrot)
         transform.apply_parameter(param)
 
         assert param.data.qdata.data_ptr() == qdata_ptr
@@ -208,12 +205,10 @@ class TestPiperConvRotNVFP4Adapter:
     ) -> None:
         rows, cols, rank = 16, 64, 4
         convrot, _dense = _make_convrot_nvfp4(rows=rows, cols=cols)
-        model = nn.Module()
-        model.lin = nn.Linear(cols, rows, bias=False, dtype=convrot.dtype)
-        model.lin.weight = nn.Parameter(convrot, requires_grad=False)
+        param = nn.Parameter(convrot, requires_grad=False)
         dense = torch.randn(rows, cols)
         strength = -0.25
-        state_dict = {"lin.delta.weight": dense}
+        state_dict: dict[str, torch.Tensor] = {"lin.weight": dense}
         expected_update = torch.zeros(rows, cols, dtype=convrot.dtype)
         expected_update.add_(dense.to(convrot.dtype), alpha=strength)
         if with_lora:
@@ -232,24 +227,22 @@ class TestPiperConvRotNVFP4Adapter:
         expected.add_(expected_update)
         qdata_ptr = convrot.qdata.data_ptr()
         scale_ptr = convrot.scale.data_ptr()
-        adapter = Adapter.from_state_dict(
-            state_dict,
+        adapter = Adapter.from_state_dict(state_dict)
+        host = capture_host_param(param, repoint_plain=False)
+        overrides = plan_activation_overrides(
+            [(adapter, strength)],
+            {"lin.weight": host},
+            stochastic_rounding=False,
         )
+        ovr = overrides["lin.weight"]
+        assert ovr.update is not None
+        ovr.update.apply_parameter(param)
 
-        assert (
-            merge_adapter(
-                model,
-                [(adapter, strength)],
-                stochastic_rounding=False,
-            )
-            == 1
-        )
-
-        assert model.lin.weight.data.qdata.data_ptr() == qdata_ptr
-        assert model.lin.weight.data.scale.data_ptr() == scale_ptr
-        assert torch.equal(model.lin.weight.data.qdata, expected.qdata)
+        assert param.data.qdata.data_ptr() == qdata_ptr
+        assert param.data.scale.data_ptr() == scale_ptr
+        assert torch.equal(param.data.qdata, expected.qdata)
         assert torch.equal(
-            model.lin.weight.data.scale.view(torch.uint8),
+            param.data.scale.view(torch.uint8),
             expected.scale.view(torch.uint8),
         )
 
@@ -361,8 +354,8 @@ class TestPiperConvRotNVFP4Adapter:
     def test_advertises_merge_capabilities(self) -> None:
         source, _ = _make_convrot_nvfp4()
 
-        validate_lora_merge(source)
-        validate_dense_merge(source)
+        caps = merge_capabilities(source)
+        assert caps.addmm and caps.add and not caps.broadcast
 
     def test_validates_mutated_rotation_metadata(self) -> None:
         convrot, _dense = _make_convrot_nvfp4()
@@ -384,11 +377,10 @@ class TestPiperConvRotNVFP4Adapter:
             (base.t(), 64, 16, NotImplementedError, "transposed weight"),
             (non_contig, 16, 64, ValueError, "must be contiguous"),
         ):
-            model = nn.Module()
-            model.good = nn.Linear(16, 4, bias=False, dtype=torch.bfloat16).requires_grad_(False)
-            model.good.weight.fill_(1.0)
-            model.bad = nn.Linear(cols, rows, bias=False, dtype=torch.bfloat16).requires_grad_(False)
-            model.bad.weight = nn.Parameter(bad_weight, requires_grad=False)
+            hosts = {
+                "good.weight": torch.ones(4, 16, dtype=torch.bfloat16),
+                "bad.weight": bad_weight,
+            }
             lora = Adapter.from_state_dict(
                 {
                     "good.lora_A.weight": torch.ones(2, 16, dtype=torch.bfloat16),
@@ -399,14 +391,13 @@ class TestPiperConvRotNVFP4Adapter:
             )
             dense = Adapter.from_state_dict(
                 {
-                    "good.delta.weight": torch.ones(4, 16, dtype=torch.bfloat16),
-                    "bad.delta.weight": torch.ones(rows, cols, dtype=torch.bfloat16),
+                    "good.weight": torch.ones(4, 16, dtype=torch.bfloat16),
+                    "bad.weight": torch.ones(rows, cols, dtype=torch.bfloat16),
                 }
             )
             for adapter in (lora, dense):
                 with pytest.raises(exc_type, match=exc_match):
-                    merge_adapter(model, [(adapter, 1.0)])
-                torch.testing.assert_close(model.good.weight, torch.ones_like(model.good.weight), rtol=0, atol=0)
+                    plan_activation_overrides([(adapter, 1.0)], hosts)
 
     @SM120
     def test_model_offloader_cuda_forward_preserves_convrot_nvfp4(self) -> None:

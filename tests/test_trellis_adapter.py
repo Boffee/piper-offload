@@ -9,10 +9,10 @@ from torch import nn
 
 from piper_offload import (
     Adapter,
+    ModelOffloader,
     ModelStore,
     OffloadConfig,
     QuantizedCheckpointTensor,
-    merge_adapter,
 )
 from piper_offload._host_weights import (
     alloc_gpu_target,
@@ -25,8 +25,7 @@ from piper_offload._host_weights import (
     target_layout,
     weight_cache_bytes,
 )
-from piper_offload._parameter_update import ParameterUpdate
-from piper_offload.lora import ScaledLoRAFactor
+from piper_offload._merge import MergeOp
 from tests.conftest import resident_instance
 from tests.test_checkpoint import _write as _write_safetensors
 
@@ -217,10 +216,11 @@ class TestTrellisTranscodeSource:
         with pytest.raises(ValueError, match="requires CUDA activation"):
             offloader.activate("cpu")
 
-    def test_rejects_permanent_merge_for_direct_and_transcoded_trellis(self) -> None:
+    def test_rejects_activation_merge_for_direct_trellis(self) -> None:
         weight = _trellis_entry(9).read_cpu()
         model = nn.Sequential(nn.Linear(BLOCK_SIZE, ROWS, bias=False))
         model[0].weight = nn.Parameter(weight, requires_grad=False)
+        offloader = ModelOffloader.from_module(model)
         adapter = Adapter.from_state_dict(
             {
                 "0.lora_A.weight": torch.randn(4, BLOCK_SIZE),
@@ -228,17 +228,7 @@ class TestTrellisTranscodeSource:
             }
         )
         with pytest.raises(ValueError, match="does not support"):
-            merge_adapter(model, [(adapter, 1.0)])
-
-        # Transcoded entry as a scaled ParameterValue is also rejected for permanent merge.
-        meta_model = nn.Linear(BLOCK_SIZE, ROWS, bias=False, device="meta").requires_grad_(False)
-        scaled_adapter = Adapter.from_state_dict(
-            {"weight": _trellis_entry(9)},
-            scale_parameter_values=True,
-        )
-        with pytest.raises(ValueError, match="Permanent updates to transcoded ConvRotTrellisTensor"):
-            merge_adapter(meta_model, [(scaled_adapter, 0.5)])
-        assert meta_model.weight.is_meta
+            offloader.activate("cuda", adapters=[adapter])
 
     def test_model_store_bind_accepts_differing_rates_and_rejects_target_mismatches(self) -> None:
         base = _trellis_entry(18, num_bytes=148)
@@ -339,8 +329,8 @@ class TestTrellisActivation:
         entry = _trellis_entry(10)
         backing = capture_host_value(entry)
         a, b, strength = torch.randn(4, BLOCK_SIZE), torch.randn(ROWS, 4), 0.25
-        transform = ParameterUpdate(lora_factors=[ScaledLoRAFactor.from_tensors(a, b, strength)])
-        transform.validate_host_param(backing)
+        transform = MergeOp(loras=[(a, b, strength)])
+        transform.validate(backing)
         target = alloc_gpu_target(backing, torch.device("cuda"))
         active = target.param
         copy_to_gpu(backing, target)

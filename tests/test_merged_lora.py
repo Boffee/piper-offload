@@ -8,7 +8,6 @@ Merge preflight runs on CPU. Tests that load merged weights or exercise
 CUDA streaming require a GPU.
 """
 
-import ctypes
 from pathlib import Path
 
 import pytest
@@ -18,44 +17,37 @@ from torch import nn
 
 from tests.test_checkpoint import _write as _write_safetensors
 
-import piper_offload._parameter_update as parameter_update_impl
-import piper_offload.merge as merge_impl
+import piper_offload._merge as merge_impl
 
 from piper_offload import (
-    BlockCompileConfig,
     Adapter,
-    LazyStateDict,
+    AdapterSpec,
+    BlockCompileConfig,
     FileBackedTensor,
-    AdapterTarget,
-    LoRAFactor,
+    LazyStateDict,
     ModelCache,
-    ResourceCache,
     ModelOffloader,
     ModelSpec,
     OffloadConfig,
-    ParameterDelta,
-    ParameterValue,
+    ResourceCache,
     ResourceNotRegisteredError,
-    AdapterSpec,
-    ScaledLoRAFactor,
-    ScaledParameterValue,
     derive_seed,
-    merge_adapter,
 )
 from piper_offload._host_weights import (
     make_cpu_param,
-    validate_dense_merge,
-    validate_lora_merge,
+    merge_capabilities,
 )
-from piper_offload._parameter_update import (
-    ParameterUpdate,
-    build_parameter_transform,
-    group_adapter_updates,
-    plan_parameter_update,
+from piper_offload._merge import (
+    MergeOp,
+    _stage_loras,
+    plan_activation_overrides,
 )
-from piper_offload.adapter import resolve_adapter_strengths
-from piper_offload.lora import _stage_single_or_packed_update
-from piper_offload.host_module import ParameterOverride, HostModuleInstance
+from piper_offload.adapter import (
+    _Delta,
+    normalize_adapter_strength,
+    resolve_adapter_strengths,
+)
+from piper_offload.host_module import HostModuleInstance, ParameterOverride
 from piper_offload.protocols import (
     ResourceBinding,
     ResourceStore,
@@ -76,18 +68,13 @@ CUDA = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 # ---------------------------------------------------------------------------
 
 
-def _require_factor(target: AdapterTarget) -> LoRAFactor:
-    assert isinstance(target, ParameterDelta)
-    assert target.lora is not None
-    return target.lora
-
-
 def _factor_tensors(
-    target: AdapterTarget,
+    delta: _Delta,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Materialize a host :class:`LoRAFactor`'s ``(a, b)`` as CPU tensors."""
-    factor = _require_factor(target)
-    return make_cpu_param(factor.a).data, make_cpu_param(factor.b).data
+    """Materialize a host :class:`_Delta`'s ``(a, b)`` as CPU tensors."""
+    assert delta.lora_a is not None
+    assert delta.lora_b is not None
+    return make_cpu_param(delta.lora_a).data, make_cpu_param(delta.lora_b).data
 
 
 def _make_bf16_model(
@@ -268,8 +255,7 @@ def _make_strategy(model: nn.Module) -> ModelOffloader:
 
 def _plan_lora_merge(offloader: ModelOffloader, adapter: Adapter) -> dict[str, ParameterOverride]:
     """Run merge preflight on host weights, before CUDA allocation."""
-    updates = group_adapter_updates([(adapter, 1.0)], offloader.param_names)
-    return offloader._build_parameter_overrides(torch.device("cuda"), updates)
+    return plan_activation_overrides([(adapter, 1.0)], offloader._partition.host_params())
 
 
 # ---------------------------------------------------------------------------
@@ -372,21 +358,21 @@ class TestLoRAConstruction:
     def test_factor_host_params_build_instance_without_repin(self) -> None:
         """Host factors can be consumed without cloning or recapturing."""
         lora = _make_lora(1, 16, rank=4)
-        factor = _require_factor(lora.targets["transformer_blocks.0.attn.weight"])
-        assert isinstance(factor.a, torch.Tensor)
-        assert isinstance(factor.b, torch.Tensor)
+        delta = lora.targets["transformer_blocks.0.attn.weight"]
+        assert isinstance(delta.lora_a, torch.Tensor)
+        assert isinstance(delta.lora_b, torch.Tensor)
 
         holder = nn.Module()
-        holder.register_parameter("a", make_cpu_param(factor.a))
-        holder.register_parameter("b", make_cpu_param(factor.b))
+        holder.register_parameter("a", make_cpu_param(delta.lora_a))
+        holder.register_parameter("b", make_cpu_param(delta.lora_b))
         instance = HostModuleInstance(
             module=holder,
-            params={"a": factor.a, "b": factor.b},
+            params={"a": delta.lora_a, "b": delta.lora_b},
             buffers={},
         )
         # Consumers retain the exact host objects.
-        assert instance.params["a"] is factor.a
-        assert instance.params["b"] is factor.b
+        assert instance.params["a"] is delta.lora_a
+        assert instance.params["b"] is delta.lora_b
 
     def test_keys_used_verbatim(self) -> None:
         # Keys are used as-is — no built-in remapping. A prefixed key stays
@@ -408,21 +394,17 @@ class TestLoRAConstruction:
         for factor in kept.targets.values():
             assert all(tensor.dtype == torch.float32 for tensor in _factor_tensors(factor))
 
-    @pytest.mark.parametrize("target_key", ["", 1])
-    def test_direct_constructor_rejects_invalid_target_names(
-        self,
-        target_key: object,
-    ) -> None:
-        value = ParameterValue.from_tensor(torch.randn(2, 2))
+    def test_rejects_empty_and_non_string_keys(self) -> None:
+        with pytest.raises(ValueError, match="target names must be non-empty"):
+            Adapter.from_state_dict({"": torch.randn(2, 2)})
+        with pytest.raises(TypeError, match="keys must be strings"):
+            Adapter.from_state_dict({1: torch.randn(2, 2)})  # type: ignore[dict-item]
 
-        with pytest.raises(ValueError, match="non-empty strings"):
-            Adapter({target_key: value})  # type: ignore[dict-item]
+    def test_rejects_invalid_entry_type(self) -> None:
+        with pytest.raises(TypeError, match="must be torch.Tensor, FileBackedTensor"):
+            Adapter.from_state_dict({"target.weight": object()})  # type: ignore[dict-item]
 
-    def test_direct_constructor_rejects_invalid_target_type(self) -> None:
-        with pytest.raises(ValueError, match="ParameterDelta or ParameterValue"):
-            Adapter({"target.weight": object()})  # type: ignore[dict-item]
-
-    def test_parameter_delta_resource_coalesces_lora_and_dense_weight(self) -> None:
+    def test_adapter_coalesces_lora_and_bare_dense_weight(self) -> None:
         a = torch.randn(2, 4)
         b = torch.randn(3, 2)
         dense = torch.randn(3, 4)
@@ -431,69 +413,76 @@ class TestLoRAConstruction:
             {
                 "target.lora_A.weight": a,
                 "target.lora_B.weight": b,
-                "target.delta.weight": dense,
+                "target.weight": dense,
             },
         )
 
         assert tuple(adapter.targets) == ("target.weight",)
         delta = adapter.targets["target.weight"]
-        assert isinstance(delta, ParameterDelta)
-        assert delta.lora is not None
+        assert isinstance(delta, _Delta)
+        assert delta.lora_a is not None
+        assert delta.lora_b is not None
         assert delta.dense is not None
-        for backing, source in ((delta.lora.a, a), (delta.lora.b, b), (delta.dense, dense)):
+        for backing, source in ((delta.lora_a, a), (delta.lora_b, b), (delta.dense, dense)):
             captured = make_cpu_param(backing)
             assert captured.data_ptr() == source.data_ptr()
             torch.testing.assert_close(captured, source)
         assert delta.cache_bytes == a.nbytes + b.nbytes + dense.nbytes
 
-    def test_parameter_delta_uses_final_component_as_exact_parameter_leaf(self) -> None:
+    def test_bare_keys_target_exact_parameter_names(self) -> None:
         weight = torch.randn(3, 4)
         bias = torch.randn(3)
+        custom = torch.randn(2)
 
         adapter = Adapter.from_state_dict(
             {
-                "target.delta.weight": weight,
-                "target.delta.bias": bias,
+                "target.weight": weight,
+                "target.bias": bias,
+                "target.delta.scale": custom,
             }
         )
 
-        assert tuple(adapter.targets) == ("target.weight", "target.bias")
-        assert all(isinstance(target, ParameterDelta) for target in adapter.targets.values())
+        assert tuple(adapter.targets) == ("target.weight", "target.bias", "target.delta.scale")
+        assert all(isinstance(target, _Delta) and target.dense is not None for target in adapter.targets.values())
+        assert adapter.cache_bytes == weight.nbytes + bias.nbytes + custom.nbytes
+        with pytest.raises(TypeError):
+            adapter.targets["other"] = next(iter(adapter.targets.values()))  # type: ignore[index]
 
-    @pytest.mark.parametrize("key", [".delta.weight", ".delta.bias"])
-    def test_rejects_empty_delta_target_name(self, key: str) -> None:
-        with pytest.raises(ValueError, match="target names must be non-empty"):
-            Adapter.from_state_dict({key: torch.randn(2)})
+    def test_validation_fails_before_any_capture(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        import piper_offload.adapter as adapter_mod
 
-    def test_noncanonical_delta_leaf_remains_an_exact_parameter_value(self) -> None:
-        source = torch.randn(2)
+        def unexpected_capture(*_args: object, **_kwargs: object) -> object:
+            pytest.fail("captured a tensor before validating all targets")
 
-        adapter = Adapter.from_state_dict({"target.delta.scale": source})
-
-        assert tuple(adapter.targets) == ("target.delta.scale",)
-        assert isinstance(adapter.targets["target.delta.scale"], ParameterValue)
-
-    @pytest.mark.parametrize("updates", [("target.delta.weight",), ("target.lora_B.weight", "target.lora_A.weight")])
-    @pytest.mark.parametrize("value_first", [False, True])
-    def test_parameter_delta_and_value_conflict_before_any_capture(self, updates, value_first, monkeypatch) -> None:
-        def unexpected_capture(*args, **kwargs):
-            pytest.fail("captured a tensor before checking all target combinations")
-
-        monkeypatch.setattr(ParameterDelta, "from_tensors", unexpected_capture)
-        monkeypatch.setattr(ParameterValue, "from_tensor", unexpected_capture)
-        tensor = torch.ones(2, 2)
-        keys = ("target.weight", *updates) if value_first else (*updates, "target.weight")
-        state = dict.fromkeys(("other.weight", "other.delta.bias", *keys), tensor)
-        with pytest.raises(ValueError, match="cannot contain both a parameter delta and a value"):
+        monkeypatch.setattr(adapter_mod, "capture_host_tensor", unexpected_capture)
+        monkeypatch.setattr(adapter_mod, "capture_host_value", unexpected_capture)
+        state = {
+            "first.weight": torch.ones(2, 2),
+            "bad.weight": torch.ones(2, 2, dtype=torch.int32),
+        }
+        with pytest.raises(ValueError, match="floating-point"):
             Adapter.from_state_dict(state)
 
-    def test_target_order_uses_a_factors_then_remaining_deltas_then_values(self) -> None:
+    def test_target_order_places_lora_pairs_then_dense_entries(self) -> None:
         tensor = torch.ones(2, 2)
-        state = dict.fromkeys((
-            "value", "last.lora_B.weight", "dense.delta.bias", "last.delta.weight",
-            "first.lora_A.weight", "last.lora_A.weight", "first.lora_B.weight",
-        ), tensor)
-        assert tuple(Adapter.from_state_dict(state).targets) == ("first.weight", "last.weight", "dense.bias", "value")
+        state = dict.fromkeys(
+            (
+                "value",
+                "last.lora_B.weight",
+                "dense.bias",
+                "last.weight",
+                "first.lora_A.weight",
+                "last.lora_A.weight",
+                "first.lora_B.weight",
+            ),
+            tensor,
+        )
+        assert tuple(Adapter.from_state_dict(state).targets) == (
+            "first.weight",
+            "last.weight",
+            "value",
+            "dense.bias",
+        )
 
     @pytest.mark.parametrize(
         ("source", "message"),
@@ -502,13 +491,13 @@ class TestLoRAConstruction:
             (torch.empty(2, 2, device="meta"), "physical values"),
         ],
     )
-    def test_rejects_invalid_dense_parameter_delta_source(
+    def test_rejects_invalid_dense_entry_source(
         self,
         source: torch.Tensor,
         message: str,
     ) -> None:
         with pytest.raises(ValueError, match=message):
-            Adapter.from_state_dict({"target.delta.weight": source})
+            Adapter.from_state_dict({"target.weight": source})
 
     def test_from_state_dict_rejects_non_floating_dtype(self) -> None:
         # A non-floating dtype would slip past the float-factor validation
@@ -517,105 +506,25 @@ class TestLoRAConstruction:
         with pytest.raises(ValueError, match="floating-point"):
             Adapter.from_state_dict(state_dict=sd, dtype=torch.int8)
 
-    def test_parameter_value_resource_uses_exact_parameter_names(self) -> None:
-        weight = torch.randn(3, 4)
-        bias = torch.randn(3)
-
-        lora = Adapter.from_state_dict(
-            {
-                "target.weight": weight,
-                "target.bias": bias,
-            }
-        )
-
-        assert tuple(lora.targets) == (
-            "target.weight",
-            "target.bias",
-        )
-        assert all(isinstance(target, ParameterValue) for target in lora.targets.values())
-        value = lora.targets["target.weight"]
-        assert isinstance(value, ParameterValue)
-        scaled = value.scaled(0.25)
-        assert isinstance(scaled, ScaledParameterValue)
-        assert scaled.value is value
-        assert scaled.strength == 0.25
-        assert scaled.effective_strength == 1.0
-        assert not value.scale_with_strength
-        assert lora.cache_bytes == weight.nbytes + bias.nbytes
-        with pytest.raises(TypeError):
-            lora.targets["other"] = next(iter(lora.targets.values()))  # type: ignore[index]
-
-    def test_parameter_value_resource_can_scale_with_adapter_strength(self) -> None:
-        source = torch.randn(3, 4)
-        adapter = Adapter.from_state_dict(
-            {"target.weight": source},
-            scale_parameter_values=True,
-        )
-
-        value = adapter.targets["target.weight"]
-        assert isinstance(value, ParameterValue)
-        assert value.scale_with_strength
-        scaled = value.scaled(-0.25)
-        assert scaled.strength == -0.25
-        assert scaled.effective_strength == -0.25
-
-        direct = ParameterValue.from_tensor(
-            source,
-            scale_with_strength=True,
-        )
-        assert direct.scale_with_strength
-
-    def test_factor_and_parameter_value_cannot_share_target(self) -> None:
-        sd = _make_lora_sd(num_blocks=1, dim=4, rank=2)
-        diff = torch.randn(4, 4)
-
-        with pytest.raises(ValueError, match="cannot contain both"):
-            Adapter.from_state_dict(
-                {
-                    **sd,
-                    "transformer_blocks.0.attn.weight": diff,
-                }
-            )
-
-    @pytest.mark.parametrize(
-        ("diff", "message"),
-        [
-            (torch.ones(2, 2, dtype=torch.int32), "floating-point"),
-            (torch.empty(2, 2, device="meta"), "physical values"),
-        ],
-    )
-    def test_rejects_invalid_parameter_value_source(
-        self,
-        diff: torch.Tensor,
-        message: str,
-    ) -> None:
-        with pytest.raises(ValueError, match=message):
-            Adapter.from_state_dict({"target.weight": diff})
-
-    def test_parameter_value_payload_finiteness_is_caller_owned(self) -> None:
-        nan_value = Adapter.from_state_dict(
+    def test_dense_payload_finiteness_is_caller_owned(self) -> None:
+        nan_delta = Adapter.from_state_dict(
             {"target.weight": torch.tensor([float("nan")])},
         ).targets["target.weight"]
-        assert isinstance(nan_value, ParameterValue)
-        assert torch.isnan(make_cpu_param(nan_value.backing)).all()
+        assert nan_delta.dense is not None
+        assert torch.isnan(make_cpu_param(nan_delta.dense)).all()
 
-        infinite_value = Adapter.from_state_dict(
+        infinite_delta = Adapter.from_state_dict(
             {"target.weight": torch.tensor([1.0e10])},
             dtype=torch.float16,
         ).targets["target.weight"]
-        assert isinstance(infinite_value, ParameterValue)
-        assert torch.isinf(make_cpu_param(infinite_value.backing)).all()
+        assert infinite_delta.dense is not None
+        assert torch.isinf(make_cpu_param(infinite_delta.dense)).all()
 
-    def test_dense_delta_payload_finiteness_is_caller_owned(self) -> None:
-        model = nn.Module()
-        model.target = nn.Linear(2, 2, bias=False)
-        model.requires_grad_(False)
-        delta = Adapter.from_state_dict(
-            {"target.delta.weight": torch.full((2, 2), float("nan"))},
-        )
-
-        assert merge_adapter(model, [(delta, 1.0)]) == 1
-        assert torch.isnan(model.target.weight).all()
+        target = nn.Parameter(torch.zeros(2, 2), requires_grad=False)
+        op = MergeOp(denses=[(torch.full((2, 2), float("nan")), 1.0)])
+        op.validate(target)
+        op.apply_parameter(target)
+        assert torch.isnan(target).all()
 
 
 # ---------------------------------------------------------------------------
@@ -625,30 +534,22 @@ class TestLoRAConstruction:
 
 class TestParameterDelta:
     def test_requires_at_least_one_delta_representation(self) -> None:
-        with pytest.raises(ValueError, match="requires a LoRA factor, a dense delta, or both"):
-            ParameterDelta.from_tensors()
+        with pytest.raises(ValueError, match="requires LoRA factors, dense deltas, or non-unit beta"):
+            MergeOp()
 
     @pytest.mark.parametrize("strength", [float("nan"), float("inf"), float("-inf")])
-    def test_scaled_adapter_representations_reject_non_finite_strength(self, strength: float) -> None:
-        delta = ParameterDelta.from_tensors(
-            a=torch.randn(1, 3),
-            b=torch.randn(2, 1),
-        )
-        value = ParameterValue.from_tensor(torch.randn(2, 3))
-        factor = LoRAFactor.from_tensors(
-            torch.randn(1, 3),
-            torch.randn(2, 1),
-        )
+    def test_strength_normalization_rejects_non_finite_values(self, strength: float) -> None:
+        with pytest.raises(ValueError, match="must be finite"):
+            normalize_adapter_strength(strength)
+        with pytest.raises(ValueError, match="must be finite"):
+            normalize_adapter_strength({"target.weight": strength})
 
-        for representation in (delta, value, factor):
-            with pytest.raises(ValueError, match="strength must be finite"):
-                representation.scaled(strength)
-
-    def test_merge_rejects_non_finite_strength(self) -> None:
+    def test_activation_rejects_non_finite_strength(self) -> None:
         model = nn.Module()
         model.target = nn.Linear(3, 2, bias=False)
         model.requires_grad_(False)
         before = model.target.weight.detach().clone()
+        offloader = ModelOffloader.from_module(model)
         adapter = Adapter.from_state_dict(
             {
                 "target.lora_A.weight": torch.randn(1, 3),
@@ -656,12 +557,13 @@ class TestParameterDelta:
             }
         )
 
-        with pytest.raises(ValueError, match="strength must be finite"):
-            merge_adapter(model, [(adapter, float("inf"))])
+        with pytest.raises(ValueError, match="must be finite"):
+            offloader.activate("cuda:0", adapters=[adapter], adapter_strengths=[float("inf")])
 
+        assert offloader.active_device is None
         torch.testing.assert_close(model.target.weight, before)
 
-    def test_permanent_merge_combines_lora_and_dense_under_one_strength(self) -> None:
+    def test_merge_op_combines_lora_and_dense_under_one_strength(self) -> None:
         model = nn.Module()
         model.target = nn.Linear(4, 3, bias=True)
         model.requires_grad_(False)
@@ -676,12 +578,19 @@ class TestParameterDelta:
             {
                 "target.lora_A.weight": a,
                 "target.lora_B.weight": b,
-                "target.delta.weight": dense_weight,
-                "target.delta.bias": dense_bias,
+                "target.weight": dense_weight,
+                "target.bias": dense_bias,
             }
         )
-
-        assert merge_adapter(model, [(adapter, strength)]) == 2
+        overrides = plan_activation_overrides(
+            [(adapter, strength)],
+            {"target.weight": model.target.weight.data, "target.bias": model.target.bias.data},
+            stochastic_rounding=False,
+        )
+        assert overrides["target.weight"].update is not None
+        assert overrides["target.bias"].update is not None
+        overrides["target.weight"].update.apply_parameter(model.target.weight)
+        overrides["target.bias"].update.apply_parameter(model.target.bias)
 
         torch.testing.assert_close(
             model.target.weight,
@@ -703,24 +612,18 @@ class TestParameterDelta:
         base_value: float,
         shape: tuple[int, ...],
     ) -> None:
-        model = nn.Module()
-        model.weight = nn.Parameter(
+        weight = nn.Parameter(
             torch.full(shape, base_value, dtype=dtype),
             requires_grad=False,
         )
-        before = model.weight.detach().clone()
-        adapter = Adapter(
-            {
-                "weight": ParameterDelta.from_tensors(
-                    a=torch.ones(1, 1, dtype=dtype),
-                    b=torch.ones(1, 1, dtype=dtype),
-                    dense=-torch.ones(1, 1, dtype=dtype),
-                )
-            }
+        before = weight.detach().clone()
+        op = MergeOp(
+            loras=[(torch.ones(1, 1, dtype=dtype), torch.ones(1, 1, dtype=dtype), 1.0)],
+            denses=[(-torch.ones(1, 1, dtype=dtype), 1.0)],
         )
-
-        assert merge_adapter(model, [(adapter, 1.0)]) == 1
-        torch.testing.assert_close(model.weight, before, rtol=0.0, atol=0.0)
+        op.validate(weight)
+        op.apply_parameter(weight)
+        torch.testing.assert_close(weight, before, rtol=0.0, atol=0.0)
 
     @CUDA
     def test_activation_merge_combines_lora_and_dense_then_restores_base(self) -> None:
@@ -738,8 +641,8 @@ class TestParameterDelta:
             {
                 "target.lora_A.weight": a,
                 "target.lora_B.weight": b,
-                "target.delta.weight": dense_weight,
-                "target.delta.bias": dense_bias,
+                "target.weight": dense_weight,
+                "target.bias": dense_bias,
             }
         )
         x = torch.randn(2, 4)
@@ -773,16 +676,21 @@ class TestParameterDelta:
         second_dense = torch.randn_like(base)
         a = torch.randn(1, 3)
         b = torch.randn(2, 1)
-        first = Adapter.from_state_dict({"target.delta.weight": first_dense})
+        first = Adapter.from_state_dict({"target.weight": first_dense})
         second = Adapter.from_state_dict(
             {
                 "target.lora_A.weight": a,
                 "target.lora_B.weight": b,
-                "target.delta.weight": second_dense,
+                "target.weight": second_dense,
             }
         )
-
-        assert merge_adapter(model, [(first, 0.5), (second, 1.25)]) == 1
+        overrides = plan_activation_overrides(
+            [(first, 0.5), (second, 1.25)],
+            {"target.weight": model.target.weight.data},
+            stochastic_rounding=False,
+        )
+        assert overrides["target.weight"].update is not None
+        overrides["target.weight"].update.apply_parameter(model.target.weight)
 
         torch.testing.assert_close(
             model.target.weight,
@@ -797,15 +705,9 @@ class TestParameterDelta:
         model.requires_grad_(False)
         before = model.weight.detach().clone()
         dense = torch.randn_like(before)
-        adapter = Adapter(
-            {
-                "weight": ParameterDelta.from_tensors(
-                    dense=dense,
-                )
-            }
-        )
+        adapter = Adapter.from_state_dict({"weight": dense})
         calls: list[tuple[torch.Tensor, float, int | None]] = []
-        original = parameter_update_impl.merge_dense_
+        original = merge_impl.merge_dense_
 
         def tracked_merge(
             target: torch.Tensor,
@@ -824,13 +726,15 @@ class TestParameterDelta:
                 rounding_seed=rounding_seed,
             )
 
-        monkeypatch.setattr(
-            parameter_update_impl,
-            "merge_dense_",
-            tracked_merge,
-        )
+        monkeypatch.setattr(merge_impl, "merge_dense_", tracked_merge)
 
-        assert merge_adapter(model, [(adapter, 0.25)]) == 1
+        overrides = plan_activation_overrides(
+            [(adapter, 0.25)],
+            {"weight": model.weight.data},
+            stochastic_rounding=True,
+        )
+        assert overrides["weight"].update is not None
+        overrides["weight"].update.apply_parameter(model.weight)
 
         assert len(calls) == 1
         staged, strength, seed = calls[0]
@@ -862,7 +766,7 @@ class TestParameterDelta:
         model.target.weight = nn.Parameter(qt, requires_grad=False)
         dense = torch.randn(4, 16, dtype=torch.bfloat16) * 0.1
         strength = -3 / 8
-        state_dict = {"target.delta.weight": dense}
+        state_dict = {"target.weight": dense}
         low_rank = torch.zeros_like(dense)
         if with_lora:
             a = torch.randn(2, 16, dtype=torch.bfloat16) * 0.1
@@ -875,12 +779,12 @@ class TestParameterDelta:
             )
             low_rank = b @ a
         adapter = Adapter.from_state_dict(state_dict)
-        validate_dense_merge(model.target.weight.data)
+        assert merge_capabilities(model.target.weight.data).add
         original_data_ptr = model.target.weight.data.qdata.data_ptr()
         original_scale_ptr = model.target.weight.data.scale.data_ptr()
         calls = 0
-        original_dense_merge = parameter_update_impl.merge_dense_
-        original_lora_merge = parameter_update_impl.merge_lora_
+        original_dense_merge = merge_impl.merge_dense_
+        original_lora_merge = merge_impl.merge_lora_
 
         def tracked_dense_merge(
             target: torch.Tensor,
@@ -913,17 +817,16 @@ class TestParameterDelta:
                 raise AssertionError("mixed update used the factorized merge path")
             original_lora_merge(target, b, a, alpha, beta=beta, rounding_seed=rounding_seed)
 
-        monkeypatch.setattr(parameter_update_impl, "merge_dense_", tracked_dense_merge)
-        monkeypatch.setattr(parameter_update_impl, "merge_lora_", guard_quantized_lora_merge)
+        monkeypatch.setattr(merge_impl, "merge_dense_", tracked_dense_merge)
+        monkeypatch.setattr(merge_impl, "merge_lora_", guard_quantized_lora_merge)
 
-        assert (
-            merge_adapter(
-                model,
-                [(adapter, strength)],
-                stochastic_rounding=False,
-            )
-            == 1
+        overrides = plan_activation_overrides(
+            [(adapter, strength)],
+            {"target.weight": model.target.weight.data},
+            stochastic_rounding=False,
         )
+        assert overrides["target.weight"].update is not None
+        overrides["target.weight"].update.apply_parameter(model.target.weight)
 
         ref_qt.add_((dense + low_rank).to("cuda"), alpha=strength)
         assert calls == 1
@@ -932,20 +835,130 @@ class TestParameterDelta:
         torch.testing.assert_close(model.target.weight.data.qdata, ref_qt.qdata)
         torch.testing.assert_close(model.target.weight.data.scale, ref_qt.scale)
 
+    @CUDA
+    def test_dense_bias_delta_merges_separately_from_quantized_weight(self) -> None:
+        convrot_mod = pytest.importorskip("piper_kernels.weights.convrot.int8")
+
+        rows, cols, rank = 4, 16, 2
+        weight = convrot_mod.ConvRotInt8Tensor.from_hp(
+            torch.randn(rows, cols, dtype=torch.bfloat16),
+            group_size=16,
+        )
+        expected_weight = convrot_mod.ConvRotInt8Tensor.from_quantized(
+            weight.qdata.clone().cuda(),
+            weight.scale.clone().cuda(),
+            group_size=16,
+            logical_dtype=weight.dtype,
+        )
+        model = nn.Module()
+        model.target = nn.Linear(cols, rows, dtype=torch.bfloat16).requires_grad_(False)
+        model.target.weight = nn.Parameter(weight, requires_grad=False)
+        bias_before = model.target.bias.detach().clone()
+        bias_delta = torch.randn(rows, dtype=torch.bfloat16)
+        a = torch.randn(rank, cols, dtype=torch.bfloat16)
+        b = torch.randn(rows, rank, dtype=torch.bfloat16)
+        adapter = Adapter.from_state_dict(
+            {
+                "target.lora_A.weight": a,
+                "target.lora_B.weight": b,
+                "target.bias": bias_delta,
+            }
+        )
+        strength = 0.5
+        expected_weight.addmm_(b.to("cuda"), a.to("cuda"), alpha=strength)
+        offloader = ModelOffloader.from_module(model)
+
+        with activated_model(
+            offloader,
+            "cuda",
+            adapters=[adapter],
+            adapter_strengths=[strength],
+            stochastic_rounding=False,
+        ):
+            torch.testing.assert_close(model.target.weight.data.qdata, expected_weight.qdata)
+            torch.testing.assert_close(model.target.weight.data.scale, expected_weight.scale)
+            assert type(model.target.bias.data) is torch.Tensor
+            torch.testing.assert_close(
+                model.target.bias.cpu(),
+                bias_before + strength * bias_delta,
+            )
+
+    @CUDA
+    def test_multiple_loras_merge_shared_quantized_target_once(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        convrot_mod = pytest.importorskip("piper_kernels.weights.convrot.int8")
+
+        rows, cols = 4, 16
+        weight = convrot_mod.ConvRotInt8Tensor.from_hp(
+            torch.randn(rows, cols, dtype=torch.bfloat16),
+            group_size=16,
+        )
+        expected_weight = convrot_mod.ConvRotInt8Tensor.from_quantized(
+            weight.qdata.clone().cuda(),
+            weight.scale.clone().cuda(),
+            group_size=16,
+            logical_dtype=weight.dtype,
+        )
+        model = nn.Module()
+        model.target = nn.Linear(cols, rows, bias=False, dtype=torch.bfloat16).requires_grad_(False)
+        model.target.weight = nn.Parameter(weight, requires_grad=False)
+        a = torch.randn(2, cols, dtype=torch.bfloat16) * 0.1
+        b = torch.randn(rows, 2, dtype=torch.bfloat16) * 0.1
+        lora = Adapter.from_state_dict({"target.lora_A.weight": a, "target.lora_B.weight": b})
+        offloader = ModelOffloader.from_module(model)
+
+        calls = 0
+        original_merge = merge_impl.merge_lora_
+
+        def counted_merge(
+            target: torch.Tensor,
+            lora_b: torch.Tensor,
+            lora_a: torch.Tensor,
+            alpha: float,
+            *,
+            beta: float = 1.0,
+            rounding_seed: int | None = None,
+        ) -> None:
+            nonlocal calls
+            calls += 1
+            original_merge(
+                target,
+                lora_b,
+                lora_a,
+                alpha,
+                beta=beta,
+                rounding_seed=rounding_seed,
+            )
+
+        monkeypatch.setattr(merge_impl, "merge_lora_", counted_merge)
+
+        with activated_model(
+            offloader,
+            "cuda",
+            adapters=[lora, lora],
+            adapter_strengths=[0.5, 0.5],
+            stochastic_rounding=False,
+        ):
+            assert calls == 1
+            expected_weight.addmm_(b.to("cuda"), a.to("cuda"), alpha=1.0)
+            torch.testing.assert_close(
+                model.target.weight.data.dequantize(),
+                expected_weight.dequantize(),
+                rtol=0.1,
+                atol=0.1,
+            )
+
     def test_zero_strength_dense_delta_is_inactive(self) -> None:
         model = nn.Linear(3, 2, bias=False)
         model.requires_grad_(False)
         base = model.weight.detach().clone()
-        adapter = Adapter(
-            {
-                "weight": ParameterDelta.from_tensors(
-                    dense=torch.randn_like(base),
-                )
-            }
-        )
+        adapter = Adapter.from_state_dict({"weight": torch.randn_like(base)})
+        offloader = ModelOffloader.from_module(model)
 
-        assert merge_adapter(model, [(adapter, 0.0)]) == 0
-        torch.testing.assert_close(model.weight, base)
+        with activated_model(offloader, "cpu", adapters=[adapter], adapter_strengths=[0.0]):
+            torch.testing.assert_close(model.weight, base)
 
     def test_dense_delta_rejects_float8_target_before_mutation(self) -> None:
         model = nn.Module()
@@ -956,16 +969,18 @@ class TestParameterDelta:
         )
         first_before = model.first.detach().clone()
         second_before = model.second.detach().clone()
-        adapter = Adapter(
+        adapter = Adapter.from_state_dict(
             {
-                "first": ParameterDelta.from_tensors(dense=torch.ones(2, 2)),
-                "second": ParameterDelta.from_tensors(dense=torch.ones(2, 2)),
+                "first": torch.ones(2, 2),
+                "second": torch.ones(2, 2),
             }
         )
+        offloader = ModelOffloader.from_module(model)
 
-        with pytest.raises(ValueError, match="do not support float8 targets"):
-            merge_adapter(model, [(adapter, 1.0)])
+        with pytest.raises(ValueError, match="float8_e4m3fn does not support in-place dense"):
+            offloader.activate("cuda:0", adapters=[adapter])
 
+        assert offloader.active_device is None
         torch.testing.assert_close(model.first, first_before)
         assert torch.equal(model.second, second_before)
 
@@ -973,59 +988,19 @@ class TestParameterDelta:
         model = nn.Linear(3, 2, bias=False)
         model.requires_grad_(False)
         base = model.weight.detach().clone()
-        adapter = Adapter(
-            {
-                "weight": ParameterDelta.from_tensors(
-                    dense=torch.randn(3, 2),
-                )
-            }
-        )
+        adapter = Adapter.from_state_dict({"weight": torch.randn(3, 2)})
+        offloader = ModelOffloader.from_module(model)
 
         with pytest.raises(RuntimeError, match="broadcast"):
-            merge_adapter(model, [(adapter, 1.0)])
-        torch.testing.assert_close(model.weight, base)
-
-    def test_dense_delta_rejects_meta_target(self) -> None:
-        with torch.device("meta"):
-            model = nn.Linear(3, 2, bias=False)
-        model.requires_grad_(False)
-        adapter = Adapter(
-            {
-                "weight": ParameterDelta.from_tensors(
-                    dense=torch.randn(2, 3),
-                )
-            }
-        )
-
-        with pytest.raises(ValueError, match="existing plain floating-point target"):
-            merge_adapter(model, [(adapter, 1.0)])
-        assert model.weight.is_meta
-
-    def test_value_with_dense_delta_still_rejects_physical_base(self) -> None:
-        model = nn.Linear(3, 2, bias=False)
-        model.requires_grad_(False)
-        base = model.weight.detach().clone()
-        delta = Adapter(
-            {
-                "weight": ParameterDelta.from_tensors(
-                    dense=torch.randn_like(base),
-                )
-            }
-        )
-        value = Adapter.from_state_dict({"weight": torch.randn_like(base)})
-
-        with pytest.raises(ValueError, match="plain floating-point meta target"):
-            merge_adapter(model, [(delta, 1.0), (value, 1.0)])
+            offloader.activate("cuda:0", adapters=[adapter])
+        assert offloader.active_device is None
         torch.testing.assert_close(model.weight, base)
 
     def test_delta_transform_validates_and_reapplies_to_existing_weight(self) -> None:
         target = nn.Parameter(torch.full((2, 3), 3.0), requires_grad=False)
-        delta = ParameterDelta.from_tensors(
-            dense=torch.ones_like(target),
-        )
-        transform = build_parameter_transform(
-            [delta.scaled(0.5)],
-            source_scale=1.0,
+        transform = MergeOp(
+            denses=[(torch.ones_like(target), 0.5)],
+            beta=1.0,
             stochastic_rounding=False,
             target_key="",
         )
@@ -1033,7 +1008,7 @@ class TestParameterDelta:
         with pytest.raises(RuntimeError, match="must be validated"):
             transform.apply_parameter(target)
 
-        transform.validate_parameter(target)
+        transform.validate(target)
         for expected in (3.5, 4.0):
             transform.apply_parameter(target)
             torch.testing.assert_close(target, torch.full_like(target, expected))
@@ -1114,13 +1089,21 @@ class TestActivationLoraValidation:
         block = model.transformer_blocks[0]
         block.alias = block.attn
         offloader = _make_strategy(model)
-        delta = ParameterDelta.from_tensors(a=torch.ones(1, 16), b=torch.ones(16, 1))
 
-        resident_overrides = _plan_lora_merge(offloader, Adapter({"head.weight": delta}))
+        resident_adapter = Adapter.from_state_dict(
+            {"head.lora_A.weight": torch.ones(1, 16), "head.lora_B.weight": torch.ones(16, 1)}
+        )
+        resident_overrides = _plan_lora_merge(offloader, resident_adapter)
         resident = resident_instance(offloader)
         assert resident is not None
         resident_plan = resident.resolve_load_plan(resident_overrides)
-        block_overrides = _plan_lora_merge(offloader, Adapter({"transformer_blocks.0.alias.weight": delta}))
+        block_adapter = Adapter.from_state_dict(
+            {
+                "transformer_blocks.0.alias.lora_A.weight": torch.ones(1, 16),
+                "transformer_blocks.0.alias.lora_B.weight": torch.ones(16, 1),
+            }
+        )
+        block_overrides = _plan_lora_merge(offloader, block_adapter)
         _, unit_overrides = offloader._partition.route_overrides(block_overrides)
         block_plan = offloaded_units(offloader)[0].resolve_load_plan(unit_overrides[0])
         for plan, target, alias in (
@@ -1316,7 +1299,7 @@ class TestActivationLoraValidation:
             "embed.lora_A.weight": torch.randn(4, 16),
             "embed.lora_B.weight": torch.randn(16, 4),
         }
-        with pytest.raises(ValueError, match="do not support float8 targets"):
+        with pytest.raises(ValueError, match="float8.*does not support in-place LoRA"):
             s.activate("cuda:0", adapters=[Adapter.from_state_dict(sd)])
         assert s.active_device is None
 
@@ -1504,7 +1487,7 @@ class TestMergeCorrectness:
             )
             generator = torch.Generator().manual_seed(seed + 100)
             for block_idx in range(2):
-                state_dict[f"transformer_blocks.{block_idx}.attn.delta.bias"] = torch.randn(
+                state_dict[f"transformer_blocks.{block_idx}.attn.bias"] = torch.randn(
                     16,
                     generator=generator,
                 )
@@ -1534,7 +1517,7 @@ class TestMergeCorrectness:
                     target_name = f"transformer_blocks.{block_idx}.attn.bias"
                     for lora, strength in loras:
                         target = lora.targets[target_name]
-                        assert isinstance(target, ParameterDelta)
+                        assert isinstance(target, _Delta)
                         assert target.dense is not None
                         bias = make_cpu_param(target.dense).data
                         delta.add_(
@@ -1689,28 +1672,24 @@ class TestMergeCorrectness:
 class TestParameterUpdateLoRA:
     @pytest.mark.parametrize("beta", [float("nan"), float("inf"), -float("inf")])
     def test_rejects_non_finite_base_coefficient(self, beta: float) -> None:
-        factor = ScaledLoRAFactor.from_tensors(torch.ones(1, 3), torch.ones(2, 1), 1.0)
         with pytest.raises(ValueError, match="base coefficient must be finite"):
-            ParameterUpdate(lora_factors=[factor], source_scale=beta)
+            MergeOp(loras=[(torch.ones(1, 3), torch.ones(2, 1), 1.0)], beta=beta)
 
     def test_stochastic_rounding_requires_target_key(self) -> None:
-        factor = ScaledLoRAFactor.from_tensors(
-            torch.randn(2, 8),
-            torch.randn(4, 2),
-            0.5,
-        )
-
         with pytest.raises(ValueError, match="non-empty target_key"):
-            ParameterUpdate(lora_factors=[factor], stochastic_rounding=True)
+            MergeOp(
+                loras=[(torch.randn(2, 8), torch.randn(4, 2), 0.5)],
+                stochastic_rounding=True,
+            )
 
     def test_validate_parameter_accepts_regular_tensor_without_mutation(self) -> None:
         param = nn.Parameter(torch.randn(4, 8), requires_grad=False)
         before = param.detach().clone()
         a = torch.randn(2, 8)
         b = torch.randn(4, 2)
-        transform = ParameterUpdate(lora_factors=[ScaledLoRAFactor.from_tensors(a, b, 0.5)])
+        transform = MergeOp(loras=[(a, b, 0.5)])
 
-        transform.validate_parameter(param)
+        transform.validate(param)
 
         torch.testing.assert_close(param, before)
 
@@ -1718,22 +1697,14 @@ class TestParameterUpdateLoRA:
         param = nn.Parameter(torch.randn(4, 8), requires_grad=False)
         a = torch.randn(2, 8)
         b = torch.randn(3, 2)
-        transform = ParameterUpdate(lora_factors=[ScaledLoRAFactor.from_tensors(a, b, 0.5)])
+        transform = MergeOp(loras=[(a, b, 0.5)])
 
         with pytest.raises(RuntimeError, match="broadcast"):
-            transform.validate_parameter(param)
+            transform.validate(param)
 
     def test_parameter_application_requires_validation(self) -> None:
         param = nn.Parameter(torch.randn(4, 8), requires_grad=False)
-        transform = ParameterUpdate(
-            lora_factors=[
-                ScaledLoRAFactor.from_tensors(
-                    torch.randn(2, 8),
-                    torch.randn(4, 2),
-                    0.5,
-                )
-            ]
-        )
+        transform = MergeOp(loras=[(torch.randn(2, 8), torch.randn(4, 2), 0.5)])
 
         with pytest.raises(RuntimeError, match="validated before application"):
             transform.apply_parameter(param)
@@ -1746,32 +1717,15 @@ class TestParameterUpdateLoRA:
         before = param.detach().clone()
         a = torch.randn(2, 8)
         b = torch.randn(4, 2)
-        transform = ParameterUpdate(lora_factors=[ScaledLoRAFactor.from_tensors(a, b, 0.5)])
-        transform.validate_parameter(param)
+        transform = MergeOp(loras=[(a, b, 0.5)])
+        transform.validate(param)
 
         def fail_validation(*_args: object, **_kwargs: object) -> None:
             raise AssertionError("application repeated validation")
 
-        monkeypatch.setattr(
-            parameter_update_impl,
-            "logical_shape",
-            fail_validation,
-        )
-        monkeypatch.setattr(
-            parameter_update_impl,
-            "compute_dtype",
-            fail_validation,
-        )
-        monkeypatch.setattr(
-            parameter_update_impl,
-            "_validate_factor_shapes",
-            fail_validation,
-        )
-        monkeypatch.setattr(
-            parameter_update_impl,
-            "validate_lora_merge",
-            fail_validation,
-        )
+        monkeypatch.setattr(merge_impl, "logical_shape", fail_validation)
+        monkeypatch.setattr(merge_impl, "compute_dtype", fail_validation)
+        monkeypatch.setattr(merge_impl, "merge_capabilities", fail_validation)
 
         transform.apply_parameter(param)
 
@@ -1788,9 +1742,9 @@ class TestParameterUpdateLoRA:
         before = param.detach().clone()
         a = torch.randn(2, 8, dtype=dtype)
         b = torch.randn(4, 2, dtype=dtype)
-        transform = ParameterUpdate(lora_factors=[ScaledLoRAFactor.from_tensors(a, b, 0.5)])
+        transform = MergeOp(loras=[(a, b, 0.5)])
 
-        transform.validate_parameter(param)
+        transform.validate(param)
         transform.apply_parameter(param)
 
         expected = before.clone()
@@ -1812,10 +1766,9 @@ class TestParameterUpdateLoRA:
             (torch.randn(3, 16), torch.randn(12, 3), -0.25),
             (torch.randn(1, 16), torch.randn(12, 1), 1.0),
         ]
-        factors = [ScaledLoRAFactor.from_tensors(a, b, strength) for a, b, strength in factor_inputs]
-        transform = ParameterUpdate(lora_factors=factors)
+        transform = MergeOp(loras=factor_inputs)
         merge_calls = 0
-        original = parameter_update_impl.merge_lora_
+        original = merge_impl.merge_lora_
 
         def tracked_merge(
             target: torch.Tensor,
@@ -1837,13 +1790,9 @@ class TestParameterUpdateLoRA:
                 rounding_seed=rounding_seed,
             )
 
-        monkeypatch.setattr(
-            parameter_update_impl,
-            "merge_lora_",
-            tracked_merge,
-        )
+        monkeypatch.setattr(merge_impl, "merge_lora_", tracked_merge)
 
-        transform.validate_parameter(param)
+        transform.validate(param)
         transform.apply_parameter(param)
 
         expected = before.clone()
@@ -1871,27 +1820,17 @@ class TestParameterUpdateLoRA:
     ) -> None:
         rows, cols = 12, 16
         factors = [
-            ScaledLoRAFactor.from_tensors(
-                torch.randn(rank, cols),
-                torch.randn(rows, rank),
-                0.5,
-            )
+            (torch.randn(rank, cols), torch.randn(rows, rank), 0.5)
             for rank in range(2, 2 + factor_count)
         ]
-        packed_representation = torch.empty(
-            (rows * cols // 2, 1),
-            device=device,
-            dtype=torch.uint8,
-        )
 
-        staged = _stage_single_or_packed_update(
-            packed_representation,
+        b, a, _strength = _stage_loras(
+            torch.device(device),
             factors,
-            compute_dtype=torch.float16,
+            dtype=torch.float16,
         )
 
-        b, a, _strength = staged
-        total_rank = sum(factor.rank for factor in factors)
+        total_rank = sum(int(factor_a.shape[0]) for factor_a, _, _ in factors)
         assert b.shape == (rows, total_rank)
         assert a.shape == (total_rank, cols)
         assert b.device.type == device
@@ -1949,60 +1888,58 @@ class TestParameterUpdateLoRA:
             _MovementOnlyWeight(torch.zeros((4, 8), dtype=torch.uint8)),
             requires_grad=False,
         )
-        transform = ParameterUpdate(
-            lora_factors=[
-                ScaledLoRAFactor.from_tensors(
-                    torch.randn(2, 8),
-                    torch.randn(4, 2),
-                    0.5,
-                )
-            ]
-        )
+        lora_op = MergeOp(loras=[(torch.randn(2, 8), torch.randn(4, 2), 0.5)])
+        dense_op = MergeOp(denses=[(torch.randn(4, 8), 0.5)])
 
         with pytest.raises(ValueError, match="does not support in-place LoRA weight updates"):
-            transform.validate_parameter(param)
+            lora_op.validate(param)
         with pytest.raises(ValueError, match="does not support in-place dense weight updates"):
-            validate_dense_merge(param.data)
+            dense_op.validate(param)
 
         unsupported = torch.Tensor._make_subclass(
             _UnsupportedTensor,
             torch.randn(4, 8),
             False,
         )
-        with pytest.raises(ValueError, match="does not support LoRA merge"):
-            validate_lora_merge(unsupported)
-        with pytest.raises(ValueError, match="does not support dense parameter merge"):
-            validate_dense_merge(unsupported)
+        with pytest.raises(ValueError, match="is unsupported"):
+            lora_op.validate(unsupported)
+        with pytest.raises(ValueError, match="is unsupported"):
+            dense_op.validate(unsupported)
 
     def test_non_floating_compute_dtype_raises_on_validation(self) -> None:
         param = nn.Parameter(torch.zeros(4, 8, dtype=torch.int32), requires_grad=False)
         a = torch.randn(2, 8)
         b = torch.randn(4, 2)
-        transform = ParameterUpdate(lora_factors=[ScaledLoRAFactor.from_tensors(a, b, 0.5)])
+        transform = MergeOp(loras=[(a, b, 0.5)])
 
         with pytest.raises(ValueError, match="floating-point compute dtype"):
-            transform.validate_parameter(param)
+            transform.validate(param)
 
 
 class TestParameterValueActivation:
     @CUDA
-    def test_parameter_value_rejects_physical_base(self) -> None:
+    def test_bare_dense_delta_adds_to_physical_base_and_restores(self) -> None:
         model = _make_bf16_model(num_blocks=1, dim=4).to(torch.float32)
         offloader = _make_strategy(model)
         base = model.transformer_blocks[0].attn.weight.detach().clone()
-        value = torch.randn_like(base)
-        lora = Adapter.from_state_dict(
-            {
-                "transformer_blocks.0.attn.weight": value,
-            }
-        )
+        delta = torch.randn_like(base)
+        adapter = Adapter.from_state_dict({"transformer_blocks.0.attn.weight": delta})
 
-        with pytest.raises(ValueError, match="floating-point meta target"):
-            offloader.activate(
-                "cuda",
-                adapters=[lora],
-                adapter_strengths=[0.25],
-            )
+        with activated_model(
+            offloader,
+            "cuda",
+            adapters=[adapter],
+            adapter_strengths=[0.25],
+        ):
+            engine = residency_engine(offloader)
+            engine._before_unit_forward(0)
+            try:
+                torch.testing.assert_close(
+                    model.transformer_blocks[0].attn.weight.cpu(),
+                    base + 0.25 * delta,
+                )
+            finally:
+                engine._after_unit_forward(0)
 
         torch.testing.assert_close(
             model.transformer_blocks[0].attn.weight,
@@ -2010,7 +1947,7 @@ class TestParameterValueActivation:
         )
 
     @CUDA
-    def test_meta_parameter_is_storage_free_until_parameter_value_is_active(self) -> None:
+    def test_meta_parameter_is_storage_free_until_adapter_is_active(self) -> None:
         with torch.device("meta"):
             model = nn.Linear(3, 2, bias=False)
         model.requires_grad_(False)
@@ -2028,11 +1965,11 @@ class TestParameterValueActivation:
             offloader.deactivate()
 
         value = torch.randn(2, 3)
-        lora = Adapter.from_state_dict({"weight": value})
+        adapter = Adapter.from_state_dict({"weight": value})
         offloader.activate(
             "cuda",
-            adapters=[lora],
-            adapter_strengths=[-0.5],
+            adapters=[adapter],
+            adapter_strengths=[1.0],
         )
         try:
             assert model.weight.device.type == "cuda"
@@ -2043,7 +1980,7 @@ class TestParameterValueActivation:
         assert model.weight.is_meta
 
     @CUDA
-    def test_parameter_value_does_not_scale_by_default(self) -> None:
+    def test_meta_dense_delta_scales_with_strength_and_skips_at_zero(self) -> None:
         with torch.device("meta"):
             model = nn.Linear(3, 2, bias=False)
         model.requires_grad_(False)
@@ -2051,16 +1988,38 @@ class TestParameterValueActivation:
         value = torch.randn(2, 3)
         adapter = Adapter.from_state_dict({"weight": value})
 
-        offloader.activate(
-            "cuda",
-            adapters=[adapter],
-            adapter_strengths=[-0.5],
-        )
-        try:
-            torch.testing.assert_close(model.weight.cpu(), value)
-        finally:
-            offloader.deactivate()
+        with activated_model(offloader, "cuda", adapters=[adapter], adapter_strengths=[0.0]):
+            assert model.weight.is_meta
 
+        with activated_model(offloader, "cuda", adapters=[adapter], adapter_strengths=[-0.5]):
+            torch.testing.assert_close(model.weight.cpu(), -0.5 * value)
+
+        assert model.weight.is_meta
+
+    @CUDA
+    @pytest.mark.parametrize(
+        "placeholder",
+        [
+            torch.empty_strided((2, 2), (0, 1), device="meta"),
+            torch.empty_strided((2, 2), (3, 1), device="meta"),
+            torch.empty(8, device="meta").as_strided((2, 2), (2, 1), 1),
+        ],
+        ids=["zero-stride", "gapped", "offset"],
+    )
+    def test_meta_parameter_materializes_contiguously_despite_placeholder_layout(
+        self,
+        placeholder: torch.Tensor,
+    ) -> None:
+        source = torch.arange(4, dtype=torch.float32).reshape(2, 2)
+        model = nn.Module()
+        model.weight = nn.Parameter(placeholder, requires_grad=False)
+        offloader = ModelOffloader.from_module(model)
+        adapter = Adapter.from_state_dict({"weight": source})
+
+        with activated_model(offloader, "cuda", adapters=[adapter]):
+            assert model.weight.is_contiguous()
+            assert model.weight.storage_offset() == 0
+            torch.testing.assert_close(model.weight.cpu(), source)
         assert model.weight.is_meta
 
     @CUDA
@@ -2194,635 +2153,6 @@ class TestParameterValueActivation:
         assert all(param.is_meta for param in model.parameters())
 
 
-class TestPermanentMerge:
-    def test_parameter_value_rejects_physical_parameter(self) -> None:
-        model = nn.Linear(3, 2, bias=False)
-        model.requires_grad_(False)
-        weight = model.weight
-        base = model.weight.detach().clone()
-        value = Adapter.from_state_dict({"weight": torch.randn_like(base)})
-
-        with pytest.raises(ValueError, match="floating-point meta target"):
-            merge_adapter(model, [(value, 0.25)])
-        assert model.weight is weight
-        torch.testing.assert_close(model.weight, base)
-
-    def test_parameter_value_source_owns_dtype_and_range(self) -> None:
-        source = torch.tensor([65520.0], dtype=torch.float32)
-        model = nn.Module()
-        model.weight = nn.Parameter(
-            torch.empty(source.shape, device="meta", dtype=torch.float16),
-            requires_grad=False,
-        )
-        value = Adapter.from_state_dict({"weight": source})
-
-        assert merge_adapter(model, [(value, 0.5)]) == 1
-        assert model.weight.dtype is torch.float32
-        torch.testing.assert_close(model.weight, source)
-
-    def test_parameter_value_explicit_scaling_uses_source_compute_dtype(self) -> None:
-        source = torch.tensor([40_000.0], dtype=torch.float32)
-        model = nn.Module()
-        model.weight = nn.Parameter(
-            torch.empty(source.shape, device="meta", dtype=torch.float16),
-            requires_grad=False,
-        )
-        value = Adapter.from_state_dict(
-            {"weight": source},
-            scale_parameter_values=True,
-        )
-
-        assert merge_adapter(model, [(value, 2.0)]) == 1
-        assert model.weight.dtype is torch.float32
-        torch.testing.assert_close(model.weight, source * 2.0)
-
-    def test_parameter_value_ignores_strength_for_range_and_materialization(self) -> None:
-        source = torch.tensor([40_000.0], dtype=torch.float32)
-        model = nn.Module()
-        model.weight = nn.Parameter(
-            torch.empty(source.shape, device="meta", dtype=torch.float16),
-            requires_grad=False,
-        )
-        value = Adapter.from_state_dict(
-            {"weight": source},
-        )
-
-        assert merge_adapter(model, [(value, 0.0)]) == 0
-        assert model.weight.is_meta
-        assert merge_adapter(model, [(value, 2.0)]) == 1
-        assert model.weight.dtype is torch.float32
-        torch.testing.assert_close(model.weight, source)
-
-    @pytest.mark.parametrize(
-        "stride",
-        [
-            (0, 1),
-            (1, 1),
-            (3, 1),
-        ],
-        ids=["zero-stride-overlap", "nonzero-stride-overlap", "gapped"],
-    )
-    def test_parameter_value_ignores_placeholder_stride(
-        self,
-        stride: tuple[int, int],
-    ) -> None:
-        source = torch.arange(4, dtype=torch.float32).reshape(2, 2)
-        model = nn.Module()
-        model.weight = nn.Parameter(
-            torch.empty_strided((2, 2), stride, device="meta"),
-            requires_grad=False,
-        )
-        value = Adapter.from_state_dict({"weight": source})
-
-        assert merge_adapter(model, [(value, 1.0)]) == 1
-        assert model.weight.is_contiguous()
-        torch.testing.assert_close(model.weight, source)
-
-    def test_parameter_value_ignores_placeholder_storage_offset(self) -> None:
-        source = torch.arange(4, dtype=torch.float32).reshape(2, 2)
-        backing = torch.empty(8, device="meta")
-        model = nn.Module()
-        model.weight = nn.Parameter(
-            backing.as_strided((2, 2), (2, 1), 1),
-            requires_grad=False,
-        )
-        value = Adapter.from_state_dict({"weight": source})
-
-        assert merge_adapter(model, [(value, 1.0)]) == 1
-        assert model.weight.storage_offset() == 0
-        torch.testing.assert_close(model.weight, source)
-
-    def test_parameter_value_rejects_sparse_meta_layout(self) -> None:
-        indices = torch.empty((2, 0), dtype=torch.int64, device="meta")
-        values = torch.empty(0, device="meta")
-        model = nn.Module()
-        model.weight = nn.Parameter(
-            torch.sparse_coo_tensor(
-                indices,
-                values,
-                (2, 2),
-                device="meta",
-                check_invariants=False,
-            ),
-            requires_grad=False,
-        )
-        value = Adapter.from_state_dict({"weight": torch.empty(2, 2)})
-
-        with pytest.raises(ValueError, match="plain floating-point meta target"):
-            merge_adapter(model, [(value, 1.0)])
-
-        assert model.weight.is_meta
-        assert model.weight.layout is torch.sparse_coo
-
-    def test_parameter_value_accepts_strided_meta_target_and_rejects_physical_target(self) -> None:
-        source = torch.arange(6, dtype=torch.float32).view(2, 3)
-        value = ParameterValue.from_tensor(source)
-        plan = plan_parameter_update(
-            [],
-            value=value.scaled(1.0),
-            stochastic_rounding=False,
-            target_key="weight",
-        )
-        assert plan.source is not None and plan.update is None
-        meta_target = nn.Parameter(
-            torch.empty_strided((2, 3), (1, 2), device="meta"),
-            requires_grad=False,
-        )
-        plan.validate_parameter(meta_target)
-
-        wrong_target = nn.Parameter(
-            torch.empty(2, 3, dtype=torch.float16),
-            requires_grad=False,
-        )
-        with pytest.raises(ValueError, match="plain floating-point meta target"):
-            plan.validate_parameter(wrong_target)
-
-        materialized = make_cpu_param(plan.source)
-        assert materialized.is_contiguous()
-        torch.testing.assert_close(materialized, source)
-
-    def test_parameter_value_accepts_float8_source(self) -> None:
-        source = torch.tensor([1.0], dtype=torch.float8_e4m3fn)
-        value = ParameterValue.from_tensor(source)
-        plan = plan_parameter_update(
-            [],
-            value=value.scaled(0.5),
-            stochastic_rounding=False,
-            target_key="weight",
-        )
-        assert plan.source is not None and plan.update is None
-        plan.validate_parameter(
-            nn.Parameter(torch.empty(1, device="meta"), requires_grad=False)
-        )
-
-        materialized = make_cpu_param(plan.source)
-        assert materialized.dtype is torch.float8_e4m3fn
-        assert torch.equal(materialized.view(torch.uint8), source.view(torch.uint8))
-
-    def test_parameter_value_ignores_float8_placeholder_dtype(self) -> None:
-        source = torch.tensor([1.0], dtype=torch.float32)
-        model = nn.Module()
-        model.weight = nn.Parameter(
-            torch.empty(source.shape, device="meta", dtype=torch.float8_e4m3fn),
-            requires_grad=False,
-        )
-        value = Adapter.from_state_dict({"weight": source})
-
-        assert merge_adapter(model, [(value, 0.5)]) == 1
-        assert model.weight.dtype is torch.float32
-        torch.testing.assert_close(model.weight, source)
-
-    def test_value_with_lora_still_rejects_physical_base(self) -> None:
-        model = nn.Module()
-        model.target = nn.Linear(3, 2, bias=False)
-        model.requires_grad_(False)
-        base = model.target.weight.detach().clone()
-        a = torch.randn(1, 3)
-        b = torch.randn(2, 1)
-        lora = Adapter.from_state_dict(
-            {
-                "target.lora_A.weight": a,
-                "target.lora_B.weight": b,
-            }
-        )
-        value = Adapter.from_state_dict({"target.weight": torch.randn_like(base)})
-
-        with pytest.raises(ValueError, match="plain floating-point meta target"):
-            merge_adapter(model, [(lora, 0.5), (value, 0.5)])
-        torch.testing.assert_close(model.target.weight, base)
-
-    def test_multiple_parameter_values_cannot_share_target(self) -> None:
-        with torch.device("meta"):
-            model = nn.Linear(3, 2, bias=False)
-        model.requires_grad_(False)
-        first = Adapter.from_state_dict({"weight": torch.randn(2, 3)})
-        second = Adapter.from_state_dict({"weight": torch.randn(2, 3)})
-
-        with pytest.raises(ValueError, match="multiple active parameter values"):
-            merge_adapter(model, [(first, 0.25), (second, -0.5)])
-        assert model.weight.is_meta
-
-    def test_meta_parameter_permanent_merge_materializes_cpu_aliases(self) -> None:
-        class M(nn.Module):
-            def __init__(self) -> None:
-                super().__init__()
-                shared = nn.Parameter(
-                    torch.empty(2, 3, device="meta"),
-                    requires_grad=False,
-                )
-                self.left = nn.Module()
-                self.right = nn.Module()
-                self.left.weight = shared
-                self.right.weight = shared
-
-        model = M()
-        value = torch.randn(2, 3)
-        lora = Adapter.from_state_dict({"left.weight": value})
-
-        assert merge_adapter(model, [(lora, -0.25)]) == 1
-        assert model.left.weight is model.right.weight
-        assert model.left.weight.device.type == "cpu"
-        assert not model.left.weight.requires_grad
-        torch.testing.assert_close(model.left.weight, value)
-
-    def test_low_rank_factor_cannot_materialize_meta_parameter(self) -> None:
-        with torch.device("meta"):
-            model = nn.Module()
-            model.target = nn.Linear(3, 2, bias=False)
-        model.requires_grad_(False)
-        lora = Adapter.from_state_dict(
-            {
-                "target.lora_A.weight": torch.randn(1, 3),
-                "target.lora_B.weight": torch.randn(2, 1),
-            }
-        )
-
-        with pytest.raises(ValueError, match="only by parameter values"):
-            merge_adapter(model, [(lora, 1.0)])
-        assert model.target.weight.is_meta
-
-    def test_parameter_value_rejects_tensor_subclass_before_mutation(self) -> None:
-        class UnknownTensor(torch.Tensor):
-            pass
-
-        class M(nn.Module):
-            def __init__(self) -> None:
-                super().__init__()
-                wrapped = torch.Tensor._make_subclass(
-                    UnknownTensor,
-                    torch.randn(2, 3),
-                    False,
-                )
-                self.weight = nn.Parameter(wrapped, requires_grad=False)
-
-        model = M()
-        before = model.weight.detach().clone()
-        lora = Adapter.from_state_dict({"weight": torch.randn(2, 3)})
-
-        with pytest.raises(ValueError, match="plain floating-point meta target"):
-            merge_adapter(model, [(lora, 1.0)])
-        torch.testing.assert_close(model.weight, before)
-
-    @pytest.mark.parametrize("strengths", [(), (0.0,), (-0.0,)])
-    def test_inactive_merge_skips_model_parameters(self, strengths, monkeypatch: pytest.MonkeyPatch) -> None:
-        m = _make_bf16_model(num_blocks=2, dim=16).to(torch.float32)
-        before = {name: param.detach().clone() for name, param in m.named_parameters()}
-        # Inactive LoRAs do not even require their target names to exist.
-        lora = _make_lora(
-            num_blocks=2,
-            dim=16,
-            prefix="missing.",
-        )
-
-        with monkeypatch.context() as patch:
-            patch.setattr(m, "named_parameters", lambda **_: pytest.fail("inactive merge walked the model"))
-            assert merge_adapter(m, [(lora, strength) for strength in strengths]) == 0
-        for name, param in m.named_parameters():
-            assert torch.equal(param, before[name])
-
-    @CUDA
-    def test_can_share_lora_with_an_active_cuda_use(self) -> None:
-        m = _make_bf16_model(num_blocks=2, dim=16).to(torch.float32)
-        active_model = _make_bf16_model(num_blocks=2, dim=16).to(torch.float32)
-        active_offloader = ModelOffloader.from_module(active_model)
-        lora = _make_lora(num_blocks=2, dim=16)
-        before = m.transformer_blocks[0].attn.weight.detach().clone()
-        expected = _expected_merged_weight(
-            before,
-            [(lora, 1.0)],
-            0,
-            "attn.weight",
-        )
-
-        active_offloader.activate(
-            "cuda",
-            adapters=[lora],
-        )
-        try:
-            assert merge_adapter(m, [(lora, 1.0)]) == 2
-            assert active_model(torch.randn(2, 16, device="cuda")).shape == (2, 16)
-        finally:
-            active_offloader.deactivate()
-
-        torch.testing.assert_close(m.transformer_blocks[0].attn.weight, expected)
-
-    def test_rejects_unknown_targets_without_mutation(self) -> None:
-        m = _make_bf16_model(num_blocks=2, dim=16).to(torch.float32)
-        before = {name: param.detach().clone() for name, param in m.named_parameters()}
-        lora = _make_lora(
-            num_blocks=2,
-            dim=16,
-            prefix="missing.",
-        )
-
-        with pytest.raises(ValueError, match="not parameters in the model"):
-            merge_adapter(m, [(lora, 1.0)])
-
-        for name, param in m.named_parameters():
-            torch.testing.assert_close(param, before[name])
-
-    def test_partial_targets_merge_intersection(self) -> None:
-        m = _make_bf16_model(num_blocks=2, dim=16).to(torch.float32)
-        untouched = m.transformer_blocks[1].attn.weight.detach().clone()
-        sd = _make_lora_sd(num_blocks=1, dim=16)
-        sd.update(_make_lora_sd(num_blocks=1, dim=16, prefix="missing."))
-        lora = Adapter.from_state_dict(sd, allow_partial_targets=True)
-        before = m.transformer_blocks[0].attn.weight.detach().clone()
-        expected = _expected_merged_weight(
-            before,
-            [(lora, 1.0)],
-            0,
-            "attn.weight",
-        )
-
-        assert merge_adapter(m, [(lora, 1.0)]) == 1
-
-        torch.testing.assert_close(m.transformer_blocks[0].attn.weight, expected)
-        torch.testing.assert_close(m.transformer_blocks[1].attn.weight, untouched)
-
-    def test_partial_targets_permanent_merge_allows_zero_overlap(self) -> None:
-        m = _make_bf16_model(num_blocks=2, dim=16).to(torch.float32)
-        before = {name: param.detach().clone() for name, param in m.named_parameters()}
-        lora = Adapter.from_state_dict(
-            _make_lora_sd(num_blocks=1, dim=16, prefix="missing."),
-            allow_partial_targets=True,
-        )
-
-        assert merge_adapter(m, [(lora, 1.0)]) == 0
-        for name, param in m.named_parameters():
-            torch.testing.assert_close(param, before[name])
-
-    def test_multiple_loras_on_one_target_count_one_parameter(self) -> None:
-        class M(nn.Module):
-            def __init__(self) -> None:
-                super().__init__()
-                self.target = nn.Linear(3, 3, bias=False)
-
-        m = M()
-        m.requires_grad_(False)
-        base = m.target.weight.detach().clone()
-
-        def make_lora(seed: int) -> Adapter:
-            g = torch.Generator().manual_seed(seed)
-            return Adapter.from_state_dict(
-                {
-                    "target.lora_A.weight": torch.randn(1, 3, generator=g),
-                    "target.lora_B.weight": torch.randn(3, 1, generator=g),
-                }
-            )
-
-        first = make_lora(1)
-        second = make_lora(2)
-        expected = base.clone()
-        for lora in (first, second):
-            a, b = _factor_tensors(lora.targets["target.weight"])
-            expected.addmm_(b, a)
-
-        assert merge_adapter(m, [(first, 1.0), (second, 1.0)]) == 1
-        torch.testing.assert_close(m.target.weight, expected)
-
-    def test_duplicate_lora_instances_each_contribute(self) -> None:
-        model = _make_bf16_model(num_blocks=2, dim=16).to(torch.float32)
-        lora = _make_lora(num_blocks=2, dim=16)
-        before = model.transformer_blocks[0].attn.weight.detach().clone()
-        contributions = [(lora, 0.25), (lora, 0.75)]
-        expected = _expected_merged_weight(
-            before,
-            contributions,
-            0,
-            "attn.weight",
-        )
-
-        assert merge_adapter(model, contributions) == 2
-        torch.testing.assert_close(
-            model.transformer_blocks[0].attn.weight,
-            expected,
-        )
-
-    def test_shape_preflight_prevents_partial_merge(self) -> None:
-        class M(nn.Module):
-            def __init__(self) -> None:
-                super().__init__()
-                self.first = nn.Linear(3, 3, bias=False)
-                self.second = nn.Linear(3, 3, bias=False)
-
-        m = M()
-        m.requires_grad_(False)
-        first_before = m.first.weight.detach().clone()
-        second_before = m.second.weight.detach().clone()
-        lora = Adapter.from_state_dict(
-            {
-                "first.lora_A.weight": torch.randn(1, 3),
-                "first.lora_B.weight": torch.randn(3, 1),
-                "second.lora_A.weight": torch.randn(1, 3),
-                "second.lora_B.weight": torch.randn(2, 1),
-            }
-        )
-
-        with pytest.raises(RuntimeError, match="broadcast"):
-            merge_adapter(m, [(lora, 1.0)])
-
-        torch.testing.assert_close(m.first.weight, first_before)
-        torch.testing.assert_close(m.second.weight, second_before)
-
-    def test_compute_dtype_preflight_prevents_partial_merge(self) -> None:
-        class M(nn.Module):
-            def __init__(self) -> None:
-                super().__init__()
-                self.first = nn.Linear(3, 3, bias=False)
-                self.second = nn.Linear(3, 3, bias=False)
-                self.second.weight = nn.Parameter(
-                    torch.zeros(3, 3, dtype=torch.int32),
-                    requires_grad=False,
-                )
-
-        m = M()
-        m.requires_grad_(False)
-        first_before = m.first.weight.detach().clone()
-        second_before = m.second.weight.detach().clone()
-        lora = Adapter.from_state_dict(
-            {
-                "first.lora_A.weight": torch.randn(1, 3),
-                "first.lora_B.weight": torch.randn(3, 1),
-                "second.lora_A.weight": torch.randn(1, 3),
-                "second.lora_B.weight": torch.randn(3, 1),
-            }
-        )
-
-        with pytest.raises(
-            ValueError,
-            match="floating-point compute dtype",
-        ):
-            merge_adapter(m, [(lora, 1.0)])
-
-        torch.testing.assert_close(m.first.weight, first_before)
-        torch.testing.assert_close(m.second.weight, second_before)
-
-    @CUDA
-    def test_dense_bias_delta_merges_separately_from_quantized_weight(self) -> None:
-        convrot_mod = pytest.importorskip("piper_kernels.weights.convrot.int8")
-
-        rows, cols, rank = 4, 16, 2
-        weight = convrot_mod.ConvRotInt8Tensor.from_hp(
-            torch.randn(rows, cols, dtype=torch.bfloat16),
-            group_size=16,
-        ).to("cuda")
-        expected_weight = convrot_mod.ConvRotInt8Tensor.from_quantized(
-            weight.qdata.clone(),
-            weight.scale.clone(),
-            group_size=16,
-            logical_dtype=weight.dtype,
-        )
-        model = nn.Linear(cols, rows, device="cuda", dtype=torch.bfloat16).requires_grad_(False)
-        model.weight = nn.Parameter(weight, requires_grad=False)
-        bias = model.bias
-        bias_before = bias.detach().clone()
-        bias_delta = torch.randn(rows, device="cuda", dtype=torch.bfloat16)
-        a = torch.randn(rank, cols, dtype=torch.bfloat16)
-        b = torch.randn(rows, rank, dtype=torch.bfloat16)
-        adapter = Adapter({
-            "weight": ParameterDelta.from_tensors(a=a, b=b),
-            "bias": ParameterDelta.from_tensors(dense=bias_delta),
-        })
-        strength = 0.5
-        expected_weight.addmm_(b.to("cuda"), a.to("cuda"), alpha=strength)
-
-        assert merge_adapter(model, [(adapter, strength)], stochastic_rounding=False) == 2
-
-        torch.testing.assert_close(model.weight.data.qdata, expected_weight.qdata)
-        torch.testing.assert_close(model.weight.data.scale, expected_weight.scale)
-        assert model.bias is bias
-        assert type(model.bias.data) is torch.Tensor
-        torch.testing.assert_close(model.bias, bias_before + strength * bias_delta)
-
-    @CUDA
-    def test_multiple_loras_merge_shared_quantized_target_once(
-        self,
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        convrot_mod = pytest.importorskip("piper_kernels.weights.convrot.int8")
-
-        rows, cols = 4, 16
-        weight = convrot_mod.ConvRotInt8Tensor.from_hp(
-            torch.randn(rows, cols, dtype=torch.bfloat16),
-            group_size=16,
-        ).to("cuda")
-        expected_weight = convrot_mod.ConvRotInt8Tensor.from_quantized(
-            weight.qdata.clone(),
-            weight.scale.clone(),
-            group_size=16,
-            logical_dtype=weight.dtype,
-        )
-        model = nn.Linear(cols, rows, bias=False, device="cuda", dtype=torch.bfloat16).requires_grad_(False)
-        model.weight = nn.Parameter(weight, requires_grad=False)
-        a = torch.randn(2, cols, dtype=torch.bfloat16) * 0.1
-        b = torch.randn(rows, 2, dtype=torch.bfloat16) * 0.1
-        lora = Adapter({"weight": ParameterDelta.from_tensors(a=a, b=b)})
-
-        calls = 0
-        original_merge = parameter_update_impl.merge_lora_
-
-        def counted_merge(
-            target: torch.Tensor,
-            lora_b: torch.Tensor,
-            lora_a: torch.Tensor,
-            alpha: float,
-            *,
-            beta: float = 1.0,
-            rounding_seed: int | None = None,
-        ) -> None:
-            nonlocal calls
-            calls += 1
-            original_merge(
-                target,
-                lora_b,
-                lora_a,
-                alpha,
-                beta=beta,
-                rounding_seed=rounding_seed,
-            )
-
-        monkeypatch.setattr(parameter_update_impl, "merge_lora_", counted_merge)
-
-        assert merge_adapter(model, [(lora, 0.5), (lora, 0.5)], stochastic_rounding=False) == 1
-        assert calls == 1
-        expected_weight.addmm_(b.to("cuda"), a.to("cuda"), alpha=1.0)
-        torch.testing.assert_close(model.weight.data.dequantize(), expected_weight.dequantize(), rtol=0.1, atol=0.1)
-
-    def test_tied_alias_target_merges_shared_storage(self) -> None:
-        m = _make_tied_non_block_model(dtype=torch.float32)
-        base = m.embed.weight.detach().clone()
-        sd = {
-            "head.lora_A.weight": torch.randn(4, 16),
-            "head.lora_B.weight": torch.randn(16, 4),
-        }
-        lora = Adapter.from_state_dict(state_dict=sd)
-        factor = lora.targets["head.weight"]
-        a, b = _factor_tensors(factor)
-
-        merged = merge_adapter(m, [(lora, 0.25)])
-
-        expected = base.clone()
-        expected.addmm_(
-            b.to(dtype=expected.dtype),
-            a.to(dtype=expected.dtype),
-            alpha=0.25,
-        )
-        assert merged == 1
-        torch.testing.assert_close(m.embed.weight, expected)
-        torch.testing.assert_close(m.head.weight, expected)
-        assert m.head.weight is m.embed.weight
-
-    def test_duplicate_tied_alias_targets_raise_before_mutation(self) -> None:
-        m = _make_tied_non_block_model(dtype=torch.float32)
-        before = m.embed.weight.detach().clone()
-        sd = {
-            "embed.lora_A.weight": torch.randn(4, 16),
-            "embed.lora_B.weight": torch.randn(16, 4),
-            "head.lora_A.weight": torch.randn(4, 16),
-            "head.lora_B.weight": torch.randn(16, 4),
-        }
-
-        with pytest.raises(ValueError, match="Tied parameter aliases"):
-            merge_adapter(m, [(Adapter.from_state_dict(state_dict=sd), 1.0)])
-
-        torch.testing.assert_close(m.embed.weight, before)
-        assert m.head.weight is m.embed.weight
-
-    def test_unmatched_unsupported_tensor_subclass_is_ignored(self) -> None:
-        class UnknownTensor(torch.Tensor):
-            pass
-
-        class M(nn.Module):
-            def __init__(self) -> None:
-                super().__init__()
-                self.target = nn.Linear(16, 16, bias=False)
-                self.other = nn.Linear(16, 16, bias=False)
-                wrapped = torch.Tensor._make_subclass(
-                    UnknownTensor,
-                    torch.randn(16, 16),
-                    False,
-                )
-                self.other.weight = nn.Parameter(wrapped, requires_grad=False)
-
-        m = M().requires_grad_(False)
-        before = m.target.weight.detach().clone()
-        sd = {
-            "target.lora_A.weight": torch.randn(4, 16),
-            "target.lora_B.weight": torch.randn(16, 4),
-        }
-        lora = Adapter.from_state_dict(state_dict=sd)
-        factor = lora.targets["target.weight"]
-        a, b = _factor_tensors(factor)
-
-        merged = merge_adapter(m, [(lora, 0.5)])
-
-        expected = before.clone()
-        expected.addmm_(b, a, alpha=0.5)
-        assert merged == 1
-        torch.testing.assert_close(m.target.weight, expected)
-
-
 # ---------------------------------------------------------------------------
 # Cleanup invariants
 # ---------------------------------------------------------------------------
@@ -2879,7 +2209,7 @@ class TestLoRAResource:
         with cache.lease("lora:test") as lora2:
             assert lora2 is lora
 
-    def test_parameter_value_spec_builds_cached_resource(self) -> None:
+    def test_dense_adapter_spec_builds_cached_resource(self) -> None:
         value = torch.randn(2, 3)
         spec = AdapterSpec(
             key="adapter:value",
@@ -2887,13 +2217,13 @@ class TestLoRAResource:
             factory=lambda: {"target.weight": value},
         )
 
-        lora = spec.build_store()
+        adapter = spec.build_store()
 
-        assert tuple(lora.targets) == ("target.weight",)
-        target = lora.targets["target.weight"]
-        assert isinstance(target, ParameterValue)
-        assert not target.scale_with_strength
-        assert lora.cache_bytes == value.nbytes
+        assert tuple(adapter.targets) == ("target.weight",)
+        target = adapter.targets["target.weight"]
+        assert isinstance(target, _Delta)
+        assert target.dense is not None
+        assert adapter.cache_bytes == value.nbytes
 
     def test_lora_spec_propagates_partial_target_policy(self) -> None:
         spec = AdapterSpec(
@@ -3265,118 +2595,6 @@ class TestLoRAResource:
 # ---------------------------------------------------------------------------
 
 
-class TestMergeIntoMappedModel:
-    @pytest.mark.parametrize("shape", [(3, 4), (2, 3, 4)])
-    def test_mapped_target_is_copied_out_before_the_merge(self, tmp_path, shape) -> None:
-        base = torch.randn(shape)
-        path = tmp_path / "weights.bin"
-        flat = base.contiguous().view(torch.uint8)
-        path.write_bytes(ctypes.string_at(flat.data_ptr(), flat.nbytes))
-        mapped = torch.from_file(str(path), shared=False, size=base.numel(), dtype=torch.float32).reshape(shape)
-        model = nn.Module()
-        model.target = nn.Linear(4, 3, bias=False)
-        model.tied = nn.Linear(4, 3, bias=False)
-        model.target.weight = nn.Parameter(mapped, requires_grad=False)
-        model.tied.weight = model.target.weight
-        dense = torch.randn(3, 4)
-        adapter = Adapter.from_state_dict({"target.delta.weight": dense})
-
-        assert merge_adapter(model, [(adapter, 0.5)]) == 1
-
-        weight = model.target.weight
-        assert model.tied.weight is weight
-        assert weight.untyped_storage().resizable()
-        assert weight.data_ptr() != mapped.data_ptr()
-        assert not weight.requires_grad
-        torch.testing.assert_close(weight, base + 0.5 * dense)
-        # The mapping itself was never written.
-        torch.testing.assert_close(mapped, base)
-
-    @pytest.mark.parametrize("transpose", [False, True])
-    def test_distinct_parameter_objects_over_one_mapped_view_stay_tied(self, tmp_path, transpose) -> None:
-        base = torch.randn(3, 4)
-        path = tmp_path / "weights.bin"
-        flat = base.contiguous().view(torch.uint8)
-        path.write_bytes(ctypes.string_at(flat.data_ptr(), flat.nbytes))
-        mapped = torch.from_file(str(path), shared=False, size=12, dtype=torch.float32).reshape(3, 4)
-        if transpose:
-            mapped, base = mapped.T, base.T
-        model = nn.Module()
-        model.target = nn.Linear(base.shape[1], base.shape[0], bias=False)
-        model.tied = nn.Linear(base.shape[1], base.shape[0], bias=False)
-        model.target.weight = nn.Parameter(mapped, requires_grad=False)
-        model.tied.weight = nn.Parameter(mapped, requires_grad=False)
-        assert model.tied.weight is not model.target.weight
-        dense = torch.randn_like(base)
-        adapter = Adapter.from_state_dict({"target.delta.weight": dense})
-
-        assert merge_adapter(model, [(adapter, 0.5)]) == 1
-
-        assert model.tied.weight is model.target.weight
-        assert model.target.weight.untyped_storage().resizable()
-        torch.testing.assert_close(model.target.weight, base + 0.5 * dense)
-        torch.testing.assert_close(mapped, base)
-
-    def test_rejects_trainable_target_and_mixed_trainability_aliases(self) -> None:
-        mapped = torch.frombuffer(bytearray(24), dtype=torch.float32).reshape(2, 3)
-        model = nn.Sequential(nn.Linear(3, 2, bias=False), nn.Linear(3, 2, bias=False))
-        model[0].weight = nn.Parameter(mapped, requires_grad=False)
-        model[1].weight = nn.Parameter(mapped)
-        delta = Adapter.from_state_dict({"0.delta.weight": torch.ones_like(mapped)})
-
-        with pytest.raises(ValueError, match="requires_grad=False"):
-            merge_adapter(model, [(delta, 1.0)])
-        assert model[1].weight.requires_grad
-        assert not model[0].weight.requires_grad
-        torch.testing.assert_close(mapped, torch.zeros_like(mapped))
-
-        direct = nn.Linear(3, 2, bias=False)
-        before = direct.weight.detach().clone()
-        direct_delta = Adapter.from_state_dict({"weight": torch.ones_like(direct.weight)})
-        with pytest.raises(ValueError, match="requires_grad=False"):
-            merge_adapter(direct, [(direct_delta, 1.0)])
-        torch.testing.assert_close(direct.weight.detach(), before)
-
-    def test_adapter_copy_failure_precedes_all_writes(
-        self,
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        model = nn.Sequential(nn.Linear(3, 2, bias=False), nn.Linear(3, 2, bias=False)).requires_grad_(False)
-        first = model[0].weight.detach().clone()
-        borrowed = torch.frombuffer(bytearray(24), dtype=torch.float32).reshape(2, 3)
-        model[1].weight = nn.Parameter(borrowed, requires_grad=False)
-        delta = Adapter.from_state_dict({f"{i}.delta.weight": torch.ones(2, 3) for i in range(2)})
-        original_ensure = merge_impl.ensure_writable_cpu_param
-
-        def fail_second(param: nn.Parameter) -> nn.Parameter:
-            if param is model[1].weight:
-                raise RuntimeError("copy failure")
-            return original_ensure(param)
-
-        monkeypatch.setattr(merge_impl, "ensure_writable_cpu_param", fail_second)
-
-        with pytest.raises(RuntimeError, match="copy failure"):
-            merge_adapter(model, [(delta, 1.0)])
-        torch.testing.assert_close(model[0].weight, first)
-        torch.testing.assert_close(borrowed, torch.zeros_like(borrowed))
-
-    @pytest.mark.parametrize("external_buffer", [True, False], ids=["borrowed", "owned"])
-    def test_value_copy_must_be_independent(
-        self,
-        external_buffer: bool,
-    ) -> None:
-        source = torch.frombuffer(bytearray(24), dtype=torch.float32) if external_buffer else torch.empty(6)
-        source = source.reshape(2, 3).fill_(2.0)
-        model = nn.Linear(3, 2, bias=False, device="meta").requires_grad_(False)
-        value = Adapter.from_state_dict({"weight": source}, scale_parameter_values=True)
-
-        assert merge_adapter(model, [(value, 2.0)]) == 1
-        assert model.weight.untyped_storage().resizable()
-        assert model.weight.data_ptr() != source.data_ptr()
-        torch.testing.assert_close(model.weight, torch.full_like(source, 4.0))
-        torch.testing.assert_close(source, torch.full_like(source, 2.0))
-
-
 class TestIntrinsicLoRAScale:
     """``alpha / rank`` carried on the factor instead of folded into its tensors."""
 
@@ -3392,14 +2610,14 @@ class TestIntrinsicLoRAScale:
             sd["target.alpha"] = torch.tensor(alpha)
         return sd
 
-    def test_alpha_key_sets_the_scale_and_is_not_a_parameter_value(self) -> None:
+    def test_alpha_key_sets_the_scale_and_is_not_a_dense_entry(self) -> None:
         adapter = Adapter.from_state_dict(state_dict=self._state(alpha=8.0))
         assert set(adapter.targets) == {"target.weight"}
-        assert _require_factor(adapter.targets["target.weight"]).scaling == pytest.approx(2.0)
+        assert adapter.targets["target.weight"].lora_scale == pytest.approx(2.0)
 
     def test_absent_alpha_leaves_the_scaling_neutral(self) -> None:
         adapter = Adapter.from_state_dict(state_dict=self._state())
-        assert _require_factor(adapter.targets["target.weight"]).scaling == 1.0
+        assert adapter.targets["target.weight"].lora_scale == 1.0
 
     def test_each_factor_carries_its_own_alpha(self) -> None:
         """Alpha is per factor, like the factors themselves, not one value for the file."""
@@ -3412,15 +2630,21 @@ class TestIntrinsicLoRAScale:
             "second.alpha": torch.tensor(1.0),
         }
         targets = Adapter.from_state_dict(state_dict=sd).targets
-        assert _require_factor(targets["first.weight"]).scaling == pytest.approx(2.0)
-        assert _require_factor(targets["second.weight"]).scaling == pytest.approx(0.5)
+        assert targets["first.weight"].lora_scale == pytest.approx(2.0)
+        assert targets["second.weight"].lora_scale == pytest.approx(0.5)
 
     def test_strength_composes_with_the_intrinsic_scale(self) -> None:
-        factor = _require_factor(
-            Adapter.from_state_dict(state_dict=self._state(alpha=8.0)).targets["target.weight"]
+        adapter = Adapter.from_state_dict(state_dict=self._state(alpha=8.0))
+        delta = adapter.targets["target.weight"]
+        assert delta.lora_scale == pytest.approx(2.0)
+        overrides = plan_activation_overrides(
+            [(adapter, 3.0)],
+            {"target.weight": torch.zeros(16, 16)},
+            stochastic_rounding=False,
         )
-        assert factor.scaling == pytest.approx(2.0)
-        assert factor.scaled(3.0).coefficient == pytest.approx(6.0)
+        op = overrides["target.weight"].update
+        assert isinstance(op, MergeOp)
+        assert op._loras[0][2] == pytest.approx(6.0)
 
     @pytest.mark.parametrize("strength", [1.0, 0.5, 2.0])
     def test_a_merge_matches_pre_scaled_factors(self, strength: float) -> None:
@@ -3433,11 +2657,15 @@ class TestIntrinsicLoRAScale:
         }
 
         def merged(state: dict[str, torch.Tensor]) -> torch.Tensor:
-            factor = _require_factor(Adapter.from_state_dict(state_dict=state).targets["target.weight"])
+            adapter = Adapter.from_state_dict(state_dict=state)
             param = nn.Parameter(torch.zeros(16, 16), requires_grad=False)
-            transform = ParameterUpdate(lora_factors=[factor.scaled(strength)])
-            transform.validate_parameter(param)
-            transform.apply_parameter(param)
+            overrides = plan_activation_overrides(
+                [(adapter, strength)],
+                {"target.weight": param.data},
+                stochastic_rounding=False,
+            )
+            assert overrides["target.weight"].update is not None
+            overrides["target.weight"].update.apply_parameter(param)
             return param.detach()
 
         torch.testing.assert_close(merged(sd), merged(folded))
@@ -3494,10 +2722,10 @@ class TestIntrinsicLoRAScale:
         # are never read eagerly, keeping them handle-free and file-backed.
         entries["target.alpha"] = torch.tensor(float((state_dict.metadata() or {})["alpha"]))
         adapter = Adapter.from_state_dict(state_dict=entries)
-        factor = _require_factor(adapter.targets["target.weight"])
-        assert factor.scaling == pytest.approx(2.0)
-        a_ft = factor.a
-        b_ft = factor.b
+        delta = adapter.targets["target.weight"]
+        assert delta.lora_scale == pytest.approx(2.0)
+        a_ft = delta.lora_a
+        b_ft = delta.lora_b
         assert isinstance(a_ft, FileBackedTensor)
         assert isinstance(b_ft, FileBackedTensor)
         assert a_ft == state_dict["target.lora_A.weight"]

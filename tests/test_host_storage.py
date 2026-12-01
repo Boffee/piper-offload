@@ -5,11 +5,11 @@ import torch
 from torch import nn
 
 import piper_offload._host_weights as host_weights_module
-from piper_offload import ParameterValue
 from piper_offload._host_weights import (
     buffer_target_layout,
     capture_host_buffer,
     capture_host_param,
+    capture_host_value,
     storage_sources,
     weight_cache_bytes,
 )
@@ -26,7 +26,7 @@ def test_quantized_storage_is_complete_and_reuses_backing(
     kind: str,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    backing = ParameterValue.from_tensor(_make_quantized(kind)).backing
+    backing = capture_host_value(_make_quantized(kind))
     expected_bytes = weight_cache_bytes(backing)
     for fn_name in ("capture_host_param", "make_cpu_param", "materialize_cpu_param", "alloc_gpu_target"):
         monkeypatch.setattr(host_weights_module, fn_name, _unexpected_materialization)

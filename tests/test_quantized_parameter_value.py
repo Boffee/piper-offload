@@ -1,4 +1,4 @@
-"""Cross-format tests for quantized exact-name parameter values."""
+"""Cross-format tests for quantized adapter weights on meta targets."""
 
 import pytest
 import torch
@@ -6,19 +6,15 @@ from torch import nn
 
 from piper_offload import (
     Adapter,
-    LoRAFactor,
     ModelOffloader,
-    ParameterDelta,
-    ParameterValue,
     QuantizedCheckpointTensor,
-    merge_adapter,
 )
 from piper_offload._host_weights import (
     compute_dtype,
     logical_shape,
+    merge_capabilities,
     merge_dense_,
     param_representation,
-    validate_dense_merge,
 )
 from tests.conftest import activated_model
 
@@ -26,6 +22,7 @@ from tests.conftest import activated_model
 def _to_dense(tensor: torch.Tensor) -> torch.Tensor:
     dequantize = getattr(tensor, "dequantize", None)
     return dequantize() if callable(dequantize) else tensor.clone()
+
 
 CUDA = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 
@@ -42,40 +39,34 @@ def _make_quantized(kind: str) -> torch.Tensor:
         from tests.test_piper_nvfp4_adapter import _make_piper_nvfp4
 
         return _make_piper_nvfp4()[0]
-    elif kind == "piper-convrot-int8":
+    if kind == "piper-convrot-int8":
         from tests.test_piper_convrot_int8_adapter import _make_convrot
 
         return _make_convrot()
-    elif kind == "piper-convrot-nvfp4":
-        from tests.test_piper_convrot_nvfp4_adapter import (
-            _make_convrot_nvfp4,
-        )
+    if kind == "piper-convrot-nvfp4":
+        from tests.test_piper_convrot_nvfp4_adapter import _make_convrot_nvfp4
 
         return _make_convrot_nvfp4()[0]
-    else:
-        raise AssertionError(f"unknown quant kind {kind!r}")
+    raise AssertionError(f"unknown quant kind {kind!r}")
 
 
 @CUDA
 @pytest.mark.parametrize("kind", _QUANT_KINDS)
 @pytest.mark.parametrize("strength", [1.0, 0.5], ids=["exact", "scaled"])
-def test_quantized_parameter_value_uses_dense_merge_support(
+def test_quantized_adapter_weight_populates_and_scales_meta_target(
     kind: str,
     strength: float,
 ) -> None:
     source = _make_quantized(kind)
-    validate_dense_merge(source)
+    assert merge_capabilities(source).add
     dense_source = _to_dense(source).cpu()
 
-    adapter = Adapter.from_state_dict(
-        {"weight": source},
-        scale_parameter_values=True,
-    )
-    value = adapter.targets["weight"]
-    assert isinstance(value, ParameterValue)
+    adapter = Adapter.from_state_dict({"weight": source})
+    delta = adapter.targets["weight"]
+    assert delta.dense is not None
     model = nn.Module()
     model.weight = nn.Parameter(
-        torch.empty(logical_shape(value.backing), device="meta"),
+        torch.empty(logical_shape(delta.dense), device="meta"),
         requires_grad=False,
     )
     offloader = ModelOffloader.from_module(model)
@@ -92,7 +83,7 @@ def test_quantized_parameter_value_uses_dense_merge_support(
         dense_target = _to_dense(target).cpu()
 
     assert model.weight.is_meta
-    assert tuple(dense_target.shape) == logical_shape(value.backing)
+    assert tuple(dense_target.shape) == logical_shape(delta.dense)
     assert bool(torch.isfinite(dense_target).all())
     if strength == 1.0:
         torch.testing.assert_close(dense_target, dense_source)
@@ -102,59 +93,14 @@ def test_quantized_parameter_value_uses_dense_merge_support(
         assert scaled_error < unchanged_error
 
 
-@pytest.mark.parametrize("kind", _QUANT_KINDS)
-def test_quantized_parameter_value_permanent_scaling(kind: str) -> None:
-    source = _make_quantized(kind)
-    dense_source = _to_dense(source).cpu()
-    adapter = Adapter.from_state_dict(
-        {"weight": source},
-        scale_parameter_values=True,
-    )
-    value = adapter.targets["weight"]
-    assert isinstance(value, ParameterValue)
-    model = nn.Module()
-    model.weight = nn.Parameter(
-        torch.empty(logical_shape(value.backing), device="meta"),
-        requires_grad=False,
-    )
-
-    assert (
-        merge_adapter(
-            model,
-            [(adapter, 0.5)],
-            stochastic_rounding=False,
-        )
-        == 1
-    )
-
-    target = param_representation(model.weight)
-    assert type(target) is type(source)
-    dense_target = _to_dense(target).cpu()
-    scaled_error = (dense_target - dense_source * 0.5).abs().mean()
-    unchanged_error = (dense_target - dense_source).abs().mean()
-    assert scaled_error < unchanged_error
-
-
-def test_structured_parameter_value_dtype_is_representation_owned() -> None:
+def test_quantized_adapter_entry_dtype_cannot_be_recast() -> None:
     source = _make_quantized("piper-convrot-int8")
-    value = ParameterValue.from_tensor(
-        source,
-        dtype=source.dtype,
-    )
-
-    assert compute_dtype(value.backing) is source.dtype
-    adapter = Adapter.from_state_dict(
-        {"weight": source},
-        dtype=source.dtype,
-    )
-    captured_value = adapter.targets["weight"]
-    assert isinstance(captured_value, ParameterValue)
-    assert compute_dtype(captured_value.backing) is source.dtype
-    with pytest.raises(ValueError, match="Prequantize"):
-        ParameterValue.from_tensor(
-            source,
-            dtype=torch.float16,
-        )
+    adapter = Adapter.from_state_dict({"weight": source}, dtype=source.dtype)
+    captured = adapter.targets["weight"]
+    assert captured.dense is not None
+    assert compute_dtype(captured.dense) is source.dtype
+    with pytest.raises(ValueError, match="cannot cast"):
+        Adapter.from_state_dict({"weight": source}, dtype=torch.float16)
 
 
 @pytest.mark.parametrize("kind", ["piper-nvfp4", "piper-convrot-int8", "piper-convrot-nvfp4"])
@@ -191,63 +137,58 @@ def test_scaled_native_dense_merge_preserves_storage_calibration_and_seed(kind, 
     torch.testing.assert_close(_to_dense(source).float(), before)
 
 
-def test_parameter_value_propagates_transposed_quantized_not_implemented_error() -> None:
+def test_adapter_propagates_transposed_quantized_not_implemented_and_rejects_unknown_subclass() -> None:
     convrot = _make_quantized("piper-convrot-int8")
     with pytest.raises(NotImplementedError):
-        ParameterValue.from_tensor(convrot.t())
+        Adapter.from_state_dict({"weight": convrot.t()})
 
     class _UnknownTensor(torch.Tensor):
         pass
 
     unknown = torch.Tensor._make_subclass(_UnknownTensor, torch.ones(4), False)
     with pytest.raises(ValueError, match="unsupported"):
-        ParameterValue.from_tensor(unknown)
+        Adapter.from_state_dict({"weight": unknown})
 
 
-def test_direct_adapter_constructors_enforce_contiguous_pageable_cpu_storage() -> None:
+def test_adapter_normalizes_noncontiguous_and_pinned_inputs_to_pageable_host() -> None:
     noncontig_a = torch.randn(8, 4).t()
     contig_b = torch.randn(6, 4)
-    with pytest.raises(ValueError, match="contiguous"):
-        LoRAFactor(noncontig_a, contig_b)
-    with pytest.raises(ValueError, match="contiguous"):
-        ParameterDelta(dense=noncontig_a)
-    with pytest.raises(ValueError, match="contiguous"):
-        ParameterValue(noncontig_a)
-
-    # Factory constructors normalize non-contiguous inputs into contiguous host copies.
-    captured_lora = LoRAFactor.from_tensors(noncontig_a, contig_b)
-    assert isinstance(captured_lora.a, torch.Tensor) and captured_lora.a.is_contiguous()
-    captured_delta = ParameterDelta.from_tensors(dense=noncontig_a)
-    assert isinstance(captured_delta.dense, torch.Tensor) and captured_delta.dense.is_contiguous()
-    captured_val = ParameterValue.from_tensor(noncontig_a)
-    assert isinstance(captured_val.backing, torch.Tensor) and captured_val.backing.is_contiguous()
+    adapter = Adapter.from_state_dict(
+        {
+            "x.lora_A.weight": noncontig_a,
+            "x.lora_B.weight": contig_b,
+            "y.weight": noncontig_a,
+        }
+    )
+    dx = adapter.targets["x.weight"]
+    dy = adapter.targets["y.weight"]
+    assert isinstance(dx.lora_a, torch.Tensor) and dx.lora_a.is_contiguous()
+    assert isinstance(dy.dense, torch.Tensor) and dy.dense.is_contiguous()
 
     if torch.cuda.is_available():
         pinned_a = torch.randn(4, 8).pin_memory()
         pinned_b = torch.randn(6, 4).pin_memory()
-        with pytest.raises(ValueError, match="pageable"):
-            LoRAFactor(pinned_a, contig_b)
-        with pytest.raises(ValueError, match="pageable"):
-            ParameterDelta(dense=pinned_a)
-        with pytest.raises(ValueError, match="pageable"):
-            ParameterValue(pinned_a)
         convrot = _make_quantized("piper-convrot-int8")
         tensors, metadata = convrot.as_storage()
         pinned_slots = {k: v.pin_memory() for k, v in tensors.items()}
         pinned_qct = QuantizedCheckpointTensor(
             type(convrot), pinned_slots, metadata, logical_shape=tuple(convrot.shape)
         )
-        with pytest.raises(ValueError, match="pageable"):
-            ParameterValue(pinned_qct)
-
-        # Factory constructors copy pinned inputs into pageable host storage.
-        from_pinned_lora = LoRAFactor.from_tensors(pinned_a, pinned_b)
-        assert isinstance(from_pinned_lora.a, torch.Tensor) and not from_pinned_lora.a.is_pinned()
-        from_pinned_delta = ParameterDelta.from_tensors(dense=pinned_a)
-        assert isinstance(from_pinned_delta.dense, torch.Tensor) and not from_pinned_delta.dense.is_pinned()
-        from_pinned_val = ParameterValue.from_tensor(pinned_qct)
-        assert isinstance(from_pinned_val.backing, QuantizedCheckpointTensor)
+        from_pinned = Adapter.from_state_dict(
+            {
+                "x.lora_A.weight": pinned_a,
+                "x.lora_B.weight": pinned_b,
+                "y.weight": pinned_a,
+                "z.weight": pinned_qct,
+            }
+        )
+        px = from_pinned.targets["x.weight"]
+        py = from_pinned.targets["y.weight"]
+        pz = from_pinned.targets["z.weight"]
+        assert isinstance(px.lora_a, torch.Tensor) and not px.lora_a.is_pinned()
+        assert isinstance(py.dense, torch.Tensor) and not py.dense.is_pinned()
+        assert isinstance(pz.dense, QuantizedCheckpointTensor)
         assert all(
             isinstance(s, torch.Tensor) and not s.is_pinned()
-            for s in from_pinned_val.backing.storage.values()
+            for s in pz.dense.storage.values()
         )

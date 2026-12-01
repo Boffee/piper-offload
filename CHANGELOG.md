@@ -7,16 +7,29 @@ All notable changes to Piper Offload are documented here. Versions follow the po
 
 ### Breaking
 
+- Simplified the adapter and merge layer to activation-scoped CUDA merges
+  through `Adapter.from_state_dict()` and `AdapterSpec`:
+  - Removed permanent `merge_adapter()` and live-module merge paths.
+  - Removed direct adapter target classes and wrappers (`LoRAFactor`,
+    `ScaledLoRAFactor`, `ParameterDelta`, `ScaledParameterDelta`,
+    `ParameterValue`, `ScaledParameterValue`, `AdapterTarget`, and
+    `scale_parameter_values`) along with `lora.py`, `parameter_delta.py`,
+    `parameter_value.py`, `merge.py`, and `_parameter_update.py`.
+  - Collapsed dense deltas and replacements into unified additive deltas on bare
+    model parameter names: only `.lora_A.weight`, `.lora_B.weight`, and optional
+    `.alpha` are reserved suffixes (`.delta.weight` and `.delta.bias` are no
+    longer special); any other bare key is an additive dense delta (or a
+    quantized weight for `meta` parameters). Strength scales all active
+    contributions uniformly post-alpha, and any nonzero delta (dense, LoRA-only,
+    broadcast, or composed) targeting a `meta` parameter materializes it from
+    logical zeros in `meta.dtype`.
 - Renamed `CheckpointManifest` to `LazyStateDict`, `FileTensor` to `FileBackedTensor`,
   and `QuantizedEntry` to `QuantizedCheckpointTensor`. Both descriptors implement the
   `CheckpointTensor` protocol for logical output-row splits. Use `from_state_dict`
   in place of `from_entries` on `ModelStore` and `Adapter`, and pass
   `state_dict_factory=...` in place of `entries=...` on `ModelSpec`.
 - Breaking: Use `piper_offload.StateDictValue` for model and adapter capture in place of
-  `ModelEntry`, `AdapterEntry`, or the internal `HostEntry`. Use
-  `LoRAFactor.from_tensors()`, `ParameterDelta.from_tensors()`, and
-  `ParameterValue.from_tensor()` for both in-memory and file-backed inputs.
-  These replace the separate `from_entries()` and `from_entry()` constructors.
+  `ModelEntry`, `AdapterEntry`, or the internal `HostEntry`.
   The `piper_offload.entries` module moved to
   `piper_offload.quantized_checkpoint_tensor`. The top-level
   `piper_offload.QuantizedCheckpointTensor` import stays the same.
@@ -28,9 +41,6 @@ All notable changes to Piper Offload are documented here. Versions follow the po
   - Removed public `register_adapter` and top-level `TensorAdapter` exports;
     custom quantized formats integrate by implementing
     `piper_kernels.weights.QuantizedWeight`.
-  - `LoRAFactor` and `ParameterDelta` now store `torch.Tensor | FileBackedTensor`
-    directly instead of internal `HostParam` wrappers; `ParameterValue.backing`
-    holds the captured host weight directly.
 - Removed DTensor offload/projection/merge integration and the experimental
   in-process `SequentialExecutor` (`piper_offload.sequential`). The
   `piper_relay` multi-process `ProcessGroup` backend
@@ -58,6 +68,12 @@ All notable changes to Piper Offload are documented here. Versions follow the po
 
 ### Added
 
+- Added per-path `AdapterStrength = float | Mapping[str, float]` support in
+  `ModelOffloader.activate()` and `ModelCache.use()`. Mapping strengths resolve
+  per parameter via longest `.`-delimited segment prefix match (exact parameter
+  name > submodule > block > `""`), default unmatched paths to `0.0` (skipping
+  absent targets and leaving `meta` targets unpopulated), apply post-alpha, and
+  skip cache leasing when all entries are zero.
 - Added state-dict factories for resource specs. `ModelSpec(state_dict_factory=...)` binds
   `ModelStore.from_state_dict(state_dict_factory())` onto the shell returned by `factory`
   under `config`, so a `ModelCache` can cache a `LazyStateDict`-backed
@@ -67,24 +83,22 @@ All notable changes to Piper Offload are documented here. Versions follow the po
   (built with `Adapter.from_state_dict()`). Existing specs are unchanged.
 - Added handle-free store and adapter ingestion (`ModelStore.from_state_dict()`,
   `ModelStore.entry_names`, `ModelStore.schema()`, `EntrySchema`,
-  `Adapter.from_state_dict()`, `StateDictValue`, `LoRAFactor.from_tensors()`,
-  `ParameterDelta.from_tensors()`, `ParameterValue.from_tensor()`,
-  `QuantizedCheckpointTensor`):
+  `Adapter.from_state_dict()`, `StateDictValue`, `QuantizedCheckpointTensor`):
   `ModelStore.from_state_dict()` and `Adapter.from_state_dict()` construct reusable
   stores and adapters directly from `FileBackedTensor`, `QuantizedCheckpointTensor`, and frozen
   PyTorch tensor entries (plain or quantized) without retaining open file
   handles or reading weight payloads at construction (reading only small
   `<= 16`-byte `.alpha` scalars when present). `ModelStore.from_state_dict()`
   classifies parameters vs. buffers at `bind()`, keeps file-backed base weights
-  as lightweight resting `meta` shells while preserving partial LoRAs and
-  `ParameterValue` availability checks, validates file-backed
-  `cpu_validated_slots` (such as `row_widths`) before GPU decoding, and supports
-  session-owned CPU materialization with full rollback to resting `meta` on
-  deactivation or mid-install read errors. `Adapter.from_state_dict()` stages
-  file-backed LoRA, dense delta, and value updates for CUDA activation and
-  permanent `merge_adapter()` (including broadcasts onto resting-`meta`
-  file-backed bases). Also fixed `PinManager._transfer_uncached_file_tensor()`
-  to honor destination inference mode across buffered and staged fallback copies.
+  as lightweight resting `meta` shells while preserving physical vs. `meta`
+  adapter target checks, validates file-backed `cpu_validated_slots` (such as
+  `row_widths`) before GPU decoding, and supports session-owned CPU
+  materialization with full rollback to resting `meta` on deactivation or
+  mid-install read errors. `Adapter.from_state_dict()` stages file-backed LoRA,
+  dense delta, and quantized updates for CUDA activation (including broadcasts
+  onto resting-`meta` file-backed bases). Also fixed
+  `PinManager._transfer_uncached_file_tensor()` to honor destination inference
+  mode across buffered and staged fallback copies.
 - Added handle-free checkpoint ingestion primitives `FileRef`, `FileBackedTensor`,
   and `LazyStateDict` (exported from top-level `piper_offload`): `FileBackedTensor(file, offset, dtype, shape)` describes a
   contiguous payload at `offset` in a `FileRef`, deriving `nbytes` from its
@@ -125,7 +139,7 @@ All notable changes to Piper Offload are documented here. Versions follow the po
   packed `ConvRotTrellisTensor` at `2–6` bpw uniform and variable-row
   `row_widths`, `GgufTensor`, and custom `QuantizedWeight` subclasses) via
   `as_storage()` / `from_storage()`, covering CPU/CUDA inference, activation-time
-  GPU transcoding, and unscaled `ParameterValue` updates.
+  GPU transcoding, and quantized adapter entries targeting `meta` parameters.
 - Added host-memory staging primitives in `piper_offload.host_arena` (`HostSlabArena`,
   `ArenaAllocation`, `HostArenaStats`, and `PinnedBounceRing`), backed by direct
   file-slice I/O (`_direct_io`), platform-aligned host allocation and memory budget
@@ -234,8 +248,6 @@ All notable changes to Piper Offload are documented here. Versions follow the po
   or a per-run `vram_budget_bytes` override on `ModelOffloader.activate()` /
   `ModelCache.use()`, and note that `block_compile` now compiles standalone
   `offload_paths` units as well as `nn.ModuleList` blocks.
-- `merge_adapter()` now requires an unbound model and rejects models or
-  submodules owned by a live `ModelOffloader` before mutating any shared backing.
 - Removed permanent per-parameter GPU decode staging buffers for transcoded
   Trellis and GGUF weights in favor of transient stream-ordered scratch
   staging, and keyed GPU target pool layouts by active `ConvRotInt8Tensor`
@@ -257,7 +269,7 @@ All notable changes to Piper Offload are documented here. Versions follow the po
   `piper-offload[triton]`.
 - Breaking: Transposed `QuantizedWeight` tensors now raise
   `NotImplementedError` from `as_storage()` during offload capture,
-  `ParameterValue.from_tensor()`, and additive merge preflight.
+  `Adapter.from_state_dict()`, and additive merge preflight.
 - Breaking: Removed all standalone TorchAO weight format adapters
   (`Float8Adapter`, `StaticFloat8Adapter`, `Int8Adapter`,
   `Int4TilePackedAdapter`, `MxAdapter`, and TorchAO `Nvfp4Adapter`), along with
@@ -266,16 +278,13 @@ All notable changes to Piper Offload are documented here. Versions follow the po
   (`_stochastic_quantization`, `_triton_stochastic_quantization`). Piper Kernels
   `QuantizedWeight` subclasses (including GGUF and Trellis) remain supported
   without any `torchao` or `numpy` dependency.
-- Breaking: Removed `ParameterDeltaTransform` (`parameter_delta.py`),
-  `ParameterValueTransform` (`parameter_value.py`), `LoRATransform` (`lora.py`),
-  and the `piper_offload.parameter_transform` module; internalized
-  `ParameterTransform` in `piper_offload.host_module` and unified activation/merge
-  arithmetic in `_parameter_update.py`. Also removed unused submodule helpers
-  (`HostBufferTarget`, `HostModuleStore.capture()`, `include_*_names`,
-  `HostModuleLoadPlan.load_to_target()`, `buffer_names` on target allocation,
-  and `module_names.{parameter_names,buffer_names}`). Compose updates through
-  `Adapter`, `ParameterDelta`, `ParameterValue`, `LoRAFactor`, `merge_adapter()`,
-  `ModelOffloader`, and `ModelCache`.
+- Breaking: Removed `ParameterDeltaTransform`, `ParameterValueTransform`,
+  `LoRATransform`, and the `piper_offload.parameter_transform` module;
+  internalized `ParameterTransform` in `piper_offload.host_module`. Also removed
+  unused submodule helpers (`HostBufferTarget`, `HostModuleStore.capture()`,
+  `include_*_names`, `HostModuleLoadPlan.load_to_target()`, `buffer_names` on
+  target allocation, and `module_names.{parameter_names,buffer_names}`). Compose
+  updates through `Adapter`, `AdapterSpec`, `ModelOffloader`, and `ModelCache`.
 - Breaking: `Adapter.from_state_dict()` accepts both frozen PyTorch tensors and
   checkpoint descriptors. It validates every target before capturing any,
   applies the entry checks to in-memory `.alpha` scalars (rejecting

@@ -97,15 +97,11 @@ class AdapterSpec:
     model's compute dtype avoids conversion work during merge staging.
     Compatible complete pageable CPU allocations and non-empty views into
     non-resizable storage transfer to the resource, so the caller must not
-    mutate factory values after construction. The factory's reserved
-    LoRA- and delta-suffixed entries form additive updates; every other entry
-    is an exact parameter-name physical value used to populate a frozen
-    floating-point meta target.
-    ``allow_partial_targets`` ignores absent target names and, during merge,
-    skips deltas to meta parameters without an active complete value.
-    See :class:`Adapter` for composition with strict adapters.
-    ``scale_parameter_values`` opts complete values into adapter-strength
-    scaling; by default active parameter values remain unchanged.
+    mutate factory values after construction. Reserved ``.lora_A.weight``,
+    ``.lora_B.weight``, and ``.alpha`` entries form low-rank deltas; every
+    other entry is an exact parameter-name dense delta (or quantized weight for
+    a ``meta`` parameter). ``allow_partial_targets`` ignores targets absent
+    from the activated model.
     """
 
     key: str
@@ -113,7 +109,6 @@ class AdapterSpec:
     estimated_cache_bytes: int = 0
     dtype: torch.dtype | None = None
     allow_partial_targets: bool = False
-    scale_parameter_values: bool = False
 
     def build_store(self) -> Adapter:
         """Build and capture this reusable adapter resource."""
@@ -121,7 +116,6 @@ class AdapterSpec:
             self.factory(),
             dtype=self.dtype,
             allow_partial_targets=self.allow_partial_targets,
-            scale_parameter_values=self.scale_parameter_values,
         )
 
     def value(self, store: ResourceStore) -> Adapter:

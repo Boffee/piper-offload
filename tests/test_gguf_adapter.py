@@ -16,7 +16,6 @@ from piper_offload import (
     ModelStore,
     OffloadConfig,
     QuantizedCheckpointTensor,
-    merge_adapter,
     requires_activation,
 )
 from piper_offload._host_weights import (
@@ -34,9 +33,7 @@ from piper_offload._host_weights import (
     tensor_id,
     weight_cache_bytes,
 )
-from piper_offload._parameter_update import ParameterUpdate, build_parameter_transform
-from piper_offload.lora import ScaledLoRAFactor
-from piper_offload.parameter_delta import ParameterDelta
+from piper_offload._merge import MergeOp
 from tests._gguf_helpers import packed_q4_0, packed_q8_0
 
 CUDA = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
@@ -187,58 +184,6 @@ class TestGGUFSource:
         assert isinstance(param_representation(model.weight), GgufTensor)
 
 
-class TestPermanentMerge:
-    def test_rejects_before_mutating_another_parameter(self) -> None:
-        class Model(nn.Module):
-            def __init__(self, gguf_weight: nn.Parameter) -> None:
-                super().__init__()
-                self.first = nn.Linear(64, 64, bias=False)
-                self.second = nn.Linear(64, 64, bias=False)
-                self.second.weight = gguf_weight
-
-        weight, _packed, _quant_type = _quantized_weight(8)
-        model = Model(weight)
-        model.requires_grad_(False)
-        first_before = model.first.weight.detach().clone()
-        adapter = Adapter.from_state_dict(
-            {
-                "first.lora_A.weight": torch.randn(4, 64),
-                "first.lora_B.weight": torch.randn(64, 4),
-                "second.lora_A.weight": torch.randn(4, 64),
-                "second.lora_B.weight": torch.randn(64, 4),
-            }
-        )
-
-        with pytest.raises(ValueError, match="Permanent updates to .*GgufTensor"):
-            merge_adapter(model, [(adapter, 1.0)])
-
-        torch.testing.assert_close(model.first.weight, first_before)
-
-    def test_rejects_scaled_parameter_value(self) -> None:
-        weight, _packed, _quant_type = _quantized_weight(9)
-        model = nn.Linear(64, 64, bias=False, device="meta", dtype=torch.bfloat16)
-        model.weight.requires_grad_(False)
-        adapter = Adapter.from_state_dict({"weight": weight}, scale_parameter_values=True)
-
-        with pytest.raises(ValueError, match="Permanent updates to transcoded GgufTensor"):
-            merge_adapter(model, [(adapter, 0.5)])
-
-        assert model.weight.is_meta
-
-    def test_allows_exact_parameter_value(self) -> None:
-        weight, packed, quant_type = _quantized_weight(10)
-        model = nn.Linear(64, 64, bias=False, device="meta", dtype=torch.bfloat16)
-        model.weight.requires_grad_(False)
-        adapter = Adapter.from_state_dict({"weight": weight})
-
-        assert merge_adapter(model, [(adapter, 0.5)]) == 1
-
-        rep = param_representation(model.weight)
-        assert isinstance(rep, GgufTensor)
-        assert rep.quant_type == quant_type
-        torch.testing.assert_close(rep.packed, packed)
-
-
 class TestDirectConversion:
     @CUDA
     def test_external_parameter_activates_as_convrot(self) -> None:
@@ -285,7 +230,7 @@ class TestDirectConversion:
         model = nn.Linear(64, 64, bias=False, device="meta", dtype=torch.bfloat16)
         model.weight.requires_grad_(False)
         offloader = ModelOffloader.from_module(model)
-        adapter = Adapter.from_state_dict({"weight": weight}, scale_parameter_values=True)
+        adapter = Adapter.from_state_dict({"weight": weight})
 
         offloader.activate(
             "cuda",
@@ -338,8 +283,8 @@ class TestDirectConversion:
         a = torch.randn(rank, 64)
         b = torch.randn(64, rank)
         strength = 0.25
-        transform = ParameterUpdate(lora_factors=[ScaledLoRAFactor.from_tensors(a, b, strength)])
-        transform.validate_host_param(backing)
+        transform = MergeOp(loras=[(a, b, strength)])
+        transform.validate(backing)
         target = alloc_gpu_target(backing, torch.device("cuda"))
         active = target.param
         copy_to_gpu(backing, target)
@@ -362,13 +307,8 @@ class TestDirectConversion:
         backing = capture_host_param(weight, repoint_plain=False)
         dense = torch.randn(64, 64)
         strength = 0.125
-        transform = build_parameter_transform(
-            [ParameterDelta.from_tensors(dense=dense).scaled(strength)],
-            source_scale=1.0,
-            stochastic_rounding=False,
-            target_key="",
-        )
-        transform.validate_host_param(backing)
+        transform = MergeOp(denses=[(dense, strength)])
+        transform.validate(backing)
         target = alloc_gpu_target(backing, torch.device("cuda"))
         active = target.param
         copy_to_gpu(backing, target)

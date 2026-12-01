@@ -15,11 +15,8 @@ from piper_offload import (
     ModelOffloader,
     ModelStore,
     OffloadConfig,
-    ParameterValue,
     QuantizedCheckpointTensor,
-    ScaledLoRAFactor,
     derive_seed,
-    merge_adapter,
 )
 from piper_offload._host_weights import (
     HostWeight,
@@ -31,15 +28,14 @@ from piper_offload._host_weights import (
     logical_shape,
     make_cpu_param,
     materialize_cpu_param,
+    merge_capabilities,
     merge_dense_,
     storage_sources,
     target_layout,
     tensor_id,
-    validate_dense_merge,
-    validate_lora_merge,
     weight_cache_bytes,
 )
-from piper_offload._parameter_update import ParameterUpdate
+from piper_offload._merge import MergeOp, plan_activation_overrides
 from piper_offload.host_module import HostModuleStore
 from tests.conftest import activated_model, resident_instance
 
@@ -307,9 +303,9 @@ class TestPiperConvRotInt8Adapter:
         param = nn.Parameter(convrot, requires_grad=False)
         a = torch.randn(rank, cols)
         b = torch.randn(rows, rank)
-        transform = ParameterUpdate(
-            lora_factors=[ScaledLoRAFactor.from_tensors(a, b, 0.5)],
-            source_scale=beta,
+        transform = MergeOp(
+            loras=[(a, b, 0.5)],
+            beta=beta,
         )
         original_param = param
         qdata_ptr = param.data.qdata.data_ptr()
@@ -323,7 +319,7 @@ class TestPiperConvRotInt8Adapter:
             alpha=0.5,
         )
 
-        transform.validate_parameter(param)
+        transform.validate(convrot)
         transform.apply_parameter(param)
 
         assert param is original_param
@@ -343,12 +339,10 @@ class TestPiperConvRotInt8Adapter:
             torch.randn(rows, cols, dtype=torch.bfloat16),
             group_size=64,
         )
-        model = nn.Module()
-        model.lin = nn.Linear(cols, rows, bias=False, dtype=torch.bfloat16)
-        model.lin.weight = nn.Parameter(convrot, requires_grad=False)
+        param = nn.Parameter(convrot, requires_grad=False)
         dense = torch.randn(rows, cols)
         strength = -0.25
-        state_dict = {"lin.delta.weight": dense}
+        state_dict: dict[str, torch.Tensor] = {"lin.weight": dense}
         expected_update = torch.zeros(rows, cols, dtype=convrot.dtype)
         expected_update.add_(dense.to(convrot.dtype), alpha=strength)
         if with_lora:
@@ -367,23 +361,21 @@ class TestPiperConvRotInt8Adapter:
         expected.add_(expected_update)
         qdata_ptr = convrot.qdata.data_ptr()
         scale_ptr = convrot.scale.data_ptr()
-        adapter = Adapter.from_state_dict(
-            state_dict,
+        adapter = Adapter.from_state_dict(state_dict)
+        host = capture_host_param(param, repoint_plain=False)
+        overrides = plan_activation_overrides(
+            [(adapter, strength)],
+            {"lin.weight": host},
+            stochastic_rounding=False,
         )
+        ovr = overrides["lin.weight"]
+        assert ovr.update is not None
+        ovr.update.apply_parameter(param)
 
-        assert (
-            merge_adapter(
-                model,
-                [(adapter, strength)],
-                stochastic_rounding=False,
-            )
-            == 1
-        )
-
-        assert model.lin.weight.data.qdata.data_ptr() == qdata_ptr
-        assert model.lin.weight.data.scale.data_ptr() == scale_ptr
-        assert torch.equal(model.lin.weight.data.qdata, expected.qdata)
-        assert torch.equal(model.lin.weight.data.scale, expected.scale)
+        assert param.data.qdata.data_ptr() == qdata_ptr
+        assert param.data.scale.data_ptr() == scale_ptr
+        assert torch.equal(param.data.qdata, expected.qdata)
+        assert torch.equal(param.data.scale, expected.scale)
 
     @pytest.mark.parametrize("beta", [1.0, -0.5])
     def test_dense_merge_forwards_coefficients_and_rounding_seed(
@@ -429,44 +421,7 @@ class TestPiperConvRotInt8Adapter:
 
         assert calls == [(0.125, beta, 456)]
 
-    @pytest.mark.parametrize("scale_with_strength", [False, True])
-    def test_parameter_value_permanent_merge_preserves_representation(
-        self,
-        scale_with_strength: bool,
-    ) -> None:
-        source = _make_convrot()
-        strength = -0.25
-        adapter = Adapter.from_state_dict(
-            {"weight": source},
-            scale_parameter_values=scale_with_strength,
-        )
-        value = adapter.targets["weight"]
-        assert isinstance(value, ParameterValue)
-        backing = make_cpu_param(value.backing).data
-        expected = _scaled_value_reference(source, strength if scale_with_strength else 1.0)
-        model = nn.Module()
-        model.weight = nn.Parameter(
-            torch.empty(source.shape, device="meta"),
-            requires_grad=False,
-        )
-
-        assert (
-            merge_adapter(
-                model,
-                [(adapter, strength)],
-                stochastic_rounding=False,
-            )
-            == 1
-        )
-
-        actual = model.weight.data
-        assert isinstance(actual, _convrot_cls())
-        assert actual.qdata.data_ptr() != backing.qdata.data_ptr()
-        assert actual.scale.data_ptr() != backing.scale.data_ptr()
-        assert torch.equal(actual.qdata, expected.qdata)
-        assert torch.equal(actual.scale, expected.scale)
-
-    def test_scaled_parameter_value_forwards_stochastic_rounding_seed(
+    def test_scaled_quantized_weight_forwards_stochastic_rounding_seed(
         self,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
@@ -480,43 +435,14 @@ class TestPiperConvRotInt8Adapter:
             return original_add(target, other, alpha=alpha, beta=beta, rounding_seed=rounding_seed)
 
         monkeypatch.setattr(convrot_cls, "add_", recording_add)
-        adapter = Adapter.from_state_dict(
-            {"weight": source},
-            scale_parameter_values=True,
-        )
-        model = nn.Module()
-        model.weight = nn.Parameter(
-            torch.empty(source.shape, device="meta"),
-            requires_grad=False,
-        )
-
-        assert merge_adapter(model, [(adapter, 0.5)]) == 1
+        adapter = Adapter.from_state_dict({"weight": source})
+        hosts = {"weight": torch.empty(source.shape, device="meta")}
+        overrides = plan_activation_overrides([(adapter, 0.5)], hosts, stochastic_rounding=True)
+        ovr = overrides["weight"]
+        assert ovr.source is not None and ovr.update is not None
+        param = nn.Parameter(source.clone(), requires_grad=False)
+        ovr.update.apply_parameter(param)
         assert seeds == [derive_seed("weight", 0)]
-
-    def test_merge_lora_merges_convrot_weight(self) -> None:
-        convrot_cls = _convrot_cls()
-        model = nn.Module()
-        model.lin = nn.Linear(64, 8, bias=False, dtype=torch.bfloat16)
-        model.lin.weight = nn.Parameter(
-            convrot_cls.from_hp(
-                torch.zeros(8, 64, dtype=torch.bfloat16),
-                group_size=64,
-            ),
-            requires_grad=False,
-        )
-        original_qdata = model.lin.weight.data.qdata.clone()
-        lora = Adapter.from_state_dict(
-            state_dict={
-                "lin.lora_A.weight": torch.ones(4, 64),
-                "lin.lora_B.weight": torch.ones(8, 4),
-            }
-        )
-
-        merged = merge_adapter(model, [(lora, 1.0)])
-
-        assert merged == 1
-        assert isinstance(model.lin.weight.data, convrot_cls)
-        assert not torch.equal(model.lin.weight.data.qdata, original_qdata)
 
     def test_stochastic_merge_forwards_seed_to_piper_addmm(
         self,
@@ -546,29 +472,19 @@ class TestPiperConvRotInt8Adapter:
             )
 
         monkeypatch.setattr(convrot_cls, "addmm_", recording_addmm)
-        model = nn.Module()
-        model.lin = nn.Linear(64, 8, bias=False, dtype=torch.bfloat16)
-        model.lin.weight = nn.Parameter(
-            convrot_cls.from_hp(
-                torch.zeros(8, 64, dtype=torch.bfloat16),
-                group_size=64,
-            ),
-            requires_grad=False,
-        )
+        weight = convrot_cls.from_hp(torch.zeros(8, 64, dtype=torch.bfloat16), group_size=64)
+        param = nn.Parameter(weight, requires_grad=False)
+        host = capture_host_param(param, repoint_plain=False)
         lora = Adapter.from_state_dict(
             state_dict={
                 "lin.lora_A.weight": torch.ones(4, 64),
                 "lin.lora_B.weight": torch.ones(8, 4),
             }
         )
-
-        merged = merge_adapter(
-            model,
-            [(lora, 1.0)],
-            stochastic_rounding=True,
-        )
-
-        assert merged == 1
+        overrides = plan_activation_overrides([(lora, 1.0)], {"lin.weight": host}, stochastic_rounding=True)
+        ovr = overrides["lin.weight"]
+        assert ovr.update is not None
+        ovr.update.apply_parameter(param)
         assert rounding_seeds == [derive_seed("lin.weight", 0)]
 
     def test_stochastic_merge_replays(self) -> None:
@@ -586,34 +502,18 @@ class TestPiperConvRotInt8Adapter:
         }
 
         def run() -> tuple[torch.Tensor, torch.Tensor]:
-            model = nn.Module()
-            model.lin = nn.Linear(
-                64,
-                8,
-                bias=False,
-                dtype=torch.bfloat16,
-            )
-            model.lin.weight = nn.Parameter(
-                convrot_cls.from_hp(weight.clone(), group_size=64),
-                requires_grad=False,
-            )
+            param = nn.Parameter(convrot_cls.from_hp(weight.clone(), group_size=64), requires_grad=False)
+            host = capture_host_param(param, repoint_plain=False)
             lora = Adapter.from_state_dict(
-                state_dict={
-                    key: value.clone()
-                    for key, value in state_dict.items()
-                }
+                state_dict={key: value.clone() for key, value in state_dict.items()}
             )
-            assert (
-                merge_adapter(
-                    model,
-                    [(lora, 0.125)],
-                    stochastic_rounding=True,
-                )
-                == 1
-            )
+            overrides = plan_activation_overrides([(lora, 0.125)], {"lin.weight": host}, stochastic_rounding=True)
+            ovr = overrides["lin.weight"]
+            assert ovr.update is not None
+            ovr.update.apply_parameter(param)
             return (
-                model.lin.weight.data.qdata.clone(),
-                model.lin.weight.data.scale.clone(),
+                param.data.qdata.clone(),
+                param.data.scale.clone(),
             )
 
         first = run()
@@ -624,8 +524,8 @@ class TestPiperConvRotInt8Adapter:
     def test_advertises_merge_capabilities(self) -> None:
         source = _make_convrot()
 
-        validate_lora_merge(source)
-        validate_dense_merge(source)
+        caps = merge_capabilities(source)
+        assert caps.addmm and caps.add and not caps.broadcast
 
     @CUDA
     def test_allocate_copy_and_reconstruct_gpu_wrapper(self) -> None:
@@ -686,10 +586,7 @@ class TestPiperConvRotInt8Adapter:
             device="meta",
         )
         model.requires_grad_(False)
-        value = Adapter.from_state_dict(
-            {"weight": source},
-            scale_parameter_values=True,
-        )
+        value = Adapter.from_state_dict({"weight": source})
         offloader = ModelOffloader.from_module(
             model,
         )
@@ -837,8 +734,7 @@ class TestPiperConvRotInt8Adapter:
             {
                 f"blocks.{idx}.weight": source
                 for idx, source in enumerate(sources)
-            },
-            scale_parameter_values=True,
+            }
         )
         model = M()
         compile_config = (

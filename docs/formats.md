@@ -2,8 +2,8 @@
 
 Piper Offload manages capture, movement, and reconstruction of each supported
 weight representation. Offloading a format does not imply that it supports
-additive updates. See [adapters](adapters.md) for applying LoRA, deltas, and
-complete values, [streaming](streaming.md) for execution modes, and the
+additive updates. See [adapters](adapters.md) for applying LoRA, dense deltas,
+and optional `meta` weights, [streaming](streaming.md) for execution modes, and the
 [README](../README.md) for the starting point.
 
 ## Choose a supported representation
@@ -63,14 +63,16 @@ in-place LoRA (`addmm_`) and dense (`add_`) merges on contiguous 2-D matrices;
 3-D `(E, M, K)` MoE `PiperNVFP4Tensor` weights and 5-D Conv3D
 `ConvRotInt8Tensor` weights (`[out, in, 3, 3, 3]`) move for inference without
 additive merges. `ConvRotTrellisTensor` weights and arbitrary custom
-`QuantizedWeight` subclasses also move for inference (and accept unscaled
-complete parameter values via `ParameterValue`) while rejecting additive merges
+`QuantizedWeight` subclasses also move for inference (and can populate `meta`
+parameters unmodified at `strength == 1.0`) while rejecting additive merges
 cleanly during preflight without mutating weights.
 
-Complete [parameter values](adapters.md#populate-optional-meta-parameters)
-can copy supported physical representations even when additive merge is
-unavailable. Scaling and mixed-update requirements belong to the
-[composition contract](adapters.md#populate-optional-meta-parameters).
+Quantized adapter weights targeting
+[optional meta parameters](adapters.md#populate-optional-meta-parameters)
+can copy or transcode supported physical representations at `strength == 1.0`
+even when additive merge is unavailable. Scaling and mixed-update requirements
+belong to the
+[meta materialization contract](adapters.md#populate-optional-meta-parameters).
 
 ## Format details
 
@@ -163,8 +165,8 @@ weights of the same active layout. The logical input width must be divisible by
 Direct conversion supports F32, F16, BF16, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0,
 Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, IQ4_NL, and IQ4_XS. The `gguf` extra adds Triton
 (on Windows; Linux PyTorch supplies Triton) alongside the core `piper-kernels`
-dependency for this conversion. LoRA and dense updates apply to the
-active ConvRot target; permanent merge cannot modify the packed GGUF source.
+dependency for this conversion. LoRA and dense updates apply during CUDA
+activation to the active ConvRot target.
 
 ## Load trellis-coded weights
 
@@ -189,8 +191,7 @@ execution depending on whether weights stay packed on GPU or decode into
   a reusable `ConvRotInt8Tensor` target (preserving `act_per_tensor_scale` and
   sharing VRAM pool slots across bitrates, block sizes, and row-width
   distributions). LoRA and dense updates apply to the transcoded active target;
-  CPU activation and permanent additive/scaled merges are rejected cleanly
-  during preflight.
+  CPU activation is rejected cleanly during preflight.
 
 ## Custom formats and multi-GPU relay
 

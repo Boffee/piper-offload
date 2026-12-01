@@ -14,7 +14,7 @@ from typing import cast
 import torch
 from torch import nn
 
-from .adapter import resolve_adapter_strengths
+from .adapter import AdapterStrength, resolve_adapter_strengths
 from .device_transfer import DeviceTransferContext
 from .offload_config import _USE_CONFIG_BUDGET, _UseConfigBudget
 from .resource_cache import ResourceCache
@@ -45,7 +45,7 @@ class ModelCache(ResourceCache):
         *,
         device: torch.device | str,
         adapter_specs: Sequence[AdapterSpec] = (),
-        adapter_strengths: Sequence[float] | None = None,
+        adapter_strengths: Sequence[AdapterStrength] | None = None,
         stochastic_rounding: bool = True,
         vram_budget_bytes: int | _UseConfigBudget | None = _USE_CONFIG_BUDGET,
         vram_budget: VramBudget | None = None,
@@ -62,13 +62,14 @@ class ModelCache(ResourceCache):
         at ``min(vram_budget_bytes, dynamic_ceiling)``; ``transfer_context``
         shares an open per-device :class:`DeviceTransferContext` matching
         ``device``.
-        ``adapter_strengths`` defaults to one for each adapter and, when
-        supplied, must have the same length as ``adapter_specs``. Repeated resource keys
-        contribute once per occurrence. Exact-zero strengths are inactive and
+        ``adapter_strengths`` defaults to ``1.0`` for each adapter and, when
+        supplied, must have the same length as ``adapter_specs``. Each entry
+        may be a scalar ``float`` or a longest-prefix per-path
+        ``Mapping[str, float]``. Repeated resource keys contribute once per
+        occurrence. Exact-zero (or all-zero mapping) strengths are inactive and
         their adapter resources are not leased. ``stochastic_rounding`` is
         forwarded to the model activation's merge path and defaults to
-        stochastic requantization for quantized delta targets and scaled
-        quantized parameter values.
+        stochastic requantization for quantized merge targets.
         """
         active = resolve_adapter_strengths(adapter_specs, adapter_strengths)
         # Hold active adapters before model admission can evict them.

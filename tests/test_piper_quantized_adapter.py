@@ -21,22 +21,20 @@ from piper_offload import (
     ModelSpec,
     ModelStore,
     OffloadConfig,
-    ParameterDelta,
     QuantizedCheckpointTensor,
-    merge_adapter,
     requires_activation,
 )
 from piper_offload._host_weights import (
     capture_host_param,
     gpu_target_bytes,
     make_cpu_param,
+    merge_capabilities,
     storage_sources,
     target_layout,
     tensor_id,
-    validate_dense_merge,
-    validate_lora_merge,
     weight_cache_bytes,
 )
+from piper_offload._merge import plan_activation_overrides
 from tests.conftest import activated_model, offloaded_units, resident_instance
 
 CUDA = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
@@ -351,10 +349,9 @@ class TestConvRotTrellisOffload:
         model.requires_grad_(False)
         x = torch.randn(2, 64, dtype=torch.bfloat16)
         with torch.inference_mode():
-            expected_cpu = F.linear(x, w_new)
             expected_deq = F.linear(x, w_new.dequantize())
 
-        val_adapter = Adapter.from_state_dict({"w": w_new}, scale_parameter_values=False)
+        val_adapter = Adapter.from_state_dict({"w": w_new})
         if torch.cuda.is_available():
             offloader = ModelOffloader.from_module(model)
             expected_cuda = F.linear(x.cuda(), w_new.cuda()).cpu()
@@ -362,16 +359,6 @@ class TestConvRotTrellisOffload:
                 assert isinstance(model.w.data, ConvRotTrellisTensor) and model.w.is_cuda
                 torch.testing.assert_close(F.linear(x.cuda(), model.w).cpu(), expected_cuda, rtol=0, atol=0)
                 torch.testing.assert_close(F.linear(x.cuda(), model.w).cpu(), expected_deq, rtol=2e-2, atol=2e-2)
-
-        cpu_model = nn.Module()
-        cpu_model.w = nn.Parameter(
-            torch.empty((32, 64), dtype=torch.bfloat16, device="meta"), requires_grad=False
-        )
-        cpu_model.requires_grad_(False)
-        merge_adapter(cpu_model, [(val_adapter, 1.0)])
-        assert isinstance(cpu_model.w.data, ConvRotTrellisTensor) and cpu_model.w.device.type == "cpu"
-        torch.testing.assert_close(F.linear(x, cpu_model.w), expected_cpu, rtol=0, atol=0)
-        torch.testing.assert_close(F.linear(x, cpu_model.w), expected_deq, rtol=2e-2, atol=2e-2)
 
     def test_preflight_rejections_preserve_sibling_weights(self) -> None:
         w = _make_trellis_weight(32, 64, bpw=4, group_size=64, seed=61)
@@ -407,11 +394,9 @@ class TestConvRotTrellisOffload:
         net = MixedNet()
         plain_before = net.plain.weight.detach().clone()
 
-        dense = Adapter({
-            "plain.weight": ParameterDelta.from_tensors(dense=torch.randn(32, 64, dtype=torch.bfloat16) * 0.1),
-            "trellis.weight": ParameterDelta.from_tensors(
-                dense=torch.randn(32, 64, dtype=torch.bfloat16) * 0.1
-            ),
+        dense = Adapter.from_state_dict({
+            "plain.weight": torch.randn(32, 64, dtype=torch.bfloat16) * 0.1,
+            "trellis.weight": torch.randn(32, 64, dtype=torch.bfloat16) * 0.1,
         })
         lora = Adapter.from_state_dict({
             "plain.lora_A.weight": torch.randn(4, 64, dtype=torch.bfloat16) * 0.1,
@@ -419,18 +404,15 @@ class TestConvRotTrellisOffload:
             "trellis.lora_A.weight": torch.randn(4, 64, dtype=torch.bfloat16) * 0.1,
             "trellis.lora_B.weight": torch.randn(32, 4, dtype=torch.bfloat16) * 0.1,
         })
+        offloader = ModelOffloader.from_module(net)
         for upd in (dense, lora):
             with pytest.raises(ValueError, match="ConvRotTrellisTensor does not support in-place"):
-                merge_adapter(net, [(upd, 0.5)])
-            torch.testing.assert_close(net.plain.weight, plain_before)
-
-        if torch.cuda.is_available():
-            offloader = ModelOffloader.from_module(net)
-            for upd in (dense, lora):
+                plan_activation_overrides([(upd, 0.5)], offloader._partition.host_params())
+            if torch.cuda.is_available():
                 with pytest.raises(ValueError, match="ConvRotTrellisTensor does not support in-place"):
                     offloader.activate("cuda", adapters=[upd], adapter_strengths=[0.5])
                 assert offloader.active_device is None
-                torch.testing.assert_close(net.plain.weight, plain_before)
+            torch.testing.assert_close(net.plain.weight, plain_before)
 
     def test_non_integer_bpw_byte_accounting_and_scaled_value_rejection(self) -> None:
         w_frac = _make_trellis_weight(
@@ -455,17 +437,17 @@ class TestConvRotTrellisOffload:
             with activated_model(offloader, "cuda") as active, torch.inference_mode():
                 torch.testing.assert_close(active(x.cuda()).cpu(), expected_cuda, rtol=0, atol=0)
 
-        scaled = Adapter.from_state_dict({"w": w_frac}, scale_parameter_values=True)
+        scaled = Adapter.from_state_dict({"w": w_frac})
         meta_m = nn.Module()
         meta_m.w = nn.Parameter(
             torch.empty((32, 64), dtype=torch.bfloat16, device="meta"), requires_grad=False
         )
         meta_m.requires_grad_(False)
+        meta_off = ModelOffloader.from_module(meta_m)
         with pytest.raises(ValueError, match="ConvRotTrellisTensor does not support in-place"):
-            merge_adapter(meta_m, [(scaled, 0.5)])
+            plan_activation_overrides([(scaled, 0.5)], meta_off._partition.host_params())
         assert meta_m.w.is_meta
         if torch.cuda.is_available():
-            meta_off = ModelOffloader.from_module(meta_m)
             with pytest.raises(ValueError, match="ConvRotTrellisTensor does not support in-place"):
                 meta_off.activate("cuda", adapters=[scaled], adapter_strengths=[0.5])
             assert meta_off.active_device is None and meta_m.w.is_meta
@@ -569,22 +551,11 @@ class TestCustomQuantizedWeightSubclass:
             13,
             extra_scale=extra,
         )
-        val_adapter = Adapter.from_state_dict({"blocks.0.weight": w_new}, scale_parameter_values=False)
+        val_adapter = Adapter.from_state_dict({"blocks.0.weight": w_new})
         if torch.cuda.is_available():
             _assert_custom_subclass_cuda_lifecycle(
                 store, shell_stream, offloader, val_adapter, w_new, x, expected
             )
-
-        cpu_target = _TrellisNet(
-            out_features=16,
-            in_features=32,
-            weights=[torch.empty((16, 32), dtype=torch.bfloat16, device="meta")],
-        )
-        merge_adapter(cpu_target, [(val_adapter, 1.0)])
-        updated = cast(_SyntheticQuantizedWeight, cpu_target.blocks[0].weight.data)
-        assert isinstance(updated, _SyntheticQuantizedWeight) and updated.tag == 13
-        with torch.inference_mode():
-            torch.testing.assert_close(cpu_target(x), F.linear(x, w_new.dequantize()), rtol=0, atol=0)
 
     def test_custom_subclass_rejects_merges_sharding_transpose_and_non_contiguous(self) -> None:
         w = _SyntheticQuantizedWeight(
@@ -618,11 +589,9 @@ class TestCustomQuantizedWeightSubclass:
 
         net = MixedNet()
         plain_before = net.plain.weight.detach().clone()
-        dense = Adapter({
-            "plain.weight": ParameterDelta.from_tensors(dense=torch.randn(16, 32, dtype=torch.bfloat16) * 0.1),
-            "custom.weight": ParameterDelta.from_tensors(
-                dense=torch.randn(16, 32, dtype=torch.bfloat16) * 0.1
-            ),
+        dense = Adapter.from_state_dict({
+            "plain.weight": torch.randn(16, 32, dtype=torch.bfloat16) * 0.1,
+            "custom.weight": torch.randn(16, 32, dtype=torch.bfloat16) * 0.1,
         })
         lora = Adapter.from_state_dict({
             "plain.lora_A.weight": torch.randn(4, 32, dtype=torch.bfloat16) * 0.1,
@@ -630,18 +599,15 @@ class TestCustomQuantizedWeightSubclass:
             "custom.lora_A.weight": torch.randn(4, 32, dtype=torch.bfloat16) * 0.1,
             "custom.lora_B.weight": torch.randn(16, 4, dtype=torch.bfloat16) * 0.1,
         })
+        offloader = ModelOffloader.from_module(net)
         for upd in (dense, lora):
             with pytest.raises(ValueError, match="_SyntheticQuantizedWeight does not support in-place"):
-                merge_adapter(net, [(upd, 0.5)])
-            torch.testing.assert_close(net.plain.weight, plain_before)
-
-        if torch.cuda.is_available():
-            offloader = ModelOffloader.from_module(net)
-            for upd in (dense, lora):
+                plan_activation_overrides([(upd, 0.5)], offloader._partition.host_params())
+            if torch.cuda.is_available():
                 with pytest.raises(ValueError, match="_SyntheticQuantizedWeight does not support in-place"):
                     offloader.activate("cuda", adapters=[upd], adapter_strengths=[0.5])
                 assert offloader.active_device is None
-                torch.testing.assert_close(net.plain.weight, plain_before)
+            torch.testing.assert_close(net.plain.weight, plain_before)
 
     def test_optional_slot_tensor_id_isolation_and_subclass_defense_in_depth(self) -> None:
         torch.manual_seed(111)
@@ -707,14 +673,15 @@ class TestCustomQuantizedWeightSubclass:
             torch.bfloat16,
             5,
         )
-        scaled_custom = Adapter.from_state_dict({"blocks.0.weight": synth_w}, scale_parameter_values=True)
+        scaled_custom = Adapter.from_state_dict({"blocks.0.weight": synth_w})
         meta_custom = _TrellisNet(
             out_features=16,
             in_features=32,
             weights=[torch.empty((16, 32), dtype=torch.bfloat16, device="meta")],
         )
+        meta_off = ModelOffloader.from_module(meta_custom)
         with pytest.raises(ValueError, match="_SyntheticQuantizedWeight does not support in-place"):
-            merge_adapter(meta_custom, [(scaled_custom, 0.5)])
+            plan_activation_overrides([(scaled_custom, 0.5)], meta_off._partition.host_params())
         assert meta_custom.blocks[0].weight.is_meta
 
     def test_quantized_subclass_merge_rejection_and_single_pass_as_storage(
@@ -751,11 +718,8 @@ class TestCustomQuantizedWeightSubclass:
             is_swizzled_scales=False,
         )
         for sub_weight in (sub_int8, sub_nv):
-            expected_msg = f"{type(sub_weight).__name__} does not support in-place"
-            with pytest.raises(ValueError, match=expected_msg):
-                validate_lora_merge(sub_weight)
-            with pytest.raises(ValueError, match=expected_msg):
-                validate_dense_merge(sub_weight)
+            caps = merge_capabilities(sub_weight)
+            assert not caps.addmm and not caps.add
 
         calls = 0
         orig_as_storage = QuantizedWeight.as_storage

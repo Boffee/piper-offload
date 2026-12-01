@@ -29,7 +29,6 @@ from piper_offload import (
     OffloadConfig,
     QuantizedCheckpointTensor,
     host_pin_manager,
-    merge_adapter,
     transfer_,
 )
 from piper_offload._host_weights import (
@@ -555,7 +554,7 @@ def test_buffer_target_layout_non_leading_zero_dim_parity(tmp_path: Path) -> Non
 
 
 # ---------------------------------------------------------------------------
-# 2. Host-weight activation planning & permanent merge
+# 2. Host-weight activation planning
 # ---------------------------------------------------------------------------
 
 
@@ -617,7 +616,7 @@ def test_split_qkv_file_tensor_base_receives_partial_lora_on_cuda(tmp_path: Path
 
 
 @CUDA
-def test_parameter_value_rejected_on_file_base_and_accepted_on_meta_target(tmp_path: Path) -> None:
+def test_quantized_adapter_rejected_on_file_base_and_deltas_materialize_meta_target(tmp_path: Path) -> None:
     torch.manual_seed(9)
     base_w = torch.randn(32, 64, dtype=torch.bfloat16)
     opt_w = torch.randn(32, 64, dtype=torch.bfloat16)
@@ -634,35 +633,32 @@ def test_parameter_value_rejected_on_file_base_and_accepted_on_meta_target(tmp_p
     meta_opt = torch.empty((32, 64), dtype=torch.bfloat16, device="meta")
     off = ModelStore.from_state_dict({"base.weight": m["base"], "opt.weight": meta_opt}).bind(shell, OffloadConfig())
 
-    bad_val = Adapter.from_state_dict({"base.weight": opt_w})
-    with pytest.raises(ValueError, match="meta target"):
-        off.activate("cuda", adapters=[bad_val])
+    # File-backed resting-meta base weights still reject quantized adapter weights.
+    q_base = ConvRotInt8Tensor.from_hp(base_w, group_size=16)
+    bad_q = Adapter.from_state_dict({"base.weight": q_base})
+    with pytest.raises(ValueError, match="FileBackedTensor on file"):
+        off.activate("cuda", adapters=[bad_q])
+    assert off.active_device is None
     _assert_all_meta_params(shell)
 
     val_ad = Adapter.from_state_dict({"opt.weight": opt_w})
     delta_ad = Adapter.from_state_dict({
         "opt.lora_A.weight": lora_a,
         "opt.lora_B.weight": lora_b,
-        "opt.delta.weight": dense,
+        "opt.weight": dense,
     })
     x = torch.randn(2, 64, dtype=torch.bfloat16, device="cuda")
     dense_upd = torch.zeros_like(opt_w)
+    dense_upd.add_(opt_w)
     dense_upd.add_(dense)
     dense_upd.addmm_(lora_b, lora_a)
-    expected_w = opt_w + dense_upd
-    expected = F.linear(x, expected_w.cuda())
+    expected = F.linear(x, dense_upd.cuda())
     try:
         with activated_model(off, "cuda", adapters=[val_ad, delta_ad]) as act, torch.inference_mode():
             torch.testing.assert_close(act.opt(x), expected, rtol=0, atol=0)
         _assert_all_meta_params(shell)
     finally:
         off.deactivate()
-
-    cpu_model = nn.Module()
-    cpu_model.opt = nn.Linear(64, 32, bias=False, device="meta", dtype=torch.bfloat16).requires_grad_(False)
-    assert merge_adapter(cpu_model, [(val_ad, 1.0), (delta_ad, 1.0)]) == 1
-    assert not cpu_model.opt.weight.is_meta and cpu_model.opt.weight.untyped_storage().resizable()
-    torch.testing.assert_close(cpu_model.opt.weight, expected_w, rtol=0, atol=0)
 
 
 # ---------------------------------------------------------------------------
