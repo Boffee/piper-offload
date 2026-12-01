@@ -5,290 +5,124 @@ All notable changes to Piper Offload are documented here. Versions follow the po
 
 ## [Unreleased]
 
-### Breaking
-
-- Replaced `piper_offload.host_module` (`HostModuleStore`, `HostModuleInstance`,
-  `HostModuleLoadPlan`, `HostModuleTarget`, `HostParamTarget`, `ParameterLoad`,
-  `ParameterOverride`, `ParameterTransform`) with internal pre-grouped binding
-  structures in `_bound_group.py`, flattened `ModelStore` onto a single unified
-  entry mapping, and replaced `piper_offload.vram_pool` signature/sizing helpers
-  (`UnitSignature`, `plan_target_signature`, `estimate_plan_gpu_bytes`,
-  `target_gpu_bytes`) with `GroupSignature` and precomputed plan/target
-  properties. Public `ModelStore`, `ModelOffloader`, and `ModelCache` APIs are
-  unchanged.
-- Simplified the adapter and merge layer to activation-scoped CUDA merges
-  through `Adapter.from_state_dict()` and `AdapterSpec`:
-  - Removed permanent `merge_adapter()` and live-module merge paths.
-  - Removed direct adapter target classes and wrappers (`LoRAFactor`,
-    `ScaledLoRAFactor`, `ParameterDelta`, `ScaledParameterDelta`,
-    `ParameterValue`, `ScaledParameterValue`, `AdapterTarget`, and
-    `scale_parameter_values`) along with `lora.py`, `parameter_delta.py`,
-    `parameter_value.py`, `merge.py`, and `_parameter_update.py`.
-  - Collapsed dense deltas and replacements into unified additive deltas on bare
-    model parameter names: only `.lora_A.weight`, `.lora_B.weight`, and optional
-    `.alpha` are reserved suffixes (`.delta.weight` and `.delta.bias` are no
-    longer special); any other bare key is an additive dense delta (or a
-    quantized weight for `meta` parameters). Strength scales all active
-    contributions uniformly post-alpha, and any nonzero delta (dense, LoRA-only,
-    broadcast, or composed) targeting a `meta` parameter materializes it from
-    logical zeros in `meta.dtype`.
-- Renamed `CheckpointManifest` to `LazyStateDict`, `FileTensor` to `FileBackedTensor`,
-  and `QuantizedEntry` to `QuantizedCheckpointTensor`. Both descriptors implement the
-  `CheckpointTensor` protocol for logical output-row splits. Use `from_state_dict`
-  in place of `from_entries` on `ModelStore` and `Adapter`, and pass
-  `state_dict_factory=...` in place of `entries=...` on `ModelSpec`.
-- Breaking: Use `piper_offload.StateDictValue` for model and adapter capture in place of
-  `ModelEntry`, `AdapterEntry`, or the internal `HostEntry`.
-  The `piper_offload.entries` module moved to
-  `piper_offload.quantized_checkpoint_tensor`. The top-level
-  `piper_offload.QuantizedCheckpointTensor` import stays the same.
-- Replaced the `TensorAdapter` / `HostParam` / `HostBuffer` hierarchy
-  (`tensor_adapters.py`, `tensor_adapter_registry.py`, `dtensor_adapter.py`,
-  `host_param.py`, `host_buffer.py`, and the legacy format-specific adapter
-  modules) with direct closed-dispatch storage over `torch.Tensor`,
-  `FileBackedTensor`, and `QuantizedCheckpointTensor`:
-  - Removed public `register_adapter` and top-level `TensorAdapter` exports;
-    custom quantized formats integrate by implementing
-    `piper_kernels.weights.QuantizedWeight`.
-- Removed DTensor offload/projection/merge integration and the experimental
-  in-process `SequentialExecutor` (`piper_offload.sequential`). The
-  `piper_relay` multi-process `ProcessGroup` backend
-  (`piper_offload.communication`) remains available.
-- Unified GGUF and Trellis offload onto `QuantizedCheckpointTensor` over
-  `piper-kernels`' `QuantizedWeight` contract
-  (`GgufTensor`, `ConvRotTrellisTensor`, `WeightCapabilities`,
-  `default_active_type`, `empty_active()`, `transcode_into()`,
-  `row_slice_plan()`, `cpu_validated_slots` / `validate_cpu_slots()`):
-  - Removed `GgufEntry`, `GgufParameter`, `GgufAdapter`, `TrellisEntry`,
-    `TrellisParameter`, `TrellisAdapter`, and `_convrot_int8_source.py`.
-  - `LazyStateDict.open("*.gguf")` now returns
-    `QuantizedCheckpointTensor(GgufTensor, ...)` for quantized tensors (and `FileBackedTensor`
-    for plain floats); `QuantizedCheckpointTensor.slice_rows(start, end)` provides
-    logical row slicing for layouts supported by `row_slice_plan()`. Variable-row
-    Trellis reads its row widths to locate the packed byte ranges.
-  - `QuantizedCheckpointTensor(..., active_type=...)` enables storage-to-active GPU
-    transcoding (e.g., `GgufTensor` defaulting to `ConvRotInt8Tensor`, or
-    opt-in `QuantizedCheckpointTensor(ConvRotTrellisTensor, ..., active_type=ConvRotInt8Tensor)`
-    for activation-time LoRA/dense merges), sharing VRAM pool slots across
-    heterogeneous formats targeting the same active layout.
-  - Bumped minimum dependency to `piper-kernels>=0.9.0rc2,<0.10` for the
-    `QuantizedWeight` transcoding and `GgufTensor` contract
-    (Boffee/piper-kernels#401).
+## [0.11.0rc1] - 2026-11-30
 
 ### Added
 
-- Added per-path `AdapterStrength = float | Mapping[str, float]` support in
-  `ModelOffloader.activate()` and `ModelCache.use()`. Mapping strengths resolve
-  per parameter via longest `.`-delimited segment prefix match (exact parameter
-  name > submodule > block > `""`), default unmatched paths to `0.0` (skipping
-  absent targets and leaving `meta` targets unpopulated), apply post-alpha, and
-  skip cache leasing when all entries are zero.
-- Added state-dict factories for resource specs. `ModelSpec(state_dict_factory=...)` binds
-  `ModelStore.from_state_dict(state_dict_factory())` onto the shell returned by `factory`
-  under `config`, so a `ModelCache` can cache a `LazyStateDict`-backed
-  runtime without a custom spec or reading weight payloads at build.
-  `ModelStoreSpec` factories may return a flat state dict as well as a
-  module, and `AdapterSpec` factories may return `StateDictValue` mappings
-  (built with `Adapter.from_state_dict()`). Existing specs are unchanged.
-- Added handle-free store and adapter ingestion (`ModelStore.from_state_dict()`,
-  `ModelStore.entry_names`, `ModelStore.schema()`, `EntrySchema`,
-  `Adapter.from_state_dict()`, `StateDictValue`, `QuantizedCheckpointTensor`):
-  `ModelStore.from_state_dict()` and `Adapter.from_state_dict()` construct reusable
-  stores and adapters directly from `FileBackedTensor`, `QuantizedCheckpointTensor`, and frozen
-  PyTorch tensor entries (plain or quantized) without retaining open file
-  handles or reading weight payloads at construction (reading only small
-  `<= 16`-byte `.alpha` scalars when present). `ModelStore.from_state_dict()`
-  classifies parameters vs. buffers at `bind()`, keeps file-backed base weights
-  as lightweight resting `meta` shells while preserving physical vs. `meta`
-  adapter target checks, validates file-backed `cpu_validated_slots` (such as
-  `row_widths`) before GPU decoding, and supports session-owned CPU
-  materialization with full rollback to resting `meta` on deactivation or
-  mid-install read errors. `Adapter.from_state_dict()` stages file-backed LoRA,
-  dense delta, and quantized updates for CUDA activation (including broadcasts
-  onto resting-`meta` file-backed bases). Also fixed
-  `PinManager._transfer_uncached_file_tensor()` to honor destination inference
-  mode across buffered and staged fallback copies.
-- Added handle-free checkpoint ingestion primitives `FileRef`, `FileBackedTensor`,
-  and `LazyStateDict` (exported from top-level `piper_offload`): `FileBackedTensor(file, offset, dtype, shape)` describes a
-  contiguous payload at `offset` in a `FileRef`, deriving `nbytes` from its
-  shape and dtype and rejecting ranges outside `file.size`. `LazyStateDict`
-  parses single `.safetensors`, sharded `*.safetensors.index.json`
-  (authoritative `weight_map`, per-shard `shard_metadata()`, and HuggingFace
-  Hub snapshot symlink layouts), and non-mmap `.gguf` headers while closing
-  file handles immediately and requiring explicit `max_bytes` bounds on
-  `FileBackedTensor.read_bytes()`, `LazyStateDict.read_bytes()`, and
-  `LazyStateDict.read_tensor()`. Added `FileBackedTensor` support in
-  `PinManager`, `transfer_()`, `TransferLease`, and `ExpertSlabPool` with a
-  32-idle-handle streaming direct-I/O handle LRU, refcounted byte-range owners,
-  and unconditional bounded buffered-read fallback.
-- Added standalone `ExpertSlabPool`, `ExpertWave`, `ExpertPoolStats`,
-  `SlotSchema`, and `FieldSpec` (exported from top-level `piper_offload`):
-  manages read-only keyed MoE expert slabs across multiple groups in contiguous
-  native-dtype `[max_slots, *shape]` device buffers (including variable-size
-  `uint8` byte drawers for packed formats), with hit-first double-buffered
-  waves, W-TinyLFU admission and prefill `bypass` transient streaming,
-  `no_record_stats()` / `commit_accepted()`, `prefetch()`, zero-sync
-  all-resident fast-path waves, and caller-controlled dynamic `resize(max_slots)`.
-- Added direct offload support for `piper_kernels.weights.QuantizedWeight`
-  subclasses (`PiperNVFP4Tensor`, `ConvRotInt8Tensor`, `ConvRotNVFP4Tensor`,
-  packed `ConvRotTrellisTensor` at `2–6` bpw uniform and variable-row
-  `row_widths`, `GgufTensor`, and custom `QuantizedWeight` subclasses) via
-  `as_storage()` / `from_storage()`, covering CPU/CUDA inference, activation-time
-  GPU transcoding, and quantized adapter entries targeting `meta` parameters.
-- Added host-memory staging primitives in `piper_offload.host_arena` (`HostSlabArena`,
-  `ArenaAllocation`, `HostArenaStats`, and `PinnedBounceRing`), backed by direct
-  file-slice I/O (`_direct_io`), platform-aligned host allocation and memory budget
-  helpers (`_host_memory`), and transfer-priority background yield chunk scheduling
-  (`_transfer_priority`).
-- Added shared Layer 1 CUDA transfer primitives (`StreamLease` in
-  `stream_lease.py`, composed inside `CudaTargetLease`, and top-level
-  `DeviceTransferContext` with lazy `ensure_stream()` and borrower tracking).
-- Wired optional `transfer_context` into `ResidencyEngine`, `ModelOffloader`,
-  `ModelCache`, and `ExpertSlabPool`, and added runtime
-  `ModelOffloader.set_vram_budget()` / `ResidencyEngine.set_vram_budget()` and
-  re-entrant `no_record_trace()` for dynamic budget control and speculative
-  draft isolation.
-- Added `auto_offload_paths(model, min_unit_bytes=...)` to automatically
-  discover outermost `nn.ModuleList` containers and large callable standalone
-  submodules for offloading while skipping non-callable containers and tied
-  parameter boundaries and permitting shared stateless submodules and shared
-  read-only buffers across distinct units.
-- Added unified unit offloading with `OffloadConfig(offload_paths=..., vram_budget_bytes=..., block_compile=...)`,
-  per-run `vram_budget_bytes` overrides on `ModelOffloader.activate()` and
-  `ModelCache.use()`, and read-only `ModelOffloader.vram_budget_bytes`:
-  supports arbitrary standalone `nn.Module` and `nn.ModuleList` `offload_paths`,
-  heterogeneous units (differing shapes, dtypes, quantization formats, and
-  parameter/buffer names), online execution-order lookahead (`k <= 4`),
-  Belady MIN eviction under finite `vram_budget_bytes`, merge-once LoRA slot
-  caching, decoded GPU target byte accounting for transcoded weights, and
-  non-pinned all-resident preloading when all units fit within `vram_budget_bytes`.
+- Unified budgeted unit offloading with `OffloadConfig(offload_paths=..., vram_budget_bytes=..., block_compile=...)`,
+  `auto_offload_paths(model, min_unit_bytes=...)`, per-run `vram_budget_bytes` overrides on
+  `ModelOffloader.activate()` and `ModelCache.use()`, read-only `ModelOffloader.vram_budget_bytes`,
+  runtime `ModelOffloader.set_vram_budget()`, and re-entrant `ModelOffloader.no_record_trace()`
+  for speculative draft isolation: supports arbitrary callable standalone `nn.Module` and
+  `nn.ModuleList` units, heterogeneous unit layouts/formats, online execution-order lookahead
+  (`k <= 4`), Belady MIN eviction under finite VRAM budgets, decoded GPU byte accounting for
+  transcoded weights, and non-pinned all-resident preloading when all units fit.
+- Standalone native-dtype MoE expert slab cache (`ExpertSlabPool`, `SlotSchema`, `FieldSpec`,
+  `ExpertWave`, `ExpertPoolStats`) managing keyed experts across multiple groups in contiguous
+  `[max_slots, *shape]` device buffers (including variable-size `uint8` byte drawers for packed
+  formats), with hit-first double-buffered waves, W-TinyLFU + LRU admission, prefill `bypass`
+  transient streaming, `no_record_stats()` / `commit_accepted()`, `prefetch()`, zero-sync
+  all-resident fast-path waves, `FileBackedTensor` host sources, and caller-controlled dynamic
+  `resize(new_max_slots)`.
+- Shared Layer 1 CUDA transfer primitives (`DeviceTransferContext` with lazy `ensure_stream()`
+  and borrower tracking, plus internal `StreamLease`), wired optionally via `transfer_context`
+  into `ModelOffloader`, `ModelCache`, `ResidencyEngine`, and `ExpertSlabPool`.
+- Handle-free checkpoint ingestion and direct state-dict capture (`FileRef`, `FileBackedTensor`,
+  `LazyStateDict`, `QuantizedCheckpointTensor`, `CheckpointTensor`, `StateDictValue`,
+  `EntrySchema`, `ModelStore.from_state_dict()`, `ModelStore.entry_names`, `ModelStore.schema()`,
+  `ModelSpec(state_dict_factory=...)`, and `ModelStoreSpec` state-dict factories):
+  `LazyStateDict.open()` parses single `.safetensors`, sharded `*.safetensors.index.json`, and
+  non-mmap `.gguf` headers while closing file handles immediately; `CheckpointTensor.split()` and
+  `slice_rows()` provide zero-copy contiguous row splits across dense tensors,
+  `FileBackedTensor`, and packed quantized layouts; `read_bytes(max_bytes=...)` /
+  `read_tensor(max_bytes=...)` bound small-tensor reads; and `ModelStore.from_state_dict()`
+  rests file-backed base weights on `meta` until activation without reading weight payloads at
+  construction.
+- Direct offload and activation-time GPU transcoding for `piper_kernels.weights.QuantizedWeight`
+  subclasses (`PiperNVFP4Tensor`, `ConvRotInt8Tensor`, `ConvRotNVFP4Tensor`, uniform and
+  variable-row `2–6` bpw `ConvRotTrellisTensor`, `GgufTensor`, and custom `QuantizedWeight`
+  subclasses) via `as_storage()` / `from_storage()` and
+  `QuantizedCheckpointTensor(..., active_type=...)`, sharing VRAM pool slots across formats
+  targeting the same active layout.
+- Per-path `AdapterStrength = float | Mapping[str, float]` on `ModelOffloader.activate()` and
+  `ModelCache.use()`, resolving per parameter by longest `.`-delimited segment prefix match
+  (defaulting unmatched paths to `0.0`, applying post-alpha, and skipping cache leasing when all
+  entries are zero).
+- Two-tier host staging primitives in `piper_offload.host_arena` (`HostSlabArena`,
+  `ArenaAllocation`, `HostArenaStats`, `PinnedBounceRing`), direct unbuffered file-slice I/O
+  with a 32-idle-handle LRU and bounded buffered fallback, and foreground/background transfer
+  priority yielding.
 
 ### Changed
 
-- Breaking: Removed `PinStats.copy_bytes`, which duplicated
-  `PinStats.pinned_bytes` once Tier 2a checkpoint copies became the only pinned
-  `PinManager` storage. Read `stats.pinned_bytes` instead.
-- Breaking: Removed in-place host-pointer registration from `PinManager`. `PinManager`'s Tier 2a/2b slab arenas now pin and cache
-  `FileBackedTensor` checkpoint spans exclusively, while plain CPU `torch.Tensor`
-  inputs remain pageable on `PinLease` (`registered_bytes == 0`) and stream to
-  CUDA through the sticky `PinnedBounceRing` via `transfer_()`. Callers that
-  want Tier 2a pinned host caching across repeated transfers should load
-  checkpoints via `LazyStateDict.open()` and `ModelStore.from_state_dict()` /
-  `Adapter.from_state_dict()`.
-- Breaking: Removed `MappedCheckpoint`, `TensorSlice`, `file_slice()`,
-  `FileSlice` (from `piper_offload` and `piper_offload.checkpoint`), the
-  internal `_mapped_file` provenance registry, and legacy `io.BufferedReader`
-  backing on `DirectFileReader`. `PinManager`'s Tier 2a/2b file cache operates
-  exclusively on `FileBackedTensor` descriptors. Describe a file-backed byte range
-  with `FileBackedTensor(file, offset, dtype, shape)` (for raw bytes, use
-  `dtype=torch.uint8, shape=(length,)`) instead of `FileSlice`. Callers migrating from
-  `MappedCheckpoint` should open checkpoints with `LazyStateDict.open()`
-  and pass entries directly to `ModelStore.from_state_dict()` or
-  `Adapter.from_state_dict()` (or call `entry.read_cpu()` /
-  `state_dict.read_tensor(name, max_bytes=...)` when explicit RAM tensors are
-  needed).
-- Breaking: Replaced `PinManager`'s offered-memory overflow tier (removing the
-  `PinManager(..., max_offered_bytes=...)` keyword argument,
-  `PinManager.max_offered_bytes`, `PinStats.offered_bytes`, and
-  `PinStats.max_offered_bytes`) and weakref owner-disposal retirement with
-  chunked pre-pinned checkpoint caching, direct unbuffered reads with page-cache
-  fallback, an independent Tier 2b private overflow pool bounded by
-  `PinManager(..., max_private_bytes=...)` (`PinManager.max_private_bytes` and
-  `PinStats.max_private_bytes` / `PinStats.private_copy_bytes`), sticky
-  fixed-geometry bounce-ring staging inside `PinManager.transfer()` /
-  `transfer_()` for overflow, uncached checkpoint, and pageable CPU CUDA
-  transfers (`PinStats.bounce_bytes`, tracked separately from
-  `max_pinned_bytes` / `PinStats.pinned_bytes`, disabled when
-  `bounce_slots == 0` or `max_pinned_bytes == 0`, and detached/closed off-lock
-  on `clear()` or `max_pinned_bytes = 0`), configurable via `PinManager(...,
-  slab_bytes=..., bounce_slots=..., bounce_slot_bytes=...,
-  min_bounce_bytes=...)`, and pure-LRU entry lifetimes paired with explicit
-  `PinManager.forget(tensors)` invalidation (and `PinManager` GC finalizer
-  cleanup for non-global instances). Failed slab or bounce-ring unregistrations
-  detach and retain their backing mappings safely in process memory without
-  retry loops. Default budgets changed from 50% physical RAM to 70% pinned /
-  10% private overflow on Linux (bounded by cgroups) and 45% pinned / 30%
-  private overflow on Windows. Migrate callers from `max_offered_bytes` to
-  `max_private_bytes` (pass `0` to disable overflow retention or `None` for an
-  unbounded overflow pool), read `stats.private_copy_bytes` and
-  `stats.bounce_bytes` instead of `stats.offered_bytes`, and pass
-  `bounce_slots=0` to disable bounce staging without disabling
-  `max_pinned_bytes`.
-- Decoupled `piper_relay` host staging and shared collective buffers from
-  `host_pin_manager` (`PinManager`): those buffers now register directly with
-  CUDA/HIP on first accelerator use outside `host_pin_manager` budgets and
-  `stats` (falling back to synchronous pageable copies if unavailable or
-  refused) and unregister on group teardown or slot discard (retaining storage
-  safely in process memory on unregistration failure).
-- Breaking: Replaced `OffloadConfig(block_paths, block_mode, transient_paths, transient_block_paths)`
-  and `BlockMode` with keyword-only `OffloadConfig(offload_paths=(), vram_budget_bytes=None, block_compile=None)`,
-  removing rolling compilation (`block_mode="rolling" | "auto"`) and separate
-  transient schedules. Migrate callers passing `block_paths` to
-  `offload_paths` (any `Sequence[str]`, normalized to `tuple[str, ...]`,
-  accepting callable standalone modules as well as `nn.ModuleList`), replace
-  `block_mode="resident"` by omitting paths from `offload_paths` (always-resident
-  without compilation) or passing `vram_budget_bytes >= total_unit_gpu_bytes`
-  (retains `block_compile`), replace `transient_*` schedules with
-  `vram_budget_bytes=0` (immediate post-forward release without async lookahead)
-  or a per-run `vram_budget_bytes` override on `ModelOffloader.activate()` /
-  `ModelCache.use()`, and note that `block_compile` now compiles standalone
-  `offload_paths` units as well as `nn.ModuleList` blocks.
-- Removed permanent per-parameter GPU decode staging buffers for transcoded
-  Trellis and GGUF weights in favor of transient stream-ordered scratch
-  staging, and keyed GPU target pool layouts by active `ConvRotInt8Tensor`
-  layout so mixed-rate Trellis and mixed-quant GGUF units share GPU target
-  pools.
-- Reduced lock contention and per-transfer Python overhead for offloaded host
-  transfers and block switches by pre-resolving leased transfer views, caching
-  bound module parameter/buffer slots and resting CPU parameter wrappers per
-  module instance, and speeding up large-model pin range tracking.
-- Lowered the variable-row trellis minimum `row_widths` validation floor from
-  `3` to `2` code bits per weight.
-- Breaking: Removed `adapter_mode="routed"` and `AdapterMode` across
-  `ModelOffloader.activate()`, `ModelCache.use()`, internal LoRA merge helpers,
-  and top-level exports; activation-scoped adapters now always merge on CUDA.
-- Breaking: Bumped `piper-kernels` dependency constraint to
-  `>=0.9.0rc2,<0.10`, removed the `torchao` optional extra (and
-  `[tool.uv.sources]` entry), removed `numpy` from optional/dev test paths, and
-  changed the `gguf` extra and `dev` dependency group to require
+- Breaking: Bumped `piper-kernels` dependency to `>=0.9.0rc2,<0.10`, removed the `torchao`
+  optional extra and all standalone TorchAO/NumPy weight adapters (`Float8Adapter`,
+  `StaticFloat8Adapter`, `Int8Adapter`, `Int4TilePackedAdapter`, `MxAdapter`, TorchAO
+  `Nvfp4Adapter`), and updated `piper-offload[gguf]` and `dev` to depend on
   `piper-offload[triton]`.
-- Breaking: Transposed `QuantizedWeight` tensors now raise
-  `NotImplementedError` from `as_storage()` during offload capture,
-  `Adapter.from_state_dict()`, and additive merge preflight.
-- Breaking: Removed all standalone TorchAO weight format adapters
-  (`Float8Adapter`, `StaticFloat8Adapter`, `Int8Adapter`,
-  `Int4TilePackedAdapter`, `MxAdapter`, and TorchAO `Nvfp4Adapter`), along with
-  their `_torchao_*` shims, custom Triton LoRA/dense merge kernels
-  (`_triton_*_lora`, `_dense_merge`), and standalone stochastic quantization helpers
-  (`_stochastic_quantization`, `_triton_stochastic_quantization`). Piper Kernels
-  `QuantizedWeight` subclasses (including GGUF and Trellis) remain supported
-  without any `torchao` or `numpy` dependency.
-- Breaking: Removed `ParameterDeltaTransform`, `ParameterValueTransform`,
-  `LoRATransform`, `piper_offload.parameter_transform`, and
-  `module_names.{parameter_names,buffer_names}`. Compose updates through
-  `Adapter`, `AdapterSpec`, `ModelOffloader`, and `ModelCache`.
-- Breaking: `Adapter.from_state_dict()` accepts both frozen PyTorch tensors and
-  checkpoint descriptors. It validates every target before capturing any,
-  applies the entry checks to in-memory `.alpha` scalars (rejecting
-  gradient-tracking, tensor-subclass, and boolean alphas, and raising
-  `ValueError` for meta, complex, and non-finite ones), and raises `TypeError` instead of `ValueError` for
-  factor, delta, or value inputs of an unsupported type.
+- Breaking: Replaced `OffloadConfig(block_paths, block_mode, transient_paths, transient_block_paths)`
+  and `BlockMode` with keyword-only
+  `OffloadConfig(offload_paths=(), vram_budget_bytes=None, block_compile=None)`, removing
+  rolling compilation (`block_mode="rolling" | "auto"`) and separate transient schedules.
+  Migrate `block_paths` to `offload_paths`, replace `block_mode="resident"` by omitting paths
+  from `offload_paths` or passing `vram_budget_bytes >= total_unit_gpu_bytes`, and replace
+  `transient_*` schedules with `vram_budget_bytes=0` or per-run `vram_budget_bytes` overrides.
+- Breaking: Simplified adapters and merges to activation-scoped CUDA execution through
+  `Adapter.from_state_dict()` and `AdapterSpec`:
+  - Removed `merge_adapter()`, `adapter_mode="routed"`, `AdapterMode`, direct adapter target and
+    transform classes (`LoRAFactor`, `ScaledLoRAFactor`, `LoRATransform`, `ParameterDelta`,
+    `ScaledParameterDelta`, `ParameterDeltaTransform`, `ParameterValue`,
+    `ScaledParameterValue`, `ParameterValueTransform`, `ParameterTransform`, `AdapterTarget`,
+    `scale_parameter_values`), and `module_names.{parameter_names,buffer_names}`.
+  - Unified dense deltas and replacements onto bare model parameter names: only
+    `.lora_A.weight`, `.lora_B.weight`, and optional `.alpha` are reserved suffixes
+    (`.delta.weight` and `.delta.bias` are no longer special); any other bare key is an additive
+    dense delta (or quantized weight for a `meta` parameter). Any nonzero delta targeting a
+    `meta` parameter materializes from logical zeros in `meta.dtype`. Invalid input types now
+    raise `TypeError` and `.alpha` scalars reject gradient-tracking, subclass, boolean, meta,
+    complex, or non-finite values.
+- Breaking: Removed `MappedCheckpoint`, `TensorSlice`, `FileSlice`, and `file_slice()`. Open
+  checkpoints with `LazyStateDict.open()` and pass `FileBackedTensor` /
+  `QuantizedCheckpointTensor` entries directly to `ModelStore.from_state_dict()` or
+  `Adapter.from_state_dict()` (or call `entry.read_cpu()` /
+  `state_dict.read_tensor(name, max_bytes=...)` when explicit RAM tensors are needed).
+- Breaking: Replaced the `TensorAdapter` / `HostParam` / `HostBuffer` hierarchy
+  (`TensorAdapter`, `register_adapter`, `GgufParameter`, `TrellisParameter`), `host_module`
+  internals, and DTensor offload/projection/merge integration with closed-dispatch host storage
+  over `torch.Tensor`, `FileBackedTensor`, and `QuantizedCheckpointTensor`, flattened
+  `ModelStore`, and pre-grouped internal bindings (`_bound_group.py`). Custom quantized formats
+  now integrate by implementing `piper_kernels.weights.QuantizedWeight`; transposed
+  `QuantizedWeight` tensors raise `NotImplementedError` from `as_storage()`. The `piper_relay`
+  multi-process `ProcessGroup` backend (`piper_offload.communication`) remains available and now
+  registers its host staging and shared collective buffers directly outside `host_pin_manager`
+  budgets and `stats`.
+- Breaking: Replaced `PinManager`'s offered-memory overflow tier (`max_offered_bytes`,
+  `PinStats.offered_bytes`, `PinStats.max_offered_bytes`), `PinStats.copy_bytes`, weakref
+  owner-disposal retirement, and in-place host-pointer registration for plain CPU tensors with
+  chunked Tier 2a pre-pinned `FileBackedTensor` caching (`stats.pinned_bytes`), an independent
+  Tier 2b private overflow pool (`max_private_bytes`, `stats.private_copy_bytes`), sticky
+  `PinnedBounceRing` staging (`stats.bounce_bytes`, configurable via `slab_bytes`,
+  `bounce_slots`, `bounce_slot_bytes`, `min_bounce_bytes`), pure-LRU lifetimes, and explicit
+  `PinManager.forget(tensors)`. Plain CPU `torch.Tensor` inputs stay pageable and stream through
+  the bounce ring via `transfer_()`. Default budgets changed from 50% physical RAM to 70%
+  pinned / 10% private overflow on Linux (cgroup-bounded) and 45% pinned / 30% private overflow
+  on Windows.
+- Lowered the variable-row trellis minimum `row_widths` floor from `3` to `2` code bits per
+  weight, replaced permanent per-parameter GPU decode staging buffers with transient
+  stream-ordered scratch staging, and reduced per-transfer/block-switch Python and lock overhead.
 
 ### Fixed
 
-- `ModelStore.bind()` and module binding now reject incompatible
-  quantized targets with a `layout mismatch` error during bind preflight
-  instead of raising an `IndexError`.
-- Host capture allocations, CUDA target allocations (resident and offloaded),
-  and resting host wrapper restoration now exit `torch.inference_mode()`,
-  preventing `aten.view_as` dispatch failures on tensor subclasses and keeping
-  managed parameters and buffers non-inference.
+- `ModelStore.bind()` and module binding now reject incompatible quantized targets with a
+  `layout mismatch` error during preflight instead of raising `IndexError`.
+- Host capture allocations, CUDA target allocations, resting host wrapper restoration, and
+  uncached file transfers now exit `torch.inference_mode()` where required, preventing
+  `aten.view_as` dispatch failures on tensor subclasses and keeping managed parameters and
+  buffers non-inference.
 - Bypassed host registration lookups for empty (`0`-element) transfer views.
-- Fixed block streaming lookahead copies serializing behind subsequent compute
-  on the consumer stream or stalling single-GPU execution with unnecessary
-  stream synchronizations; background chunked yielding now activates while a
-  `piper_relay` process group is active in the process, pipelining 2 MiB chunks
-  with at most 4 MiB in flight.
+- Fixed block-streaming lookahead copies serializing behind consumer-stream compute or stalling
+  single-GPU execution; background chunked yielding (2 MiB chunks, at most 4 MiB in flight) now
+  activates only while a `piper_relay` process group is active in the process.
 
 ## [0.10.0rc16] - 2026-11-24
 
@@ -1384,7 +1218,8 @@ under 0.9.0rc1, 0.9.0rc2, and 0.9.0rc3 below.
 - Python 3.14, PyTorch 2.13, TorchAO 0.18, Apache-2.0 licensing, and the Piper Offload package
   identity.
 
-[Unreleased]: https://github.com/Boffee/piper-offload/compare/v0.10.0rc16...HEAD
+[Unreleased]: https://github.com/Boffee/piper-offload/compare/v0.11.0rc1...HEAD
+[0.11.0rc1]: https://github.com/Boffee/piper-offload/compare/v0.10.0rc16...v0.11.0rc1
 [0.10.0rc16]: https://github.com/Boffee/piper-offload/compare/v0.10.0rc15...v0.10.0rc16
 [0.10.0rc15]: https://github.com/Boffee/piper-offload/compare/v0.10.0rc14...v0.10.0rc15
 [0.10.0rc14]: https://github.com/Boffee/piper-offload/compare/v0.10.0rc13...v0.10.0rc14

@@ -18,7 +18,7 @@ After 1.0, patch releases contain compatible fixes, minor releases add backward-
 features, and major releases contain breaking changes.
 
 Public compatibility includes exported names, constructor and method signatures, resource and
-activation lifecycle behavior, tensor-adapter registration, documented cache and streaming
+activation lifecycle behavior, quantized weight format contracts, documented cache and streaming
 semantics, and supported package extras. Modules and names beginning with an underscore are
 internal.
 
