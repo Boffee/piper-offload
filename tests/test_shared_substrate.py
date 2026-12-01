@@ -1,4 +1,4 @@
-"""Layer 1 shared substrate contracts: lease ordering, transfers, budget, dual arena, and specs."""
+"""Layer 1 substrate contracts: StreamLease, DeviceTransferContext, dynamic budgets, and wave releases."""
 
 import contextlib
 import threading
@@ -11,30 +11,16 @@ from torch import nn
 
 import piper_offload
 from piper_offload import (
-    ArenaCapacityError,
     DeviceTransferContext,
     ExpertPoolStats,
     ExpertSlabPool,
     ExpertWave,
-    KvBatch,
-    KvChunkPool,
-    KvPoolStats,
+    FieldSpec,
     ModelCache,
     ModelOffloader,
     ModelSpec,
     OffloadConfig,
     SlotSchema,
-    Uint8DualArena,
-    VramBudget,
-    VramBudgetExhaustedError,
-    VramReservation,
-)
-from piper_offload.dual_arena import (
-    ArenaFieldSpec,
-    HighSlotLayout,
-    LowSlotLayout,
-    SideFieldSpec,
-    TypedSidePool,
 )
 from piper_offload.stream_lease import StreamLease
 from tests.conftest import Interrupt, activated_model, residency_engine
@@ -61,21 +47,6 @@ class _BlockModel(nn.Module):
         for block in self.blocks:
             x = block(x)
         return x
-
-
-class _ResidentAndBlocksModel(nn.Module):
-    def __init__(self, num_blocks: int = 3, width: int = 32) -> None:
-        super().__init__()
-        self.embed = nn.Linear(width, width, bias=False)
-        self.blocks = nn.ModuleList(_Block(width) for _ in range(num_blocks))
-        self.head = nn.Linear(width, width, bias=False)
-        self.requires_grad_(False)
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        x = self.embed(x)
-        for block in self.blocks:
-            x = block(x)
-        return self.head(x)
 
 
 def _make_fake_stream_types():
@@ -124,33 +95,34 @@ def _make_fake_stream_types():
 
 
 def test_top_level_exports_expose_user_coordination_types_only() -> None:
-    _ = (ExpertPoolStats, ExpertSlabPool, ExpertWave, KvBatch, KvChunkPool, KvPoolStats)
+    _ = (ExpertPoolStats, ExpertSlabPool, ExpertWave, FieldSpec, SlotSchema)
     top_all = set(piper_offload.__all__)
     assert {
-        "ArenaCapacityError",
         "DeviceTransferContext",
         "ExpertPoolStats",
         "ExpertSlabPool",
         "ExpertWave",
-        "KvBatch",
-        "KvChunkPool",
-        "KvPoolStats",
+        "FieldSpec",
         "SlotSchema",
-        "Uint8DualArena",
-        "VramBudget",
-        "VramBudgetExhaustedError",
-        "VramReservation",
     } <= top_all
-    submodule_only_names = {
+    removed_or_internal = {
+        "ArenaCapacityError",
         "ArenaFieldSpec",
         "BudgetTenantHandle",
         "HighSlotLayout",
+        "KvBatch",
+        "KvChunkPool",
+        "KvPoolStats",
         "LowSlotLayout",
         "SideFieldSpec",
         "StreamLease",
         "TypedSidePool",
+        "Uint8DualArena",
+        "VramBudget",
+        "VramBudgetExhaustedError",
+        "VramReservation",
     }
-    assert top_all.isdisjoint(submodule_only_names)
+    assert top_all.isdisjoint(removed_or_internal)
 
 
 # ---------------------------------------------------------------------------
@@ -597,689 +569,215 @@ def test_device_transfer_context_shared_and_refuses_close_while_borrowed() -> No
 
 
 # ---------------------------------------------------------------------------
-# VramBudget, ResidencyEngine, Option B, Concurrency & no_record_trace
+# ResidencyEngine: Dynamic set_vram_budget & no_record_trace
 # ---------------------------------------------------------------------------
 
 
-def test_vram_budget_priority_reentrancy_and_resize() -> None:
-    budget = VramBudget(1100, headroom_bytes=100)
-    assert budget.limit_bytes == 1100
-    assert budget.headroom_bytes == 100
-    assert budget.effective_limit_bytes == 1000
-    assert budget.available_bytes == 1000
-
-    evict_log: list[tuple[str, int, int]] = []
-    held_low_priority = [600]
-    held_high_priority = [300]
-
-    def evict_first(ask: int) -> int:
-        used_seen = budget.used_bytes
-        freed = min(ask, held_low_priority[0] - 100)
-        held_low_priority[0] -= freed
-        evict_log.append(("low_retention", ask, used_seen))
-        return freed
-
-    def evict_second(ask: int) -> int:
-        used_seen = budget.used_bytes
-        freed = min(ask, held_high_priority[0])
-        held_high_priority[0] -= freed
-        evict_log.append(("high_retention", ask, used_seen))
-        return freed
-
-    h_keep = budget.register_tenant(
-        "kv",
-        priority=0,
-        evict_cb=evict_second,
-        usage_fn=lambda: held_high_priority[0],
-        min_bytes=200,
+def test_set_vram_budget_validation_and_cpu_session() -> None:
+    model = _BlockModel(num_blocks=2, width=16)
+    default_budget = 4096
+    offloader = ModelOffloader.from_module(
+        model,
+        OffloadConfig(offload_paths=("blocks",), vram_budget_bytes=default_budget),
     )
-    h_evict = budget.register_tenant(
-        "weights",
-        priority=10,
-        evict_cb=evict_first,
-        usage_fn=lambda: held_low_priority[0],
-        min_bytes=100,
-    )
-    assert budget.used_bytes == 900
-    assert budget.available_bytes == 100
-    assert h_keep.reclaimable_headroom_bytes() == 100 + (600 - 100)
+    with pytest.raises(RuntimeError, match="active session"):
+        offloader.set_vram_budget(0)
+    with pytest.raises(ValueError, match=">= 0"):
+        offloader.set_vram_budget(-1)
 
-    with budget.reserve(700, name="kv_arena") as res:
-        assert isinstance(res, VramReservation)
-        assert [entry[0] for entry in evict_log] == ["low_retention", "high_retention"]
-        assert held_low_priority[0] == 100
-        assert held_high_priority[0] == 200
-        assert res.nbytes == 700
-        assert budget.used_bytes == 1000
-
-        with pytest.raises(VramBudgetExhaustedError):
-            res.resize(950)
-        assert res.nbytes == 700
-
-        res.resize(500)
-        assert res.nbytes == 500
-        assert budget.available_bytes == 200
-    assert budget.reserved_bytes == 0
-
-    held_low_priority[0] = 200
-    held_high_priority[0] = 250
-    budget.set_limit(400)  # effective = 300; deficit = 150 -> evicts weights (100) + kv (50)
-    assert held_low_priority[0] == 100
-    assert held_high_priority[0] == 200
-    h_keep.unregister()
-    h_evict.unregister()
-
-
-def test_vram_budget_yield_to_peers_ownership_concurrent_retry_and_no_progress() -> None:
-    # yield_to_peers controls equal-priority eviction; foreign/bool handles are rejected.
-    budget = VramBudget(500)
-    other_budget = VramBudget(500)
-    peer_strict = [200]
-    peer_yielding = [200]
-    requester_used = [100]
-
-    def evict_yielding(ask: int) -> int:
-        freed = min(ask, peer_yielding[0])
-        peer_yielding[0] -= freed
-        return freed
-
-    h_strict = budget.register_tenant(
-        "kv_strict",
-        priority=10,
-        evict_cb=lambda ask: ask,
-        usage_fn=lambda: peer_strict[0],
-        yield_to_peers=False,
-    )
-    h_yield = budget.register_tenant(
-        "weights_yielding",
-        priority=10,
-        evict_cb=evict_yielding,
-        usage_fn=lambda: peer_yielding[0],
-        yield_to_peers=True,
-    )
-    h_req = budget.register_tenant(
-        "requester",
-        priority=10,
-        usage_fn=lambda: requester_used[0],
-        yield_to_peers=True,
-    )
-    h_other = other_budget.register_tenant("other", usage_fn=lambda: 0)
-    assert h_req.reclaimable_headroom_bytes() == 200  # only yielding peer, not strict peer
-    new_ceiling = h_req.request_bytes(200)
-    assert new_ceiling == 300
-    assert peer_yielding[0] == 0
-    assert peer_strict[0] == 200
-
-    with pytest.raises(ValueError, match="does not belong"):
-        budget.unregister_tenant(h_other)
-    assert budget.unregister_tenant(h_other.tenant_id) is None  # own tenant id still works cleanly
-    with pytest.raises(ValueError, match="does not belong"):
-        budget.ceiling_for(h_other)
-    with pytest.raises(TypeError, match="BudgetTenantHandle or int"):
-        budget.unregister_tenant(True)
-
-    h_strict.unregister()
-    h_yield.unregister()
-    h_req.unregister()
-
-    # Concurrent reservation release during _evict_step avoids spurious VramBudgetExhaustedError.
-    race_budget = VramBudget(100)
-    blocker = race_budget.reserve(80, name="blocker")
-
-    def evict_and_release(_ask: int) -> int:
-        blocker.release()
-        return 0  # callback released reservation directly without lowering tenant usage
-
-    probe = [10]
-    race_budget.register_tenant(
-        "helper",
-        priority=5,
-        evict_cb=evict_and_release,
-        usage_fn=lambda: probe[0],
-    )
-    with race_budget.reserve(50, name="after_release") as r2:
-        assert r2.nbytes == 50
-
-    blocker2 = race_budget.reserve(40, name="blocker2")
-    with race_budget.reserve(10, name="growable") as grow_res:
-        def evict_for_resize(_ask: int) -> int:
-            blocker2.release()
-            return 0
-
-        race_budget.register_tenant(
-            "helper2",
-            priority=5,
-            evict_cb=evict_for_resize,
-            usage_fn=lambda: 10,
-        )
-        grow_res.resize(50)
-        assert grow_res.nbytes == 50
-
-    # No-progress evict_cb returning >0 without lowering usage_fn() must not hang.
-    stuck_budget = VramBudget(100)
-    stuck_budget.register_tenant(
-        "stubborn",
-        priority=10,
-        evict_cb=lambda ask: ask,
-        usage_fn=lambda: 100,
-    )
-    with pytest.raises(VramBudgetExhaustedError):
-        stuck_budget.reserve(50, name="blocked")
-
-
-def test_vram_budget_try_claim_atomic_eviction_and_validation() -> None:
-    budget = VramBudget(100)
-    peer_bytes = [80]
-    strict_bytes = [20]
-
-    def evict_peer(ask: int) -> int:
-        freed = min(ask, peer_bytes[0])
-        peer_bytes[0] -= freed
-        return freed
-
-    h_strict = budget.register_tenant(
-        "strict_kv",
-        priority=10,
-        evict_cb=lambda ask: ask,
-        usage_fn=lambda: strict_bytes[0],
-        yield_to_peers=False,
-    )
-    h_peer = budget.register_tenant(
-        "yielding_weights",
-        priority=10,
-        evict_cb=evict_peer,
-        usage_fn=lambda: peer_bytes[0],
-        yield_to_peers=True,
-    )
-    h_caller = budget.register_tenant(
-        "caller",
-        priority=10,
-        usage_fn=lambda: 0,
-        yield_to_peers=True,
-    )
-
-    # Atomic claim evicts yielding peer but leaves non-yielding strict peer alone.
-    claim = h_caller.try_claim(80, name="slot_claim")
-    assert claim is not None
-    assert peer_bytes[0] == 0
-    assert strict_bytes[0] == 20
-    assert budget.used_bytes == 100
-    assert budget.available_bytes == 0
-
-    # Exhausted budget returns None rather than raising or overshooting.
-    assert h_caller.try_claim(1) is None
-
-    claim.release()
-    assert budget.available_bytes == 80
-
-    # Concurrent reservation release during eviction retry lets try_claim succeed.
-    other = VramBudget(50)
-    h_other = other.register_tenant("other", usage_fn=lambda: 0)
-    with pytest.raises(ValueError, match="does not belong"):
-        budget.try_claim(h_other, 10)
-    with pytest.raises(TypeError, match="BudgetTenantHandle or int"):
-        budget.try_claim(True, 10)  # type: ignore[arg-type]
-    with pytest.raises(ValueError, match="non-negative"):
-        h_caller.try_claim(-1)
-
-    blocker = other.reserve(80 if False else 40, name="blocker")
-    other_usage = [10]
-    other.register_tenant(
-        "releaser",
-        priority=10,
-        evict_cb=lambda _ask: (blocker.release(), 0)[1],
-        usage_fn=lambda: other_usage[0],
-        yield_to_peers=True,
-    )
-    retry_claim = h_other.try_claim(40)
-    assert retry_claim is not None
-    assert retry_claim.nbytes == 40
-    retry_claim.release()
-    h_strict.unregister()
-    h_peer.unregister()
-    h_caller.unregister()
-
-
-def _setup_fake_elastic_pools(
-    monkeypatch: pytest.MonkeyPatch,
-    *,
-    limit_bytes: int,
-    slot_bytes: int = 80,
-):
-    import time
-    from piper_offload import vram_pool as vp
-
-    @dataclass(frozen=True)
-    class _FakeTarget:
-        nbytes: int
-
-    class _FakeLease:
-        def __init__(self, target_bytes: int) -> None:
-            self.target = _FakeTarget(target_bytes)
-            self.is_staged = True
-
-        def close(self) -> None:
-            pass
-
-    @dataclass(frozen=True)
-    class _FakePlan:
-        sig: str
-        nbytes: int = slot_bytes
-
-        @property
-        def signature(self) -> str:
-            return self.sig
-
-        @property
-        def gpu_bytes(self) -> int:
-            return self.nbytes
-
-    def _fake_allocate(
-        plan: object,
-        _device: object,
-        *,
-        allocation_stream: object = None,
-    ) -> _FakeLease:
-        del allocation_stream
-        time.sleep(0.01)
-        return _FakeLease(cast(_FakePlan, plan).nbytes)
-
-    monkeypatch.setattr(vp.CudaTargetLease, "allocate", _fake_allocate)
-
-    budget = VramBudget(limit_bytes)
-
-    def _make_pool(name: str, static_budget: int | None = None):
-        pool = vp.ElasticVramPool(torch.device("cpu"), vram_budget_bytes=static_budget)
-        handle = budget.register_tenant(
-            name,
-            priority=10,
-            evict_cb=lambda needed: pool.evict_idle_bytes(
-                needed,
-                distance_fn=lambda _idx: 1.0,
-            ),
-            usage_fn=lambda: pool.used_bytes,
-            yield_to_peers=True,
-        )
-        pool.set_budget_callbacks(
-            budget_fn=handle.ceiling_bytes,
-            claim_bytes_fn=handle.try_claim,
-        )
-        return pool, handle
-
-    return budget, _make_pool, _FakePlan
-
-
-def test_concurrent_two_pool_lookahead_and_reserve_never_overshoot_budget(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    budget, make_pool, fake_plan_cls = _setup_fake_elastic_pools(
-        monkeypatch,
-        limit_bytes=100,
-        slot_bytes=80,
-    )
-    pool_a, h_a = make_pool("model_a")
-    pool_b, h_b = make_pool("model_b")
-    stream = cast(torch.cuda.Stream, object())
-    try:
-        # Codex reproducer: simultaneous 80B lookahead checkouts on 100B budget.
-        for round_idx in range(4):
-            barrier = threading.Barrier(2)
-            results: list[object] = []
-            errors: list[BaseException] = []
-
-            def _worker(
-                pool=pool_a,
-                idx: int = round_idx,
-                b: threading.Barrier = barrier,
-                res: list[object] = results,
-                err: list[BaseException] = errors,
-            ) -> None:
-                try:
-                    b.wait(timeout=5.0)
-                    slot, _ = pool.checkout(
-                        idx,
-                        cast(object, fake_plan_cls(f"sig_{idx}")),  # type: ignore[arg-type]
-                        stream,
-                        distance_fn=lambda _i: 1.0,
-                        is_lookahead=True,
-                    )
-                    res.append(slot)
-                except BaseException as exc:  # pragma: no cover
-                    err.append(exc)
-
-            t1 = threading.Thread(target=_worker, args=(pool_a, round_idx * 2))
-            t2 = threading.Thread(target=_worker, args=(pool_b, round_idx * 2 + 1))
-            t1.start()
-            t2.start()
-            t1.join(timeout=5.0)
-            t2.join(timeout=5.0)
-            assert not errors
-            admitted = [s for s in results if s is not None]
-            assert len(admitted) <= 1
-            assert budget.used_bytes <= 100
-            pool_a.close_all()
-            pool_b.close_all()
-
-        # Concurrent lookahead checkout vs VramBudget.reserve(80) cannot both succeed.
-        barrier2 = threading.Barrier(2)
-        lookahead_slot: list[object] = []
-        reserved: list[VramReservation] = []
-
-        def _reserve_worker() -> None:
-            barrier2.wait(timeout=5.0)
-            with contextlib.suppress(VramBudgetExhaustedError):
-                reserved.append(budget.reserve(80, name="kv"))
-
-        t_res = threading.Thread(target=_reserve_worker)
-        t_res.start()
-        barrier2.wait(timeout=5.0)
-        slot, _ = pool_a.checkout(
-            0,
-            cast(object, fake_plan_cls("sig_r")),  # type: ignore[arg-type]
-            stream,
-            distance_fn=lambda _i: 1.0,
-            is_lookahead=True,
-        )
-        lookahead_slot.append(slot)
-        t_res.join(timeout=5.0)
-        assert not (lookahead_slot[0] is not None and len(reserved) == 1)
-        assert budget.used_bytes <= 100
-        for r in reserved:
-            r.release()
-    finally:
-        pool_a.close_all()
-        pool_b.close_all()
-        h_a.unregister()
-        h_b.unregister()
-
-
-def test_heterogeneous_own_idle_reclaim_races_safely_against_peer_pool(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    budget, make_pool, fake_plan_cls = _setup_fake_elastic_pools(
-        monkeypatch,
-        limit_bytes=100,
-        slot_bytes=80,
-    )
-    pool_a, h_a = make_pool("model_a")
-    pool_b, h_b = make_pool("model_b")
-    stream = cast(torch.cuda.Stream, object())
-    try:
-        slot_0, _ = pool_a.checkout(
-            0,
-            cast(object, fake_plan_cls("sig_A")),  # type: ignore[arg-type]
-            stream,
-            distance_fn=lambda _i: 1.0,
-            is_lookahead=False,
-        )
-        assert slot_0 is not None
-        pool_a.return_slot(slot_0, staged_unit_idx=0, distance_fn=lambda _i: 1.0)
-        assert budget.used_bytes == 80
-
-        # pool_a checks out incompatible sig_B (must evict own sig_A and reclaim) while pool_b races.
-        barrier = threading.Barrier(2)
-        admitted: list[object] = []
-
-        def _race(pool, unit_idx: int, sig: str) -> None:
-            barrier.wait(timeout=5.0)
-            s, _ = pool.checkout(
-                unit_idx,
-                cast(object, fake_plan_cls(sig)),  # type: ignore[arg-type]
-                stream,
-                distance_fn=lambda _i: 1.0,
-                is_lookahead=True,
-            )
-            if s is not None:
-                admitted.append(s)
-
-        t1 = threading.Thread(target=_race, args=(pool_a, 1, "sig_B"))
-        t2 = threading.Thread(target=_race, args=(pool_b, 2, "sig_C"))
-        t1.start()
-        t2.start()
-        t1.join(timeout=5.0)
-        t2.join(timeout=5.0)
-        assert len(admitted) <= 1
-        assert budget.used_bytes <= 100
-    finally:
-        pool_a.close_all()
-        pool_b.close_all()
-        h_a.unregister()
-        h_b.unregister()
+    with activated_model(offloader, "cpu"):
+        assert offloader.vram_budget_bytes == default_budget
+        offloader.set_vram_budget(0)
+        assert offloader.vram_budget_bytes == 0
+        offloader.set_vram_budget(None)
+        assert offloader.vram_budget_bytes is None
+    # Session override does not mutate configured OffloadConfig default.
+    assert offloader.vram_budget_bytes == default_budget
 
 
 @CUDA
-def test_vram_budget_option_b_resident_reservation_and_failure_recovery() -> None:
+def test_set_vram_budget_shrinks_all_resident_evicts_to_zero_and_grows() -> None:
     torch.manual_seed(0)
-    model = _ResidentAndBlocksModel(num_blocks=3, width=32)
-    x = torch.randn(2, 32, device="cuda")
+    width = 32
+    unit_bytes = width * width * 4
+    model = _BlockModel(num_blocks=4, width=width)
+    x = torch.randn(2, width, device="cuda")
     with torch.inference_mode():
         expected = model.to("cuda")(x).cpu()
         model.cpu()
 
-    param_bytes = 32 * 32 * 4
-    resident_bytes = 2 * param_bytes  # embed + head
     offloader = ModelOffloader.from_module(
         model,
-        OffloadConfig(offload_paths=("blocks",)),
+        OffloadConfig(offload_paths=("blocks",), vram_budget_bytes=4 * unit_bytes),
     )
+    with activated_model(offloader, "cuda"), torch.inference_mode():
+        engine = residency_engine(offloader)
+        assert engine.pool is not None
+        assert engine.pool.live_slot_count == 4
+        assert engine.pool.used_bytes == 4 * unit_bytes
+        torch.testing.assert_close(model(x).cpu(), expected, rtol=0, atol=0)
 
-    # Budget smaller than resident weights fails loudly without poisoning offloader/borrowers.
-    tiny_budget = VramBudget(resident_bytes - 16)
-    ctx = DeviceTransferContext("cuda")
-    try:
-        with pytest.raises(VramBudgetExhaustedError):
-            offloader.activate("cuda", vram_budget=tiny_budget, transfer_context=ctx)
-        assert not offloader.failed
-        assert tiny_budget.used_bytes == 0
-        assert ctx.borrower_count == 0
-        assert not residency_engine(offloader).retains_resources
+        # Shrink from all-resident (4 slots) to 2 slots: evicts idle excess immediately.
+        offloader.set_vram_budget(2 * unit_bytes)
+        assert offloader.vram_budget_bytes == 2 * unit_bytes
+        assert engine.pool.used_bytes <= 2 * unit_bytes
+        assert engine.pool.live_slot_count <= 2
+        torch.testing.assert_close(model(x).cpu(), expected, rtol=0, atol=0)
 
-        # Exact resident + 2 offloaded blocks succeeds and tracks resident reservation separately.
-        good_budget = VramBudget(resident_bytes + 2 * param_bytes)
-        offloader.activate("cuda", vram_budget=good_budget, transfer_context=ctx)
-        assert good_budget.reserved_bytes == resident_bytes
-        with torch.inference_mode():
+        # Shrink to 0 between forwards: releases parked active unit too -> 0 VRAM used.
+        offloader.set_vram_budget(0)
+        assert offloader.vram_budget_bytes == 0
+        assert engine.pool.used_bytes == 0
+        assert engine.pool.live_slot_count == 0
+        torch.testing.assert_close(model(x).cpu(), expected, rtol=0, atol=0)
+        assert engine.pool.used_bytes == 0
+
+        # Grow back to 3 slots and verify caching resumes cleanly.
+        offloader.set_vram_budget(3 * unit_bytes)
+        assert offloader.vram_budget_bytes == 3 * unit_bytes
+        torch.testing.assert_close(model(x).cpu(), expected, rtol=0, atol=0)
+        assert engine.pool.live_slot_count == 3
+
+        # Switch to strict 2-slot streaming (None).
+        offloader.set_vram_budget(None)
+        assert offloader.vram_budget_bytes is None
+        assert engine.pool.live_slot_count <= 2
+        torch.testing.assert_close(model(x).cpu(), expected, rtol=0, atol=0)
+
+    # Configured default is preserved for the next activation.
+    assert offloader.vram_budget_bytes == 4 * unit_bytes
+
+
+@CUDA
+def test_set_vram_budget_mid_forward_does_not_detach_running_unit() -> None:
+    torch.manual_seed(0)
+    width = 32
+    unit_bytes = width * width * 4
+    model = _BlockModel(num_blocks=3, width=width)
+    x = torch.randn(2, width, device="cuda")
+    with torch.inference_mode():
+        expected = model.to("cuda")(x).cpu()
+        model.cpu()
+
+    offloader = ModelOffloader.from_module(
+        model,
+        OffloadConfig(offload_paths=("blocks",), vram_budget_bytes=3 * unit_bytes),
+    )
+    hook_fired = False
+
+    def shrink_during_block1(_module: nn.Module, _args: tuple[object, ...]) -> None:
+        nonlocal hook_fired
+        if not hook_fired:
+            hook_fired = True
+            offloader.set_vram_budget(0)
+
+    with activated_model(offloader, "cuda"), torch.inference_mode():
+        handle = model.blocks[1].register_forward_pre_hook(shrink_during_block1)
+        try:
             out = model(x).cpu()
+        finally:
+            handle.remove()
+        assert hook_fired
         torch.testing.assert_close(out, expected, rtol=0, atol=0)
-        assert good_budget.used_bytes <= resident_bytes + 2 * param_bytes
-
-        # External consumer trying to take room needed by resident weights cannot steal it.
-        with pytest.raises(VramBudgetExhaustedError):
-            good_budget.reserve(2 * param_bytes + 1, name="oversized_kv")
-    finally:
-        if offloader.active_device is not None:
-            offloader.deactivate()
-        ctx.close()
-    assert good_budget.used_bytes == 0
-    assert not residency_engine(offloader).retains_resources
+        engine = residency_engine(offloader)
+        assert engine.pool is not None
+        assert engine.pool.used_bytes == 0
 
 
 @CUDA
-def test_vram_budget_concurrent_forward_and_reserve_eviction() -> None:
+def test_set_vram_budget_releases_after_base_exception_and_whole_model() -> None:
     torch.manual_seed(0)
-    model = _BlockModel(num_blocks=4, width=64)
-    x = torch.randn(2, 64, device="cuda")
+    width = 32
+    unit_bytes = width * width * 4
+    model = _BlockModel(num_blocks=3, width=width)
+    x = torch.randn(2, width, device="cuda")
     with torch.inference_mode():
         expected = model.to("cuda")(x).cpu()
         model.cpu()
 
-    unit_bytes = 64 * 64 * 4
-    budget = VramBudget(4 * unit_bytes)
     offloader = ModelOffloader.from_module(
         model,
-        OffloadConfig(offload_paths=("blocks",)),
+        OffloadConfig(offload_paths=("blocks",), vram_budget_bytes=3 * unit_bytes),
     )
-    errors: list[BaseException] = []
-    stop_event = threading.Event()
 
-    def kv_worker() -> None:
-        try:
-            while not stop_event.is_set():
-                try:
-                    with budget.reserve(2 * unit_bytes, name="concurrent_kv"):
-                        pass
-                except VramBudgetExhaustedError:
-                    pass
-        except BaseException as exc:  # pragma: no cover - surfaced below
-            errors.append(exc)
+    def raise_interrupt(_module: nn.Module, _args: tuple[object, ...]) -> None:
+        raise Interrupt("base exception mid-forward")
 
-    try:
-        offloader.activate("cuda", vram_budget=budget)
-        reserver = threading.Thread(target=kv_worker, daemon=True)
-        reserver.start()
-        try:
-            with torch.inference_mode():
-                for _ in range(20):
-                    out = model(x).cpu()
-                    torch.testing.assert_close(out, expected, rtol=0, atol=0)
-        finally:
-            stop_event.set()
-            reserver.join(timeout=5.0)
-        assert not errors
-    finally:
-        if offloader.active_device is not None:
-            offloader.deactivate()
-    assert budget.used_bytes == 0
+    with DeviceTransferContext("cuda") as ctx:
+        with activated_model(offloader, "cuda", transfer_context=ctx), torch.inference_mode():
+            engine = residency_engine(offloader)
+            assert engine.pool is not None
+            handle = model.blocks[1].register_forward_pre_hook(raise_interrupt)
+            try:
+                with pytest.raises(Interrupt, match="base exception mid-forward"):
+                    model(x)
+            finally:
+                handle.remove()
+
+            # BaseException skipped always_call post-hook; set_vram_budget(0) must still free slot!
+            offloader.set_vram_budget(0)
+            assert engine.pool.used_bytes == 0
+            assert engine.pool.live_slot_count == 0
+            torch.testing.assert_close(model(x).cpu(), expected, rtol=0, atol=0)
+            with pytest.raises(TypeError, match="int or None"):
+                offloader.set_vram_budget(True)
+        assert ctx.borrower_count == 0
+
+    res_model = _BlockModel(num_blocks=2, width=16)
+    res_offloader = ModelOffloader.from_module(res_model, OffloadConfig(offload_paths=()))
+    with activated_model(res_offloader, "cuda"):
+        res_offloader.set_vram_budget(0)
+        assert res_offloader.vram_budget_bytes == 0
+    assert res_offloader.vram_budget_bytes is None
 
 
 @CUDA
-def test_vram_budget_shared_two_models_and_model_cache() -> None:
+def test_set_vram_budget_prefetch_error_and_primary_error_precedence(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from concurrent.futures import Future
+
+    from piper_offload.residency_engine import _LookaheadTask
+    from piper_offload.vram_pool import ElasticVramPool
+
     torch.manual_seed(0)
-    model_a = _ResidentAndBlocksModel(num_blocks=4, width=32)
-    model_b = _ResidentAndBlocksModel(num_blocks=4, width=32)
-    x = torch.randn(2, 32, device="cuda")
-    with torch.inference_mode():
-        expected_a = model_a.to("cuda")(x).cpu()
-        model_a.cpu()
-        expected_b = model_b.to("cuda")(x).cpu()
-        model_b.cpu()
-
-    unit_bytes = 32 * 32 * 4
-    resident_bytes = 2 * unit_bytes
-    # Room for both resident weights + 3 unit slots: model A caches an idle slot, and model B reclaims it.
-    total_limit = 2 * resident_bytes + 3 * unit_bytes
-    budget = VramBudget(total_limit)
-
-    offloader_a = ModelOffloader.from_module(model_a, OffloadConfig(offload_paths=("blocks",)))
-    cache = ModelCache()
-    spec_b = ModelSpec(
-        key="model_b_shared",
-        factory=lambda: model_b,
-        config=OffloadConfig(offload_paths=("blocks",)),
+    width = 32
+    unit_bytes = width * width * 4
+    model = _BlockModel(num_blocks=3, width=width)
+    x = torch.randn(2, width, device="cuda")
+    offloader = ModelOffloader.from_module(
+        model,
+        OffloadConfig(offload_paths=("blocks",), vram_budget_bytes=3 * unit_bytes),
     )
 
-    try:
-        offloader_a.activate("cuda", vram_budget=budget)
-        with cache.use(spec_b, device="cuda", vram_budget=budget) as active_b:
-            with torch.inference_mode():
-                out_a1 = model_a(x).cpu()
-                assert budget.used_bytes <= total_limit
-                engine_a = residency_engine(offloader_a)
-                assert engine_a.pool is not None and engine_a.pool.used_bytes == 3 * unit_bytes
+    with activated_model(offloader, "cuda"), torch.inference_mode():
+        engine = residency_engine(offloader)
+        assert engine.pool is not None
+        _ = model(x)
 
-                out_b1 = active_b(x).cpu()
-                assert budget.used_bytes <= total_limit
-                assert engine_a.pool.used_bytes < 3 * unit_bytes
+        bad_future: Future[None] = Future()
+        bad_future.set_exception(RuntimeError("lookahead failed"))
+        slot = engine.pool._slots[0]
+        slot.checked_out = True
+        engine._lookahead = _LookaheadTask(unit_idx=0, slot=slot, future=bad_future)
+        with pytest.raises(RuntimeError, match="lookahead failed"):
+            offloader.set_vram_budget(unit_bytes)
+        assert offloader.vram_budget_bytes == unit_bytes
+        assert engine.pool.used_bytes <= unit_bytes
 
-                out_a2 = model_a(x).cpu()
-                assert budget.used_bytes <= total_limit
-        torch.testing.assert_close(out_a1, expected_a, rtol=0, atol=0)
-        torch.testing.assert_close(out_a2, expected_a, rtol=0, atol=0)
-        torch.testing.assert_close(out_b1, expected_b, rtol=0, atol=0)
-    finally:
-        if offloader_a.active_device is not None:
-            offloader_a.deactivate()
-    assert budget.used_bytes == 0
-
-
-@CUDA
-def test_vram_budget_activation_validation_and_static_cap_no_over_evict() -> None:
-    torch.manual_seed(0)
-    model_a = _ResidentAndBlocksModel(num_blocks=3, width=32)
-    x = torch.randn(2, 32, device="cuda")
-    with torch.inference_mode():
-        expected_a = model_a.to("cuda")(x).cpu()
-        model_a.cpu()
-
-    unit_bytes = 32 * 32 * 4
-    offloader_a = ModelOffloader.from_module(model_a, OffloadConfig(offload_paths=("blocks",)))
-    with pytest.raises(TypeError, match="VramBudget"):
-        offloader_a.activate("cpu", vram_budget=123)  # type: ignore[arg-type]
-    with pytest.raises(TypeError, match="DeviceTransferContext"):
-        offloader_a.activate("cpu", transfer_context=object())  # type: ignore[arg-type]
-    cuda_ctx = DeviceTransferContext("cuda")
-    try:
-        with pytest.raises(ValueError, match="does not match activation device"):
-            offloader_a.activate("cpu", transfer_context=cuda_ctx)
-        assert cuda_ctx.borrower_count == 0
-    finally:
-        cuda_ctx.close()
-
-    peer_bytes = [3 * unit_bytes]
-    peer_evicts = 0
-
-    def peer_evict(ask: int) -> int:
-        nonlocal peer_evicts
-        peer_evicts += 1
-        freed = min(ask, peer_bytes[0])
-        peer_bytes[0] -= freed
-        return freed
-
-    # Tight static cap with zero excess shared headroom must still reuse own idle slots without evicting peers.
-    wide_budget = VramBudget(2 * unit_bytes + 3 * unit_bytes + 2 * unit_bytes)
-    peer_handle = wide_budget.register_tenant(
-        "lower_retention_peer",
-        priority=20,
-        evict_cb=peer_evict,
-        usage_fn=lambda: peer_bytes[0],
-    )
-    with activated_model(
-        offloader_a,
-        "cuda",
-        vram_budget=wide_budget,
-        vram_budget_bytes=2 * unit_bytes,
-    ), torch.inference_mode():
-        torch.testing.assert_close(model_a(x).cpu(), expected_a, rtol=0, atol=0)
-        torch.testing.assert_close(model_a(x).cpu(), expected_a, rtol=0, atol=0)
-    assert peer_evicts == 0
-    assert peer_bytes[0] == 3 * unit_bytes
-    peer_handle.unregister()
-
-
-@CUDA
-def test_vram_budget_concurrent_deactivate_and_set_limit_none_safety() -> None:
-    torch.manual_seed(0)
-    model = _BlockModel(num_blocks=3, width=32)
-    offloader = ModelOffloader.from_module(model, OffloadConfig(offload_paths=("blocks",)))
-    x = torch.randn(2, 32, device="cuda")
-    budget = VramBudget(3 * 32 * 32 * 4)
-    errors: list[BaseException] = []
-    stop = threading.Event()
-
-    def hammer() -> None:
-        try:
-            while not stop.is_set():
-                _ = budget.used_bytes
-                budget.set_limit(None, evict=False)
-                budget.set_limit(3 * 32 * 32 * 4, evict=False)
-        except BaseException as exc:  # pragma: no cover - surfaced below
-            errors.append(exc)
-
-    hammer_thread = threading.Thread(target=hammer, daemon=True)
-    hammer_thread.start()
-    try:
-        for _ in range(15):
-            offloader.activate("cuda", vram_budget=budget)
-            with torch.inference_mode():
-                _ = model(x)
-            offloader.deactivate()
-    finally:
-        stop.set()
-        hammer_thread.join(timeout=5.0)
-        if offloader.active_device is not None:
-            offloader.deactivate()
-    assert not errors
-    assert budget.used_bytes == 0
+        bad_future2: Future[None] = Future()
+        bad_future2.set_exception(RuntimeError("secondary lookahead err"))
+        slot2 = engine.pool._slots[0]
+        slot2.checked_out = True
+        engine._lookahead = _LookaheadTask(unit_idx=0, slot=slot2, future=bad_future2)
+        with monkeypatch.context() as patch:
+            patch.setattr(
+                ElasticVramPool,
+                "set_budget_bytes",
+                lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("primary close err")),
+            )
+            with pytest.raises(RuntimeError, match="primary close err"):
+                offloader.set_vram_budget(0)
 
 
 @CUDA
@@ -1320,486 +818,6 @@ def test_no_record_trace_isolates_mtp_draft_history() -> None:
 
 
 # ---------------------------------------------------------------------------
-# Uint8DualArena & TypedSidePool
-# ---------------------------------------------------------------------------
-
-
-def test_dual_arena_budget_validation_and_close() -> None:
-    budget = VramBudget(4096 + 256)
-    evict_calls: list[int] = []
-    budget.register_tenant(
-        "peer",
-        priority=10,
-        evict_cb=lambda ask: (evict_calls.append(ask), 0)[1],
-        usage_fn=lambda: 0,
-    )
-    with pytest.raises(ArenaCapacityError):
-        Uint8DualArena(1024, device="cpu", slot_bytes=2048, alignment=256, budget=budget)
-    assert budget.reserved_bytes == 0
-    assert evict_calls == []
-    with pytest.raises(ValueError, match="power of two"):
-        Uint8DualArena(4096, device="cpu", alignment=48)
-
-    arena = Uint8DualArena(
-        4096, device="cpu", slot_bytes=1024, low_slot_bytes=1024, alignment=256, budget=budget
-    )
-    assert budget.reserved_bytes == arena.allocated_bytes
-    assert arena.slot_layout is not None
-    assert arena.slot_layout.max_slots == 4
-    assert arena.available_high_slots == 4
-
-    s3 = arena.alloc_high_slot()
-    s2 = arena.alloc_high_slot()
-    assert (s3, s2) == (3, 2)
-    assert arena.high_frontier == 2048
-    assert arena.high_slot_tensor(s3).data_ptr() % 256 == 0
-
-    arena.free_high_slot(s3)
-    assert arena.alloc_high_slot() == 3
-    low0 = arena.alloc_low_slot()
-    assert low0 == 0
-    assert arena.alloc_high_slot() == 1
-    with pytest.raises(ArenaCapacityError):
-        arena.alloc_high_slot()
-
-    arena.close()
-    assert budget.reserved_bytes == 0
-    assert arena.available_high_slots == 0
-    assert arena.available_low_slots == 0
-    assert arena.free_gap_bytes == 0
-    assert not arena.is_open
-
-
-def test_slot_schema_validation_and_alignment() -> None:
-    schema = SlotSchema(
-        {"up": 300, "down": (4, 64)},
-        {"scale": (torch.float32, (3,))},
-        field_alignment=256,
-        side_alignment=16,
-    )
-    assert schema.arena_field_names == ("up", "down")
-    assert schema.side_field_names == ("scale",)
-    assert isinstance(schema.arena_field("up"), ArenaFieldSpec)
-    assert isinstance(schema.side_field("scale"), SideFieldSpec)
-    assert schema.side_field("scale").nbytes == 12
-    assert schema.arena_field("up").offset == 0
-    assert schema.arena_field("up").aligned_bytes == 512
-    assert schema.arena_field("down").offset == 512
-    assert schema.arena_field("down").aligned_bytes == 256
-    assert schema.drawer_bytes == 768
-    assert schema.side_bytes_per_slot == 16  # 3 * fp32 (12B) aligned up to 16B
-
-    no_side = SlotSchema({"up": 64}, side_fields=None)
-    assert no_side.side_fields == ()
-    assert no_side.side_bytes_per_slot == 0
-    with pytest.raises(KeyError):
-        schema.arena_field("missing")
-    with pytest.raises(KeyError):
-        schema.side_field("missing")
-    with pytest.raises(TypeError, match="mapping or None"):
-        SlotSchema({"up": 64}, side_fields=[("scale", (torch.float32, (1,)))])  # type: ignore[arg-type]
-
-    for bad_fn, match in (
-        (lambda: SlotSchema({}), "at least one"),
-        (lambda: SlotSchema({"bad": True}), "bool"),
-        (lambda: SlotSchema({"bad": ()}), "non-empty"),
-        (lambda: SlotSchema({"a": 64}, {"a": (torch.float32, (2,))}), "Duplicate"),
-        (lambda: SlotSchema({"a": 64}, {"s": ("f32", (2,))}), "torch.dtype"),  # type: ignore[arg-type]
-        (lambda: SlotSchema({"a": 64}, field_alignment=8), "power of two >= 16"),
-        (lambda: SlotSchema({"a": 64}, field_alignment=48), "power of two >= 16"),
-        (lambda: SlotSchema({"a": 64}, side_alignment=True), "power of two >= 16"),
-    ):
-        with pytest.raises(ValueError, match=match):
-            bad_fn()
-
-
-def test_symmetric_low_slots_and_views() -> None:
-    with pytest.raises(ValueError, match="requires low_slot_bytes"):
-        Uint8DualArena(2048, device="cpu", low_max_slots=2)
-    with pytest.raises(ArenaCapacityError):
-        Uint8DualArena(2048, device="cpu", low_slot_bytes=768, low_max_slots=3, alignment=256)
-
-    with Uint8DualArena(2048, device="cpu", alignment=256) as unconfigured:
-        for fn in (
-            unconfigured.alloc_low_slot,
-            lambda: unconfigured.free_low_slot(0),
-            lambda: unconfigured.low_slot_tensor(0),
-            lambda: unconfigured.low_pool_view((64,)),
-        ):
-            with pytest.raises(RuntimeError, match="not configured"):
-                fn()
-        unconfigured.configure_low_slots(256, max_slots=4)
-        assert unconfigured.low_slot_layout is not None
-        assert unconfigured.low_slot_layout.max_slots == 4
-
-    with Uint8DualArena(
-        2048,
-        device="cpu",
-        slot_bytes=512,
-        low_slot_bytes=768,
-        alignment=256,
-    ) as arena:
-        assert isinstance(arena.low_slot_layout, LowSlotLayout)
-        assert arena.low_slot_layout.max_slots == 2
-        assert arena.available_low_slots == 2
-
-        low0 = arena.alloc_low_slot()
-        low1 = arena.alloc_low_slot(max_slot_id=1)
-        assert (low0, low1) == (0, 1)
-        assert arena.active_low_slots == (0, 1)
-        assert arena.low_frontier == 1536
-        assert arena.active_low_bytes == 1536
-        assert arena.raw_uint8_view().numel() == 2048
-
-        # Freeing top slot shrinks frontier, double free is idempotent, invalid IDs raise.
-        arena.free_low_slot(low1)
-        arena.free_low_slot(low1)
-        assert arena.low_frontier == 768
-        assert arena.alloc_low_slot() == 1
-        arena.free_low_slot(low0)
-        assert arena.alloc_low_slot(max_slot_id=0, allow_reclaim=False) == 0
-        with pytest.raises(ArenaCapacityError):
-            arena.alloc_low_slot(max_slot_id=0, allow_reclaim=False)
-        with pytest.raises(TypeError, match="int"):
-            arena.free_low_slot(True)
-        with pytest.raises(IndexError):
-            arena.free_low_slot(99)
-
-        down_view = arena.low_pool_view((4, 64), field_offset=512)
-        assert tuple(down_view.shape) == (2, 4, 64)
-        assert down_view.stride(0) == 768
-        down_view[low1].fill_(42)
-        assert int(arena.low_slot_tensor(low1)[512:].min().item()) == 42
-        with pytest.raises(ValueError, match="multiple of 16"):
-            arena.low_pool_view((4,), field_offset=8)
-
-
-def test_symmetric_high_slots_limits_and_views() -> None:
-    with pytest.raises(ValueError, match="requires slot_bytes"):
-        Uint8DualArena(2048, device="cpu", high_max_slots=2)
-    with pytest.raises(ArenaCapacityError):
-        Uint8DualArena(2048, device="cpu", slot_bytes=768, high_max_slots=3, alignment=256)
-
-    with Uint8DualArena(2048, device="cpu", alignment=256) as arena:
-        arena.configure_high_slots(512, max_slots=3)
-        assert isinstance(arena.slot_layout, HighSlotLayout)
-        assert arena.high_slot_layout is arena.slot_layout
-        assert arena.slot_layout.max_slots == 3
-        assert arena.available_high_slots == 3
-
-        s2 = arena.alloc_high_slot()
-        s1 = arena.alloc_high_slot()
-        assert (s2, s1) == (2, 1)
-        assert arena.active_high_slots == (2, 1)
-        assert arena.available_high_slots == 1
-        # Freeing hole s2 keeps frontier at s1, reusing s2 picks lowest rank (highest id).
-        arena.free_high_slot(s2)
-        assert arena.high_frontier == arena.slot_layout.slot_offset(s1)
-        assert arena.available_high_slots == 2
-        assert arena.alloc_high_slot() == 2
-        # Freeing top-rank s1 shrinks frontier back to s2; freeing s2 shrinks to capacity_bytes.
-        arena.free_high_slot(s1)
-        assert arena.high_frontier == arena.slot_layout.slot_offset(2)
-        arena.free_high_slot(2)
-        assert arena.high_frontier == 2048
-
-    with Uint8DualArena(2048, device="cpu", slot_bytes=512, high_max_slots=3, alignment=256) as a2:
-        view = a2.high_pool_view((128,), field_offset=256)
-        assert tuple(view.shape) == (3, 128)
-        assert view.stride(0) == 512
-        sid = a2.alloc_high_slot()
-        view[sid].fill_(7)
-        assert int(a2.high_slot_tensor(sid)[256:384].min().item()) == 7
-        with pytest.raises(ValueError, match="multiple of 16"):
-            a2.high_pool_view((16,), field_offset=8)
-
-
-def test_high_owner_claim_guards_and_release_reset() -> None:
-    def _reclaim(_need: int) -> None:
-        return None
-
-    with Uint8DualArena(2048, device="cpu", alignment=256) as arena:
-        arena.configure_high_slots(512, max_slots=3)
-        layout, fresh = arena._claim_high_owner(_reclaim, 512, 3)
-        assert not fresh and layout.max_slots == 3
-        with pytest.raises(RuntimeError, match="owner is attached"):
-            arena.configure_high_slots(256)
-        with pytest.raises(RuntimeError, match="owner is attached"):
-            arena.set_high_reclaimer(None)
-        with pytest.raises(RuntimeError, match="owner is attached"):
-            arena.clear_high_reclaimer(_reclaim)
-        arena.clear_high_reclaimer(lambda _need: None)
-        arena._release_high_owner(_reclaim, reset_expected=None)
-        assert arena.slot_layout is not None
-
-        layout, fresh = arena._claim_high_owner(_reclaim, 512, 3)
-        assert not fresh
-        arena._release_high_owner(_reclaim, reset_expected=arena.slot_layout)
-        assert arena.slot_layout is None
-
-        auto_layout, auto_fresh = arena._claim_high_owner(_reclaim, 256, 4)
-        assert auto_fresh and auto_layout.max_slots == 4
-        arena._release_high_owner(_reclaim, reset_expected=auto_layout)
-        assert arena.slot_layout is None
-
-
-def test_slot_tracker_hole_reuse_frontier_and_availability() -> None:
-    with Uint8DualArena(
-        2048,
-        device="cpu",
-        slot_bytes=256,
-        high_max_slots=4,
-        low_slot_bytes=256,
-        low_max_slots=6,
-        alignment=256,
-    ) as arena:
-        l0, l1, l2, l3 = (arena.alloc_low_slot() for _ in range(4))
-        assert (l0, l1, l2, l3) == (0, 1, 2, 3)
-        assert arena.available_low_slots == 2  # capped by low_max_slots=6 (6 - 4)
-        assert arena.available_high_slots == 4  # high occupies [1024, 2048), clear of low_frontier=1024
-        arena.free_low_slot(l1)
-        assert arena.low_frontier == 1024
-        assert arena.available_low_slots == 3
-        arena.free_low_slot(l3)
-        arena.free_low_slot(l2)
-        # Reclaiming l3 then l2 collapses past the hole l1 straight down to l0.
-        assert arena.low_frontier == 256
-        assert arena.available_low_slots == 5
-        assert arena.alloc_low_slot() == 1
-        assert arena.alloc_low_slot(max_slot_id=2) == 2
-
-        h3, h2, h1 = (arena.alloc_high_slot() for _ in range(3))
-        assert (h3, h2, h1) == (3, 2, 1)
-        assert arena.high_frontier == 1280  # 5 low slots fit below 1280; 3 allocated -> 2 available
-        assert arena.available_low_slots == 2
-        assert arena.available_high_slots == 1
-        arena.free_high_slot(h2)
-        arena.free_high_slot(h1)
-        assert arena.high_frontier == 1792
-        assert arena.available_high_slots == 3
-
-
-def test_peer_frontier_reclaimer_callbacks() -> None:
-    with Uint8DualArena(
-        2048,
-        device="cpu",
-        slot_bytes=512,
-        low_slot_bytes=768,
-        alignment=256,
-    ) as arena:
-        assert arena.alloc_low_slot() == 0
-        low1 = arena.alloc_low_slot()
-        assert low1 == 1
-        assert arena.alloc_high_slot() == 3
-        with pytest.raises(ArenaCapacityError):
-            arena.alloc_high_slot()
-
-        low_calls: list[int] = []
-
-        def low_reclaim(target_low: int) -> None:
-            low_calls.append(target_low)
-            assert arena.high_frontier == 1536  # arena._lock is NOT held during callback
-            arena.free_low_slot(low1)
-
-        with pytest.raises(TypeError, match="callable"):
-            arena.set_low_reclaimer(123)  # type: ignore[arg-type]
-        arena.set_low_reclaimer(low_reclaim)
-        with pytest.raises(RuntimeError, match="already registered"):
-            arena.set_low_reclaimer(lambda _t: None)
-
-        arena.clear_low_reclaimer(lambda _t: None)
-        hi2 = arena.alloc_high_slot()
-        assert hi2 == 2
-        assert low_calls == [1024]
-        assert arena.low_frontier == 768
-
-        high_calls: list[int] = []
-
-        def high_reclaim(needed_high: int) -> None:
-            high_calls.append(needed_high)
-            arena.free_high_slot(hi2)
-
-        arena.set_high_reclaimer(high_reclaim)
-        assert arena.alloc_low_slot() == 1
-        assert high_calls == [1536]
-        assert arena.high_frontier == 1536
-
-        stalled_calls: list[int] = []
-        arena.clear_high_reclaimer(high_reclaim)
-        arena.free_low_slot(1)
-        assert arena.alloc_high_slot() == 2
-        arena.set_high_reclaimer(stalled_calls.append)
-        with pytest.raises(ArenaCapacityError):
-            arena.alloc_low_slot()
-        assert stalled_calls == [1536]
-
-
-def test_peer_frontier_reclaimer_concurrent_race_and_closed() -> None:
-    with Uint8DualArena(
-        2048,
-        device="cpu",
-        slot_bytes=512,
-        low_slot_bytes=768,
-        alignment=256,
-    ) as arena:
-        assert arena.alloc_low_slot() == 0
-        assert arena.alloc_low_slot() == 1
-        assert arena.alloc_high_slot() == 3
-
-        stalled_low: list[int] = []
-        arena.set_low_reclaimer(stalled_low.append)
-        with pytest.raises(ArenaCapacityError):
-            arena.alloc_high_slot()
-        assert stalled_low == [1024]
-        arena.set_low_reclaimer(None)
-
-        # Peer frees a slot, another thread steals it once; free_epoch lets it retry and succeed.
-        race_calls = 0
-
-        def racing_low_reclaim(_target_low: int) -> None:
-            nonlocal race_calls
-            race_calls += 1
-            arena.free_low_slot(1)
-            if race_calls == 1:
-                assert arena.alloc_low_slot(allow_reclaim=False) == 1
-
-        arena.set_low_reclaimer(racing_low_reclaim)
-        assert arena.alloc_high_slot() == 2
-        assert race_calls == 2
-
-        # Bounded livelock termination when a peer always frees and immediately steals back.
-        livelock_calls = 0
-
-        def livelock_low_reclaim(_target_low: int) -> None:
-            nonlocal livelock_calls
-            livelock_calls += 1
-            arena.free_low_slot(0)
-            assert arena.alloc_low_slot(allow_reclaim=False) == 0
-
-        arena.set_low_reclaimer(None)
-        arena.set_low_reclaimer(livelock_low_reclaim)
-        with pytest.raises(ArenaCapacityError):
-            arena.alloc_high_slot()
-        assert 2 <= livelock_calls <= 10
-
-    arena.close()
-    with pytest.raises(RuntimeError, match="closed"):
-        arena.set_low_reclaimer(lambda _t: None)
-    with pytest.raises(RuntimeError, match="closed"):
-        arena.set_high_reclaimer(lambda _t: None)
-
-
-@CUDA
-def test_dual_arena_and_side_pools_cuda_custom_alignment_and_inference_mode() -> None:
-    device = torch.device("cuda")
-    # Allocate an odd 512B CUDA block first to stress caching-allocator base offsets.
-    spacer = torch.empty((512,), dtype=torch.uint8, device=device)
-    try:
-        with torch.inference_mode():
-            arena = Uint8DualArena(
-                4096, device=device, slot_bytes=1024, low_slot_bytes=1024, alignment=1024
-            )
-            pool = TypedSidePool(
-                2, (4,), dtype=torch.float32, device=device, alignment_bytes=1024
-            )
-        try:
-            low_id = arena.alloc_low_slot()
-            low_t = arena.low_slot_tensor(low_id)
-            slot_id = arena.alloc_high_slot()
-            slot_t = arena.high_slot_tensor(slot_id)
-            assert low_t.data_ptr() % 1024 == 0
-            assert slot_t.data_ptr() % 1024 == 0
-            assert pool.tensor.data_ptr() % 1024 == 0
-            assert not low_t.is_inference()
-            assert not pool.tensor.is_inference()
-            # Writable from normal-mode background thread despite construction inside inference_mode().
-            write_err: list[BaseException] = []
-
-            def worker_write() -> None:
-                try:
-                    low_t.fill_(9)
-                    pool.tensor.fill_(3.5)
-                except BaseException as exc:  # pragma: no cover
-                    write_err.append(exc)
-
-            t = threading.Thread(target=worker_write)
-            t.start()
-            t.join(timeout=5.0)
-            torch.cuda.synchronize(device)
-            assert not write_err
-            assert int(low_t[0].item()) == 9
-            assert float(pool.slot(0)[0].item()) == 3.5
-        finally:
-            pool.close()
-            arena.close()
-    finally:
-        del spacer
-
-
-@CUDA
-def test_dual_arena_single_dtype_torch_compile_fullgraph(
-    request: pytest.FixtureRequest,
-) -> None:
-    torch.compiler.reset()
-    request.addfinalizer(torch.compiler.reset)
-    device = torch.device("cuda")
-    h_kv, d, c_tok = 2, 64, 1024
-    kv_schema = SlotSchema({"k": (h_kv, c_tok, d), "v": (h_kv, c_tok // 64, d, 64)}, field_alignment=256)
-    low_schema = SlotSchema({"w": (8, 8)}, field_alignment=256)
-    total_bytes = 2 * kv_schema.drawer_bytes + 2 * low_schema.drawer_bytes
-
-    arena = Uint8DualArena(
-        total_bytes,
-        device=device,
-        slot_bytes=kv_schema.drawer_bytes,
-        high_max_slots=2,
-        low_slot_bytes=low_schema.drawer_bytes,
-        low_max_slots=2,
-        alignment=256,
-    )
-    k_scale_pool = TypedSidePool(2, (h_kv, d), dtype=torch.float32, device=device)
-    try:
-        low_id = arena.alloc_low_slot()
-        low_view = arena.low_pool_view(low_schema.arena_field("w").shape)
-        low_view[low_id].fill_(3)
-
-        slot_id = arena.alloc_high_slot()
-        k_field = kv_schema.arena_field("k")
-        v_field = kv_schema.arena_field("v")
-        k_pool = arena.high_pool_view(k_field.shape, field_offset=k_field.offset)
-        v_pool = arena.high_pool_view(v_field.shape, field_offset=v_field.offset)
-        k_pool[slot_id].zero_()
-        v_pool[slot_id].zero_()
-        k_scale_pool.tensor[slot_id].zero_()
-
-        def compiled_step(
-            w: torch.Tensor,
-            k: torch.Tensor,
-            v: torch.Tensor,
-            k_scale: torch.Tensor,
-        ) -> torch.Tensor:
-            k[slot_id, :, 0, :].fill_(5)
-            v[slot_id, :, 0, :, 0].fill_(7)
-            k_scale[slot_id].fill_(2.5)
-            return w[low_id].to(torch.float32).sum() + k_scale[slot_id].sum()
-
-        fn = torch.compile(compiled_step, fullgraph=True)
-        out1 = fn(low_view, k_pool, v_pool, k_scale_pool.tensor)
-        out2 = fn(low_view, k_pool, v_pool, k_scale_pool.tensor)
-        torch.cuda.synchronize(device)
-
-        expected = torch.tensor(64 * 3.0 + h_kv * d * 2.5, device=device)
-        torch.testing.assert_close(out1, expected)
-        torch.testing.assert_close(out2, expected)
-        assert int(k_pool[slot_id, :, 0, :].min().item()) == 5
-        assert int(v_pool[slot_id, :, 0, :, 0].min().item()) == 7
-        assert int(arena.high_slot_tensor(slot_id)[0].item()) == 5
-    finally:
-        k_scale_pool.close()
-        arena.close()
-
-
-# ---------------------------------------------------------------------------
 # _WaveReleaseTracker
 # ---------------------------------------------------------------------------
 
@@ -1819,12 +837,11 @@ class _DummyWaveSlot:
 def test_wave_tracker_overlapping_handoff_during_reap_preserves_release(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    import piper_offload._slab_pool_common as common_mod
+    import piper_offload.expert_slab_pool as slab_mod
 
     device = torch.device("cuda")
     lock = threading.Lock()
-    cond = threading.Condition(lock)
-    tracker = common_mod._WaveReleaseTracker(device, lock, cond)
+    tracker = slab_mod._WaveReleaseTracker(device, lock)
     stream = torch.cuda.current_stream(device)
 
     slot = _DummyWaveSlot(slot_id=0, lease=StreamLease(stream))
@@ -1834,8 +851,8 @@ def test_wave_tracker_overlapping_handoff_during_reap_preserves_release(
     lease1 = tracker.new_lease()
     lease2 = tracker.new_lease()
     with lock:
-        lease1.add_unlocked(slot)
-        lease2.add_unlocked(slot)
+        lease1.add_unlocked(slot)  # type: ignore[arg-type]
+        lease2.add_unlocked(slot)  # type: ignore[arg-type]
     lease1.acquire()
     lease2.acquire()
     lease1.handoff_to_pool()
@@ -1843,14 +860,14 @@ def test_wave_tracker_overlapping_handoff_during_reap_preserves_release(
     entered = threading.Event()
     proceed = threading.Event()
     reap_err: list[BaseException] = []
-    orig_rel = common_mod._release_slot_stream_lease
+    orig_rel = slab_mod._release_slot_stream_lease
 
     def paused_rel(*args: object, **kwargs: object) -> tuple[bool, BaseException | None]:
         entered.set()
         proceed.wait(timeout=5.0)
         return orig_rel(*args, **kwargs)  # type: ignore[arg-type]
 
-    monkeypatch.setattr(common_mod, "_release_slot_stream_lease", paused_rel)
+    monkeypatch.setattr(slab_mod, "_release_slot_stream_lease", paused_rel)
     try:
         def run_reap() -> None:
             try:
@@ -1881,17 +898,17 @@ def test_wave_tracker_overlapping_handoff_during_reap_preserves_release(
 def test_wave_lease_release_propagates_interrupt_after_successful_retry(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    import piper_offload._slab_pool_common as common_mod
+    import piper_offload.expert_slab_pool as slab_mod
 
     device = torch.device("cuda")
     lock = threading.Lock()
-    tracker = common_mod._WaveReleaseTracker(device, lock, threading.Condition(lock))
+    tracker = slab_mod._WaveReleaseTracker(device, lock)
     stream = torch.cuda.current_stream(device)
     slot_a = _DummyWaveSlot(slot_id=0, lease=StreamLease(stream))
     assert slot_a.lease is not None
     slot_a.lease.stage_with(lambda: None, stream)
 
-    orig_rel = common_mod._release_slot_stream_lease
+    orig_rel = slab_mod._release_slot_stream_lease
 
     def release_with_interrupt(
         slot: object,
@@ -1904,9 +921,9 @@ def test_wave_lease_release_propagates_interrupt_after_successful_retry(
     try:
         lease1 = tracker.new_lease()
         with lock:
-            lease1.add_unlocked(slot_a)
+            lease1.add_unlocked(slot_a)  # type: ignore[arg-type]
         lease1.acquire()
-        monkeypatch.setattr(common_mod, "_release_slot_stream_lease", release_with_interrupt)
+        monkeypatch.setattr(slab_mod, "_release_slot_stream_lease", release_with_interrupt)
         with pytest.raises(Interrupt, match="retry-succeeded-interrupt"):
             lease1.release()
         assert slot_a.active_readers == 0
@@ -1919,11 +936,11 @@ def test_wave_lease_release_propagates_interrupt_after_successful_retry(
 def test_wave_tracker_reap_propagates_interrupt_after_successful_retry(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    import piper_offload._slab_pool_common as common_mod
+    import piper_offload.expert_slab_pool as slab_mod
 
     device = torch.device("cuda")
     lock = threading.Lock()
-    tracker = common_mod._WaveReleaseTracker(device, lock, threading.Condition(lock))
+    tracker = slab_mod._WaveReleaseTracker(device, lock)
     stream = torch.cuda.current_stream(device)
 
     slot_a = _DummyWaveSlot(slot_id=0, lease=StreamLease(stream))
@@ -1932,7 +949,7 @@ def test_wave_tracker_reap_propagates_interrupt_after_successful_retry(
     slot_a.lease.stage_with(lambda: None, stream)
     slot_b.lease.stage_with(lambda: None, stream)
 
-    orig_rel = common_mod._release_slot_stream_lease
+    orig_rel = slab_mod._release_slot_stream_lease
     calls = 0
 
     def release_first_with_interrupt(
@@ -1948,12 +965,12 @@ def test_wave_tracker_reap_propagates_interrupt_after_successful_retry(
     try:
         lease2 = tracker.new_lease()
         with lock:
-            lease2.add_unlocked(slot_a)
-            lease2.add_unlocked(slot_b)
+            lease2.add_unlocked(slot_a)  # type: ignore[arg-type]
+            lease2.add_unlocked(slot_b)  # type: ignore[arg-type]
         lease2.acquire()
         lease2.handoff_to_pool()
         assert len(tracker.pending) == 2
-        monkeypatch.setattr(common_mod, "_release_slot_stream_lease", release_first_with_interrupt)
+        monkeypatch.setattr(slab_mod, "_release_slot_stream_lease", release_first_with_interrupt)
         with pytest.raises(Interrupt, match="retry-succeeded-interrupt"):
             tracker.reap(lambda: False)
         monkeypatch.undo()

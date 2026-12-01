@@ -29,7 +29,6 @@ from .offload_config import (
     resolve_offload_config,
 )
 from .residency_engine import _validate_activation_resources
-from .vram_budget import VramBudget
 
 
 class ModelRuntimeInUseError(RuntimeError):
@@ -208,6 +207,18 @@ class ModelOffloader:
             "ModelCache.use(..., device=...)"
         )
 
+    def set_vram_budget(self, vram_budget_bytes: int | None) -> None:
+        """Dynamically adjust the offloaded-unit VRAM budget for the active session.
+
+        Call outside active forwards to shrink or grow the active offloaded-unit
+        cache without deactivating the model. Shrinking immediately evicts excess
+        idle slots down to ``vram_budget_bytes`` (pass ``0`` to evict all idle
+        unit slots, or ``None`` for strict 2-slot streaming). Does not modify
+        the configured :attr:`OffloadConfig.vram_budget_bytes` default used by
+        future activations.
+        """
+        self._engine.set_vram_budget(vram_budget_bytes)
+
     def no_record_trace(self) -> AbstractContextManager[None]:
         """Temporarily suppress execution-trace history recording (re-entrant).
 
@@ -226,7 +237,6 @@ class ModelOffloader:
         adapter_strengths: Sequence[AdapterStrength] | None = None,
         stochastic_rounding: bool = True,
         vram_budget_bytes: int | _UseConfigBudget | None = _USE_CONFIG_BUDGET,
-        vram_budget: VramBudget | None = None,
         transfer_context: DeviceTransferContext | None = None,
     ) -> None:
         """Make the owned model usable on ``device``.
@@ -234,13 +244,7 @@ class ModelOffloader:
         ``vram_budget_bytes`` optionally overrides :attr:`OffloadConfig.vram_budget_bytes`
         for this session only (for example, to pass the free-VRAM budget
         available for offloaded unit weights in this run); omitting it uses the
-        configured default on every activation. When a shared ``vram_budget``
-        (:class:`VramBudget`) is supplied on CUDA (ignored on CPU), non-offloaded
-        resident weights automatically acquire a reservation for their actual
-        device bytes (raising :class:`VramBudgetExhaustedError` if they do not
-        fit) and offloaded units register as an evictable pooled tenant
-        (``priority=10``, ``yield_to_peers=True``) capped at
-        ``min(vram_budget_bytes, dynamic_ceiling)``. Pass ``transfer_context``
+        configured default on every activation. Pass ``transfer_context``
         (:class:`DeviceTransferContext`) to reuse an existing open per-device
         CUDA copy stream and staging worker matching ``device``.
 
@@ -263,7 +267,6 @@ class ModelOffloader:
         active_device, _ = _validate_activation_resources(
             device,
             vram_budget_bytes=vram_budget_bytes,
-            vram_budget=vram_budget,
             transfer_context=transfer_context,
             device_resolver=self._resolve_device,
         )
@@ -306,7 +309,6 @@ class ModelOffloader:
                 resident_overrides=resident_overrides,
                 unit_overrides=unit_overrides,
                 vram_budget_bytes=vram_budget_bytes,
-                vram_budget=vram_budget,
                 transfer_context=transfer_context,
             )
         except BaseException:

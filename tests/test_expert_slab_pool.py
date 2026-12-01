@@ -1,16 +1,13 @@
-"""Tests for :class:`ExpertSlabPool` over :class:`Uint8DualArena` and :class:`SlotSchema`."""
+"""Tests for standalone native-dtype :class:`ExpertSlabPool` and :class:`SlotSchema`."""
 
 from __future__ import annotations
 
 import ast
 import contextlib
 import ctypes
-import gc
 import json
 import struct
 import threading
-import time
-import weakref
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -21,21 +18,17 @@ import torch
 import piper_offload.checkpoint as checkpoint_module
 import piper_offload.file_tensor as file_tensor_module
 from piper_offload import (
-    ArenaCapacityError,
-    LazyStateDict,
     DeviceTransferContext,
     ExpertPoolStats,
     ExpertSlabPool,
     ExpertWave,
+    FieldSpec,
+    LazyStateDict,
     PinManager,
     SlotSchema,
-    Uint8DualArena,
-    VramBudget,
-    VramBudgetExhaustedError,
 )
 from piper_offload._direct_io import DirectFileReader
-from piper_offload.dual_arena import HighSlotLayout
-from piper_offload.file_tensor import FileRef, FileBackedTensor
+from piper_offload.file_tensor import FileBackedTensor, FileRef
 from piper_offload.stream_lease import StreamLease
 
 CUDA = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
@@ -97,13 +90,10 @@ def _assert_wave_contents(
         src = experts[eid]
         for fname in ("up", "down"):
             expected = src[fname].reshape(-1).cpu()
-            offset = int(wave.slot_offsets[fname][slot].item())
-            actual_1d = wave.arena_bytes[offset : offset + expected.numel()].cpu()
-            torch.testing.assert_close(actual_1d, expected, rtol=0, atol=0)
-            actual_view = wave.arena_views[fname][slot].reshape(-1)[: expected.numel()].cpu()
+            actual_view = wave.views[fname][slot].reshape(-1)[: expected.numel()].cpu()
             torch.testing.assert_close(actual_view, expected, rtol=0, atol=0)
         torch.testing.assert_close(
-            wave.side_views["scale"][slot].cpu(), src["scale"].cpu(), rtol=0, atol=0
+            wave.views["scale"][slot].cpu(), src["scale"].cpu(), rtol=0, atol=0
         )
 
 
@@ -169,127 +159,63 @@ def _build_synthetic_trellis_experts(
     return expert_dicts
 
 
-def test_layer1_and_expert_slab_pool_never_import_piper_kernels() -> None:
+def test_expert_slab_pool_never_imports_piper_kernels() -> None:
     src_root = Path(__file__).resolve().parent.parent / "src" / "piper_offload"
-    for filename in ("dual_arena.py", "expert_slab_pool.py"):
-        tree = ast.parse((src_root / filename).read_text(encoding="utf-8"))
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Import):
-                assert all(not alias.name.startswith("piper_kernels") for alias in node.names)
-            elif isinstance(node, ast.ImportFrom) and node.module is not None:
-                assert not node.module.startswith("piper_kernels")
+    tree = ast.parse((src_root / "expert_slab_pool.py").read_text(encoding="utf-8"))
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            assert all(not alias.name.startswith("piper_kernels") for alias in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.module is not None:
+            assert not node.module.startswith("piper_kernels")
 
 
-def test_init_budget_rollback_and_arena_inheritance() -> None:
-    schema2 = SlotSchema(
-        {"up": 256},
-        {"s1": (torch.float32, (4,)), "s2": (torch.float32, (4,))},
-    )
-    # s1 consumes 64B (fits in 96B); s2 consumes 64B (exhausts 96B -> rolls back s1 & layout).
-    tiny_budget = VramBudget(96)
-    with Uint8DualArena(4096, device="cpu", alignment=256) as arena:
-        with pytest.raises(VramBudgetExhaustedError):
-            ExpertSlabPool(arena, schema2, max_slots=4, budget=tiny_budget)
-        assert tiny_budget.reserved_bytes == 0
-        assert tiny_budget.used_bytes == 0
-        assert arena.low_slot_layout is None
-        arena.set_low_reclaimer(lambda _t: None)
-        arena.set_low_reclaimer(None)
+def test_slot_schema_and_pool_init_validation() -> None:
+    schema = SlotSchema({"up": 256, "down": (torch.int8, (4, 8)), "scale": (torch.float32, (4,))})
+    assert schema.field_names == ("up", "down", "scale")
+    assert schema.field("up") == FieldSpec("up", torch.uint8, (256,), variable_bytes=True)
+    assert schema.field("down") == FieldSpec("down", torch.int8, (4, 8), variable_bytes=False)
+    assert schema.field("scale") == FieldSpec("scale", torch.float32, (4,), variable_bytes=False)
+    assert schema.slot_bytes == 256 + 32 + 16
 
-    with pytest.raises(RuntimeError, match="closed Uint8DualArena"):
-        ExpertSlabPool(arena, schema2, max_slots=2)
+    for factory, exc_type in (
+        (lambda: SlotSchema({}), ValueError),
+        (lambda: SlotSchema({"": 64}), ValueError),
+        (lambda: SlotSchema({"bad": True}), TypeError),
+        (lambda: SlotSchema({"bad": 0}), ValueError),
+        (lambda: SlotSchema({"bad": (torch.float32, ())}), ValueError),
+        (lambda: SlotSchema({"bad": (torch.float32, (0, 4))}), ValueError),
+        (lambda: SlotSchema({"bad": ("f32", (4,))}), TypeError),  # type: ignore[dict-item]
+    ):
+        with pytest.raises(exc_type):
+            factory()
 
-    # Auto-inherit arena's VramBudget when budget=None.
-    shared_budget = VramBudget(16384)
-    with Uint8DualArena(4096, device="cpu", alignment=256, budget=shared_budget) as budgeted_arena:
-        arena_reserved = shared_budget.reserved_bytes
-        with ExpertSlabPool(budgeted_arena, schema2, max_slots=4):
-            assert shared_budget.reserved_bytes >= arena_reserved + 4 * schema2.side_bytes_per_slot
-        assert shared_budget.reserved_bytes == arena_reserved
-    assert shared_budget.reserved_bytes == 0
+    with pytest.raises(TypeError, match="SlotSchema"):
+        ExpertSlabPool("not-a-schema", 2, device="cpu")  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="max_slots"):
+        ExpertSlabPool(schema, 0, device="cpu")
+    with pytest.raises(ValueError, match="max_slots"):
+        ExpertSlabPool(schema, True, device="cpu")
+    with pytest.raises(ValueError, match="cpu or cuda"):
+        ExpertSlabPool(schema, 2, device="meta")
 
-
-def test_init_alignment_ownership_and_clean_teardown() -> None:
-    schema = SlotSchema({"up": 256, "down": 128}, {"scale": (torch.float32, (4,))}, field_alignment=256)
-    with Uint8DualArena(4096, device="cpu", alignment=16) as low_align:
-        with pytest.raises(ValueError, match="Arena alignment"):
-            ExpertSlabPool(low_align, schema)
-
-    # Preconfigured low-layout validation error paths.
-    with Uint8DualArena(4096, device="cpu", alignment=256, low_slot_bytes=256) as small_low:
-        with pytest.raises(ValueError, match="smaller than"):
-            ExpertSlabPool(small_low, schema)
-        small_low.configure_low_slots(512, max_slots=4)
-        sid = small_low.alloc_low_slot()
-        with pytest.raises(RuntimeError, match="active low slots"):
-            ExpertSlabPool(small_low, schema)
-        small_low.free_low_slot(sid)
-        with pytest.raises(ValueError, match="does not match"):
-            ExpertSlabPool(small_low, schema, max_slots=2)
-
-    # Concurrent / duplicate attach fails immediately without wiping first pool's layout.
-    with Uint8DualArena(4096, device="cpu", alignment=256) as arena, ExpertSlabPool(arena, schema, max_slots=4) as pool:
-        assert arena.low_slot_layout is not None
-        with pytest.raises(RuntimeError, match="already registered"):
-            ExpertSlabPool(arena, schema, max_slots=4)
-        experts = [_make_synthetic_expert(0, up_bytes=200, down_bytes=100, scale_len=4)]
-        pool.register_group("g0", experts)
-        with pool.waves("g0", [0]) as waves:
-            w = next(waves)
-            arena_ref = weakref.ref(w.arena_bytes)
-            side_ref = weakref.ref(w.side_views["scale"])
-            del w
-    # Clean close drops strong view references and resets auto-configured layout.
-    gc.collect()
-    assert arena_ref() is None
-    assert side_ref() is None
-    assert not arena.is_open
-
-    # Explicit preconfigured layout is preserved across close(), while auto-configured resets.
-    with Uint8DualArena(4096, device="cpu", alignment=256) as reusable:
-        with ExpertSlabPool(reusable, schema, max_slots=4):
-            assert reusable.low_slot_layout is not None
-        assert reusable.low_slot_layout is None
-        with ExpertSlabPool(reusable, SlotSchema({"x": 128}), max_slots=2):
-            assert reusable.low_slot_layout is not None
-            assert reusable.low_slot_layout.max_slots == 2
-        reusable.configure_low_slots(512, max_slots=4)
-        with ExpertSlabPool(reusable, schema, max_slots=4):
-            pass
-        assert reusable.low_slot_layout is not None
-        assert reusable.low_slot_layout.slot_bytes == 512
-
-
-def test_failed_close_keeps_closing_and_is_retryable() -> None:
-    schema = SlotSchema({"up": 128, "down": 128}, {"scale": (torch.float32, (4,))})
-    with Uint8DualArena(4096, device="cpu", alignment=256) as retry_arena:
-        retry_pool = ExpertSlabPool(retry_arena, schema, max_slots=2)
-        retry_pool.register_group("g", [_make_synthetic_expert(0, up_bytes=128, down_bytes=128, scale_len=4)])
-        with retry_pool.waves("g", [0]) as waves:
-            _ = next(waves)
-        real_close = retry_pool._side_pools["scale"].close
-        calls = 0
-
-        def _flaky_close() -> None:
-            nonlocal calls
-            calls += 1
-            if calls == 1:
-                raise RuntimeError("transient close error")
-            real_close()
-
-        retry_pool._side_pools["scale"].close = _flaky_close  # type: ignore[method-assign]
-        with pytest.raises(RuntimeError, match="transient close error"):
-            retry_pool.close()
-        assert not retry_pool.is_open
-        with pytest.raises(RuntimeError, match="closed"), retry_pool.waves("g", [0]):
-            pass
-        retry_pool.close()
-        assert retry_arena.low_slot_layout is None
+    with ExpertSlabPool(schema, max_slots=3, device="cpu") as pool:
+        assert pool.is_open
+        assert pool.max_slots == 3
+        assert pool.vram_bytes == 3 * schema.slot_bytes
+        for spec in schema.fields:
+            buf = pool.views[spec.name]
+            assert buf.is_contiguous()
+            assert buf.dtype is spec.dtype
+            assert tuple(buf.shape) == (3, *spec.shape)
+    assert not pool.is_open
+    assert pool.vram_bytes == 0
+    with pytest.raises(RuntimeError, match="closed"):
+        _ = pool.views
 
 
 def test_register_group_validation_frozen_param_and_padding() -> None:
-    schema = SlotSchema({"up": 256, "down": (2, 64)}, {"scale": (torch.float32, (4,))})
-    with Uint8DualArena(4096, device="cpu", alignment=256) as arena, ExpertSlabPool(arena, schema, max_slots=4) as pool:
+    schema = SlotSchema({"up": 256, "down": 128, "scale": (torch.float32, (4,))})
+    with ExpertSlabPool(schema, max_slots=4, device="cpu") as pool:
         with pytest.raises(ValueError, match="at least one expert"):
             pool.register_group("empty", [])
         with pytest.raises(ValueError, match="at least one expert"):
@@ -335,7 +261,7 @@ def test_register_group_validation_frozen_param_and_padding() -> None:
             pool.register_group("atomic_group", bad_second)
         pool.register_group("atomic_group", [_make_synthetic_expert(0, up_bytes=64, down_bytes=64, scale_len=4)])
 
-        # Frozen nn.Parameter + non-contiguous arena/side fields + variable-size dumb padding.
+        # Frozen nn.Parameter + non-contiguous fields + variable-size drawer padding.
         non_contig_up = torch.arange(384, dtype=torch.uint8)[::2]
         non_contig_scale = torch.arange(8, dtype=torch.float32)[::2]
         experts = [
@@ -355,12 +281,13 @@ def test_register_group_validation_frozen_param_and_padding() -> None:
             collected = list(waves)
             assert len(collected) == 1
             _assert_wave_contents(collected[0], experts)
-            assert collected[0].arena_views["up"].stride(0) == pool.layout.slot_stride
+            assert collected[0].views["up"].is_contiguous()
+            assert collected[0].views["scale"].is_contiguous()
 
 
 def test_hit_first_waves_tiny_pool_and_multigroup_sharing() -> None:
-    schema = SlotSchema({"up": 256, "down": 128}, {"scale": (torch.float32, (8,))})
-    with Uint8DualArena(4096, device="cpu", alignment=256) as arena, ExpertSlabPool(arena, schema, max_slots=2) as pool:
+    schema = SlotSchema({"up": 256, "down": 128, "scale": (torch.float32, (8,))})
+    with ExpertSlabPool(schema, max_slots=2, device="cpu") as pool:
         l0 = [_make_synthetic_expert(i, up_bytes=200, down_bytes=100) for i in range(4)]
         l1 = [_make_synthetic_expert(10 + i, up_bytes=240, down_bytes=110) for i in range(4)]
         pool.register_group("layer0", l0)
@@ -401,25 +328,26 @@ def test_hit_first_waves_tiny_pool_and_multigroup_sharing() -> None:
 
 
 def test_overlap_staging_and_early_break_exception_cleanup() -> None:
-    schema = SlotSchema({"up": 128, "down": 128}, {"scale": (torch.float32, (4,))})
+    schema = SlotSchema({"up": 128, "down": 128, "scale": (torch.float32, (4,))})
     experts = [_make_synthetic_expert(i, up_bytes=128, down_bytes=128, scale_len=4) for i in range(4)]
 
     # max_slots=3, [0] resident -> Wave 0 holds slot 0 and lookahead pre-stages E1 into spare slot 1!
-    with Uint8DualArena(4096, device="cpu", alignment=256) as arena, ExpertSlabPool(arena, schema, max_slots=3) as pool:
+    with ExpertSlabPool(schema, max_slots=3, device="cpu") as pool:
         pool.register_group("moe", experts)
         with pool.waves("moe", [0]) as waves:
             _ = list(waves)
-        assert pool.stats().allocated_slots == 1
+        assert pool.stats().resident_experts == 1
 
         with pool.waves("moe", [0, 1, 2], max_wave_slots=1) as waves:
             w0 = next(waves)
             assert w0.is_hit_wave
             _assert_wave_contents(w0, experts)
-            # While Wave 0 is still active, E1 has already claimed and staged slot 1.
-            assert pool.stats().allocated_slots == 2
             with pytest.raises(RuntimeError, match="Cannot close ExpertSlabPool"):
                 pool.close()
+            with pytest.raises(RuntimeError, match="Cannot resize ExpertSlabPool"):
+                pool.resize(2)
             # Early break commits pre-staged E1 with active_readers == 0.
+        assert pool.stats().resident_experts == 2
         misses_before = pool.stats().misses
         with pool.waves("moe", [1]) as waves:
             w1 = next(waves)
@@ -433,8 +361,8 @@ def test_overlap_staging_and_early_break_exception_cleanup() -> None:
             pool.waves("moe", [0, 3], max_wave_slots=1) as waves,
         ):
             _ = next(waves)
-            assert pool.stats().allocated_slots == 3
             raise ValueError("boom")
+        assert pool.stats().resident_experts == 3
         misses_before_3 = pool.stats().misses
         with pool.waves("moe", [3]) as waves:
             w3 = next(waves)
@@ -444,11 +372,11 @@ def test_overlap_staging_and_early_break_exception_cleanup() -> None:
 
 
 def test_wtinylfu_multi_miss_bypass_speculative_and_stats() -> None:
-    schema = SlotSchema({"up": 128, "down": 128}, {"scale": (torch.float32, (4,))})
+    schema = SlotSchema({"up": 128, "down": 128, "scale": (torch.float32, (4,))})
     experts = [_make_synthetic_expert(i, up_bytes=128, down_bytes=128, scale_len=4) for i in range(16)]
 
     # Decode W-TinyLFU scan resistance: 4-miss cold decode wave borrows at most 1 resident slot.
-    with Uint8DualArena(4096, device="cpu", alignment=256) as a4, ExpertSlabPool(a4, schema, max_slots=4) as p4:
+    with ExpertSlabPool(schema, max_slots=4, device="cpu") as p4:
         p4.register_group("moe", experts)
         for _ in range(5):
             with p4.waves("moe", [0, 1, 2, 3]) as waves:
@@ -486,18 +414,12 @@ def test_wtinylfu_multi_miss_bypass_speculative_and_stats() -> None:
         assert p4.prefetch("moe", [8], bypass=False) == 0  # hotter residents are protected
 
     # Prefill bypass=True defaults to max_slots // 4 (=2 in an 8-slot pool), keeping >= 75% hot.
-    reclaim_calls: list[int] = []
-    with (
-        Uint8DualArena(4096, device="cpu", slot_bytes=256, alignment=256) as a8,
-        ExpertSlabPool(a8, schema, max_slots=8) as p8,
-    ):
-        a8.set_high_reclaimer(reclaim_calls.append)
+    with ExpertSlabPool(schema, max_slots=8, device="cpu") as p8:
         p8.register_group("moe", experts)
         for _ in range(3):
             with p8.waves("moe", list(range(8))) as waves:
                 _ = list(waves)
         assert p8.prefetch("moe", [8], bypass=False) == 0
-        assert reclaim_calls == []
         with p8.waves("moe", [8, 9, 10, 11], bypass=True) as waves:
             bypass_lens: list[int] = []
             for w in waves:
@@ -513,22 +435,20 @@ def test_wtinylfu_multi_miss_bypass_speculative_and_stats() -> None:
         st8 = p8.stats()
         assert st8 == ExpertPoolStats(
             max_slots=8,
-            allocated_slots=8,
             resident_experts=st8.resident_experts,
             transient_slots=st8.transient_slots,
             hits=st8.hits,
             misses=st8.misses,
             evictions=st8.evictions,
-            relocations=0,
             waves_executed=st8.waves_executed,
             fast_path_waves=st8.fast_path_waves,
         )
 
 
 def test_all_resident_zero_sync_fast_path_and_empty_inputs() -> None:
-    schema = SlotSchema({"up": 128, "down": 128}, {"scale": (torch.float32, (4,))})
+    schema = SlotSchema({"up": 128, "down": 128, "scale": (torch.float32, (4,))})
     experts = [_make_synthetic_expert(i, up_bytes=128, down_bytes=128, scale_len=4) for i in range(4)]
-    with Uint8DualArena(4096, device="cpu", alignment=256) as arena, ExpertSlabPool(arena, schema, max_slots=4) as pool:
+    with ExpertSlabPool(schema, max_slots=4, device="cpu") as pool:
         pool.register_group("small", experts)
         for empty in ([], torch.empty((0, 2), dtype=torch.int32)):
             with pool.waves("small", empty) as waves:
@@ -559,14 +479,11 @@ def test_all_resident_zero_sync_fast_path_and_empty_inputs() -> None:
             assert list(waves) == []
         with pool.waves("small", [-1, 99]) as waves:
             assert list(waves) == []
-        with pytest.raises(TypeError, match="must be an int"), pool.waves("small", ["bad"]) as waves:  # type: ignore[list-item]
+        with pytest.raises(TypeError, match="must be ints"), pool.waves("small", ["bad"]) as waves:  # type: ignore[list-item]
             _ = list(waves)
 
     # Bypass followed by fast-path decode wave promotes all transient slots to resident.
-    with (
-        Uint8DualArena(4096, device="cpu", alignment=256) as arena2,
-        ExpertSlabPool(arena2, schema, max_slots=4) as pool2,
-    ):
+    with ExpertSlabPool(schema, max_slots=4, device="cpu") as pool2:
         pool2.register_group("small", experts)
         with pool2.waves("small", [0, 1, 2, 3], bypass=True, max_wave_slots=4) as waves:
             _ = list(waves)
@@ -577,75 +494,11 @@ def test_all_resident_zero_sync_fast_path_and_empty_inputs() -> None:
         assert pool2.stats().transient_slots == 0
 
 
-def test_frontier_relocation_eviction_and_bidirectional_reclaim() -> None:
-    schema = SlotSchema({"up": 256, "down": 128}, {"scale": (torch.float32, (4,))})
-    experts = [_make_synthetic_expert(i, up_bytes=200, down_bytes=100, scale_len=4) for i in range(5)]
-    with (
-        Uint8DualArena(2048, device="cpu", slot_bytes=512, alignment=256) as arena,
-        ExpertSlabPool(arena, schema, max_slots=4) as pool,
-    ):
-        assert isinstance(arena.slot_layout, HighSlotLayout)
-        pool.register_group("moe", experts)
-        with pool.waves("moe", [0, 1, 2, 3]) as waves:
-            _ = list(waves)
-        for _ in range(4):
-            with pool.waves("moe", [1, 2, 3]) as waves:
-                _ = list(waves)
-
-        # Active lease on top slot 3 blocks frontier reclaim; freeing it lets E3 relocate into slot 0.
-        with pool.waves("moe", [3]) as waves:
-            _w = next(waves)
-            with pytest.raises(ArenaCapacityError):
-                arena.alloc_high_slot()
-
-        assert arena.alloc_high_slot() == 3
-        assert pool.stats().relocations >= 1
-        assert pool.stats().allocated_slots == 3
-        misses_before = pool.stats().misses
-        with pool.waves("moe", [3]) as waves:
-            w = list(waves)
-            assert w[0].is_hit_wave
-            _assert_wave_contents(w[0], experts)
-        assert pool.stats().misses == misses_before
-
-        # Full reclaim to target_low == 0 evicts every resident slot cleanly (counting evictions).
-        evictions_before = pool.stats().evictions
-        assert arena.alloc_high_slot() == 2
-        assert arena.alloc_high_slot() == 1
-        assert arena.alloc_high_slot() == 0
-        assert pool.stats().allocated_slots == 0
-        assert pool.stats().evictions == evictions_before + 3
-
-        # Bidirectional high_reclaimer: bypass=True does NOT reclaim once len(_slots) > 0; bypass=False does.
-        high_reclaims: list[int] = []
-
-        def _high_reclaim(needed_high: int) -> None:
-            high_reclaims.append(needed_high)
-            for sid in sorted(arena.active_high_slots):
-                arena.free_high_slot(sid)
-                if arena.high_frontier >= needed_high:
-                    break
-
-        arena.set_high_reclaimer(_high_reclaim)
-        with pool.waves("moe", [0, 1], bypass=True, max_wave_slots=1) as waves:
-            assert [w.expert_ids for w in waves] == [(0,), (1,)]
-        assert high_reclaims == [512]  # first miss reclaimed hi0; E1 reused transient slot 0
-        with pool.waves("moe", [2, 3], bypass=False) as waves:
-            assert [w.expert_ids for w in waves] == [(2, 3)]
-        assert high_reclaims == [512, 1024]  # decode packed [2, 3] by reclaiming hi1
-
-
 def test_nonfull_warmup_bypass_options_and_multigroup_fast_path() -> None:
-    schema = SlotSchema({"up": 128, "down": 128}, {"scale": (torch.float32, (4,))})
+    schema = SlotSchema({"up": 128, "down": 128, "scale": (torch.float32, (4,))})
     experts = [_make_synthetic_expert(i, up_bytes=128, down_bytes=128, scale_len=4) for i in range(8)]
 
-    # Non-full decode grows into unused arena slots instead of clobbering transient or reclaiming high peers.
-    high_reclaims: list[int] = []
-    with (
-        Uint8DualArena(4096, device="cpu", slot_bytes=512, alignment=256) as arena,
-        ExpertSlabPool(arena, schema, max_slots=6, default_bypass_wave_slots=3) as pool,
-    ):
-        arena.set_high_reclaimer(high_reclaims.append)
+    with ExpertSlabPool(schema, max_slots=6, device="cpu", default_bypass_wave_slots=3) as pool:
         pool.register_group("g0", experts)
         for _ in range(4):
             with pool.waves("g0", [0]) as waves:
@@ -659,10 +512,8 @@ def test_nonfull_warmup_bypass_options_and_multigroup_fast_path() -> None:
             for w in waves:
                 _assert_wave_contents(w, experts)
         st = pool.stats()
-        assert st.allocated_slots == 4
         assert st.resident_experts == 3
         assert st.transient_slots == 1
-        assert high_reclaims == []
 
         # default_bypass_wave_slots=3 caps bypass=[4, 5, 6, 7] into [3, 1].
         with pool.waves("g0", [4, 5, 6, 7], bypass=True) as waves:
@@ -676,7 +527,7 @@ def test_nonfull_warmup_bypass_options_and_multigroup_fast_path() -> None:
 
     # prefetch(bypass=False) skips cold lower-ID misses and admits hotter higher-ID experts;
     # multi-group total_registered_experts > max_slots gates fast path when recording stats.
-    with Uint8DualArena(4096, device="cpu", alignment=256) as a2, ExpertSlabPool(a2, schema, max_slots=4) as p2:
+    with ExpertSlabPool(schema, max_slots=4, device="cpu") as p2:
         p2.register_group("g0", experts[:4])
         p2.register_group("g1", experts[4:])  # total=8 > max_slots=4
         for _ in range(3):
@@ -692,104 +543,90 @@ def test_nonfull_warmup_bypass_options_and_multigroup_fast_path() -> None:
             assert next(waves).is_hit_wave
         assert p2.stats().fast_path_waves == 1
 
-        with Uint8DualArena(2048, device="cpu", alignment=256) as a3, ExpertSlabPool(a3, schema, max_slots=2) as p3:
-            p3.register_group("moe", experts[:4])
-            for _ in range(2):
-                with p3.waves("moe", [0, 1]) as waves:
-                    _ = list(waves)
-            for _ in range(4):
-                p3.commit_accepted([("moe", 3)])
-            assert p3.prefetch("moe", [2, 3], bypass=False) == 1
-            with p3.waves("moe", [3]) as waves:
-                assert next(waves).is_hit_wave
+    with ExpertSlabPool(schema, max_slots=2, device="cpu") as p3:
+        p3.register_group("moe", experts[:4])
+        for _ in range(2):
+            with p3.waves("moe", [0, 1]) as waves:
+                _ = list(waves)
+        for _ in range(4):
+            p3.commit_accepted([("moe", 3)])
+        assert p3.prefetch("moe", [2, 3], bypass=False) == 1
+        with p3.waves("moe", [3]) as waves:
+            assert next(waves).is_hit_wave
 
 
-def _free_high_slots_until(arena: Uint8DualArena, kv_lock: threading.Lock, needed_high: int) -> None:
-    with kv_lock:
-        for sid in sorted(arena.active_high_slots):
-            arena.free_high_slot(sid)
-            if arena.high_frontier >= needed_high:
-                break
-
-
-def _run_kv_churn(
-    arena: Uint8DualArena,
-    kv_lock: threading.Lock,
-    barrier: threading.Barrier,
-    stop_kv: threading.Event,
-    errors: list[BaseException],
+def test_resize_preserves_hottest_residents_grows_and_rolls_back_on_oom(
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    try:
-        barrier.wait()
-        while not stop_kv.is_set():
-            with kv_lock:
-                try:
-                    sid = arena.alloc_high_slot()
-                    arena.free_high_slot(sid)
-                except ArenaCapacityError:
-                    pass
-            time.sleep(0)
-    except BaseException as exc:
-        errors.append(exc)
+    import piper_offload.expert_slab_pool as slab_mod
 
-
-def test_multithreaded_waves_frontier_reclaim_and_close_safety() -> None:
-    schema = SlotSchema({"up": 128, "down": 128}, {"scale": (torch.float32, (4,))})
-    experts = [_make_synthetic_expert(i, up_bytes=128, down_bytes=128, scale_len=4) for i in range(6)]
-    with (
-        Uint8DualArena(2048, device="cpu", slot_bytes=512, alignment=256) as arena,
-        ExpertSlabPool(arena, schema, max_slots=4) as pool,
-    ):
+    schema = SlotSchema({"up": 256, "down": 128, "scale": (torch.float32, (4,))})
+    experts = [
+        _make_synthetic_expert(i, up_bytes=160 + 16 * i, down_bytes=80 + 8 * i, scale_len=4)
+        for i in range(6)
+    ]
+    with ExpertSlabPool(schema, max_slots=4, device="cpu") as pool:
         pool.register_group("moe", experts)
-        # Pre-warm all 4 slots ([0] cold, [1..3] hot) so concurrent high alloc triggers real relocations.
+
+        def _assert_hits(ids: list[int]) -> None:
+            misses_before = pool.stats().misses
+            with pool.waves("moe", ids) as ws:
+                w = next(ws)
+                assert w.is_hit_wave
+                _assert_wave_contents(w, experts)
+            assert pool.stats().misses == misses_before
+
         with pool.waves("moe", [0, 1, 2, 3]) as waves:
+            _ = list(waves)
+        for _ in range(4):
+            _assert_hits([1, 3])
+
+        # No-op resize keeps exact tensor views.
+        views_before = pool.views
+        pool.resize(4)
+        assert pool.views is views_before
+
+        # Shrink 4 -> 2: retains hottest residents [1, 3], evicts [0, 2], preserves data.
+        pool.resize(2)
+        assert pool.max_slots == 2
+        assert pool.vram_bytes == 2 * schema.slot_bytes
+        st = pool.stats()
+        assert st.resident_experts == 2
+        assert st.evictions == 2
+        _assert_hits([1, 3])
+
+        # Failed allocation during grow rolls back cleanly without losing [1, 3].
+        real_alloc = slab_mod._alloc_field_buffers
+        monkeypatch.setattr(
+            slab_mod,
+            "_alloc_field_buffers",
+            lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("simulated OOM")),
+        )
+        with pytest.raises(RuntimeError, match="simulated OOM"):
+            pool.resize(6)
+        monkeypatch.setattr(slab_mod, "_alloc_field_buffers", real_alloc)
+        assert pool.max_slots == 2
+        assert pool.is_open
+        _assert_hits([1, 3])
+
+        # Grow 2 -> 6: keeps [1, 3] hot and allows all 6 experts to become resident.
+        pool.resize(6)
+        assert pool.max_slots == 6
+        assert pool.vram_bytes == 6 * schema.slot_bytes
+        _assert_hits([1, 3])
+        with pool.waves("moe", [0, 1, 2, 3, 4, 5]) as waves:
             for w in waves:
                 _assert_wave_contents(w, experts)
-        for _ in range(3):
-            with pool.waves("moe", [1, 2, 3]) as waves:
-                _ = list(waves)
+        assert pool.stats().resident_experts == 6
 
-        kv_lock = threading.Lock()
-        arena.set_high_reclaimer(lambda needed_high: _free_high_slots_until(arena, kv_lock, needed_high))
-        barrier = threading.Barrier(3, timeout=5.0)
-        stop_kv = threading.Event()
-        errors: list[BaseException] = []
-
-        def _wave_worker(eid_lists: list[list[int]]) -> None:
-            try:
-                barrier.wait()
-                for idx in range(25):
-                    ids = eid_lists[idx % len(eid_lists)]
-                    with pool.waves("moe", ids, max_wave_slots=1) as waves:
-                        for w in waves:
-                            _assert_wave_contents(w, experts)
-            except BaseException as exc:
-                errors.append(exc)
-
-        wave_threads = [
-            threading.Thread(target=_wave_worker, args=([[0, 1], [2, 3], [4, 5]],)),
-            threading.Thread(target=_wave_worker, args=([[1, 4], [0, 5], [2, 3]],)),
-        ]
-        kv_thread = threading.Thread(target=_run_kv_churn, args=(arena, kv_lock, barrier, stop_kv, errors))
-        for t in (*wave_threads, kv_thread):
-            t.start()
-        for t in wave_threads:
-            t.join(timeout=15.0)
-            assert not t.is_alive()
-        stop_kv.set()
-        kv_thread.join(timeout=5.0)
-        assert not kv_thread.is_alive()
-        assert errors == []
-        assert pool.stats().relocations >= 1
+        with pytest.raises(ValueError, match="max_slots"):
+            pool.resize(0)
 
 
 def test_concurrent_close_serialization() -> None:
-    schema = SlotSchema({"up": 128, "down": 128}, {"scale": (torch.float32, (4,))})
+    schema = SlotSchema({"up": 128, "down": 128, "scale": (torch.float32, (4,))})
     experts = [_make_synthetic_expert(i, up_bytes=128, down_bytes=128, scale_len=4) for i in range(4)]
-    with (
-        Uint8DualArena(2048, device="cpu", slot_bytes=512, alignment=256) as arena,
-        ExpertSlabPool(arena, schema, max_slots=4) as pool,
-    ):
+    with ExpertSlabPool(schema, max_slots=4, device="cpu") as pool:
         pool.register_group("moe", experts)
         with pool.waves("moe", [0, 1]) as waves:
             _ = list(waves)
@@ -820,38 +657,40 @@ def test_file_tensor_host_inputs_cpu_and_cleanup(tmp_path: Path) -> None:
     scale0 = torch.randn((4,), dtype=torch.float32)
     _write_safetensors(ckpt_path, {"e0.up": up0, "e0.down": down0, "e0.scale": scale0})
 
-    schema = SlotSchema({"up": 256, "down": 128}, {"scale": (torch.float32, (4,))})
+    schema = SlotSchema({"up": 256, "down": 128, "scale": (torch.float32, (4,))})
     state_dict = LazyStateDict.open(ckpt_path)
     e0_file = {
         "up": state_dict["e0.up"],
         "down": state_dict["e0.down"],
         "scale": state_dict["e0.scale"],
     }
-    with (
-        Uint8DualArena(2048, device="cpu", alignment=256) as arena,
-        ExpertSlabPool(arena, schema, max_slots=2) as pool,
-    ):
+    with ExpertSlabPool(schema, max_slots=2, device="cpu") as pool:
         pool.register_group("file", [e0_file])
         with pool.waves("file", [0]) as waves:
             _assert_wave_contents(next(waves), [{"up": up0, "down": down0, "scale": scale0}])
 
 
 @CUDA
-def test_cuda_rejects_device_mismatch_on_cpu_pool() -> None:
-    schema = SlotSchema({"up": 128}, {"scale": (torch.float32, (4,))})
-    with Uint8DualArena(2048, device="cpu", alignment=256) as arena, DeviceTransferContext("cuda") as cuda_ctx:
+def test_cuda_rejects_device_mismatch_and_rolls_back_borrowed_context(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import piper_offload.expert_slab_pool as slab_mod
+
+    schema = SlotSchema({"up": 128, "scale": (torch.float32, (4,))})
+    with DeviceTransferContext("cuda") as cuda_ctx:
         with pytest.raises(ValueError, match="CPU ExpertSlabPool"):
-            ExpertSlabPool(arena, schema, max_slots=2, transfer_context=cuda_ctx)
+            ExpertSlabPool(schema, max_slots=2, device="cpu", transfer_context=cuda_ctx)
         assert cuda_ctx.borrower_count == 0
 
-    # Borrowed CUDA transfer_context and budget roll back cleanly when side-pool creation fails.
-    tiny_budget = VramBudget(16)
-    with Uint8DualArena(2048, device="cuda", alignment=256) as cu_arena, DeviceTransferContext("cuda") as cuda_ctx:
-        with pytest.raises(VramBudgetExhaustedError):
-            ExpertSlabPool(cu_arena, schema, max_slots=2, budget=tiny_budget, transfer_context=cuda_ctx)
+        # Borrowed CUDA transfer_context rolls back cleanly when buffer allocation fails.
+        monkeypatch.setattr(
+            slab_mod,
+            "_alloc_field_buffers",
+            lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("alloc failed")),
+        )
+        with pytest.raises(RuntimeError, match="alloc failed"):
+            ExpertSlabPool(schema, max_slots=2, device="cuda", transfer_context=cuda_ctx)
         assert cuda_ctx.borrower_count == 0
-        assert tiny_budget.reserved_bytes == 0
-        assert cu_arena.low_slot_layout is None
 
 
 @CUDA
@@ -866,7 +705,7 @@ def test_cuda_file_tensor_bypass_and_decode_pinning(tmp_path: Path) -> None:
             "e1.up": t1["up"], "e1.down": t1["down"], "e1.scale": t1["scale"],
         },
     )
-    schema = SlotSchema({"up": 256, "down": 128}, {"scale": (torch.float32, (4,))})
+    schema = SlotSchema({"up": 256, "down": 128, "scale": (torch.float32, (4,))})
     pin_mgr = PinManager(max_pinned_bytes=64 * 1024 * 1024, max_private_bytes=0)
     try:
         state_dict = LazyStateDict.open(ckpt_path)
@@ -884,19 +723,18 @@ def test_cuda_file_tensor_bypass_and_decode_pinning(tmp_path: Path) -> None:
         ]
         with (
             DeviceTransferContext("cuda") as ctx,
-            Uint8DualArena(4096, device="cuda", alignment=256) as arena,
-            ExpertSlabPool(arena, schema, max_slots=2, transfer_context=ctx, pin_manager=pin_mgr) as pool,
+            ExpertSlabPool(schema, max_slots=2, device="cuda", transfer_context=ctx, pin_manager=pin_mgr) as pool,
         ):
             pool.register_group("file", experts)
             out_scale = torch.empty((2, 4), dtype=torch.float32, device="cuda")
             work_stream = torch.cuda.Stream()
             with torch.cuda.stream(work_stream), pool.waves("file", [0], bypass=True) as waves:
                 w = next(waves)
-                out_scale[0].copy_(w.side_views["scale"].index_select(0, w.expert_to_slot[0:1])[0])
+                out_scale[0].copy_(w.views["scale"].index_select(0, w.expert_to_slot[0:1])[0])
             assert pin_mgr.stats.registrations == 0
             with torch.cuda.stream(work_stream), pool.waves("file", [1], bypass=False) as waves:
                 w = next(waves)
-                out_scale[1].copy_(w.side_views["scale"].index_select(0, w.expert_to_slot[1:2])[0])
+                out_scale[1].copy_(w.views["scale"].index_select(0, w.expert_to_slot[1:2])[0])
             assert pin_mgr.stats.registrations > 0
             work_stream.synchronize()
             torch.testing.assert_close(out_scale[0].cpu(), t0["scale"])
@@ -919,8 +757,8 @@ def _strict_no_cuda_sync() -> Iterator[None]:
 def _gather_wave_to_gpu(wave: ExpertWave, gpu_scales: torch.Tensor, gpu_up_bytes: torch.Tensor) -> None:
     for eid in wave.expert_ids:
         slot_idx = wave.expert_to_slot[eid : eid + 1]
-        gpu_scales[eid].copy_(wave.side_views["scale"].index_select(0, slot_idx)[0])
-        gpu_up_bytes[eid].copy_(wave.arena_views["up"].index_select(0, slot_idx)[0])
+        gpu_scales[eid].copy_(wave.views["scale"].index_select(0, slot_idx)[0])
+        gpu_up_bytes[eid].copy_(wave.views["up"].index_select(0, slot_idx)[0])
 
 
 def _assert_gpu_gathered_experts(
@@ -935,11 +773,10 @@ def _assert_gpu_gathered_experts(
 
 
 @CUDA
-def test_cuda_non_default_stream_prefetch_overlap_and_d2d(tmp_path: Path) -> None:
+def test_cuda_non_default_stream_prefetch_overlap_and_resize(tmp_path: Path) -> None:
     device = torch.device("cuda")
     pin_mgr = PinManager(max_pinned_bytes=64 * 1024 * 1024, max_private_bytes=0)
-    budget = VramBudget(16 * 1024 * 1024)
-    schema = SlotSchema({"up": 512, "down": 256}, {"scale": (torch.float32, (16,))})
+    schema = SlotSchema({"up": 512, "down": 256, "scale": (torch.float32, (16,))})
     experts = [
         _make_synthetic_expert(i, up_bytes=400 if i % 2 == 0 else 512, down_bytes=256, scale_len=16)
         for i in range(6)
@@ -965,8 +802,7 @@ def test_cuda_non_default_stream_prefetch_overlap_and_d2d(tmp_path: Path) -> Non
     try:
         with (
             DeviceTransferContext(device) as ctx,
-            Uint8DualArena(3 * 1024, device=device, slot_bytes=768, alignment=256, budget=budget) as arena,
-            ExpertSlabPool(arena, schema, max_slots=4, transfer_context=ctx, pin_manager=pin_mgr) as pool,
+            ExpertSlabPool(schema, max_slots=4, device=device, transfer_context=ctx, pin_manager=pin_mgr) as pool,
         ):
             pool.register_group("moe", file_experts)
             # Prefetch [0], verify overlap + early break commits async pre-staged E1, then run overlap waves.
@@ -977,7 +813,6 @@ def test_cuda_non_default_stream_prefetch_overlap_and_d2d(tmp_path: Path) -> Non
                 pool.waves("moe", [0, 1, 2], max_wave_slots=1) as waves,
             ):
                 _ = next(waves)
-                assert pool.stats().allocated_slots == 2
             assert pool.stats().resident_experts == 2
 
             with _strict_no_cuda_sync():
@@ -985,10 +820,11 @@ def test_cuda_non_default_stream_prefetch_overlap_and_d2d(tmp_path: Path) -> Non
                     for w in waves:
                         _gather_wave_to_gpu(w, gpu_scales, gpu_up_bytes)
 
-            # Heat expert 3 above expert 0, trigger CUDA D2D relocation on slot 3, and read with zero host sync.
+            # Heat expert 3, shrink 4 -> 3 on CUDA, and verify expert 3 remains a zero-sync hit.
             pool.commit_accepted([("moe", 3), ("moe", 3)])
-            assert arena.alloc_high_slot() == 3
-            assert pool.stats().relocations >= 1
+            pool.resize(3)
+            assert pool.max_slots == 3
+            assert pool.stats().resident_experts == 3
             with _strict_no_cuda_sync():
                 with torch.cuda.stream(work_stream), pool.waves("moe", [3]) as waves:
                     w3 = next(waves)
@@ -1005,9 +841,7 @@ def test_cuda_non_default_stream_prefetch_overlap_and_d2d(tmp_path: Path) -> Non
             work_stream.synchronize()
             torch.cuda.synchronize(device)
             _assert_gpu_gathered_experts(gpu_scales, gpu_up_bytes, experts)
-            assert pool.stats().allocated_slots == 3
             assert pin_mgr.stats.active_leases == 0
-        assert budget.reserved_bytes == 0
     finally:
         pin_mgr.clear()
 
@@ -1016,8 +850,7 @@ def test_cuda_non_default_stream_prefetch_overlap_and_d2d(tmp_path: Path) -> Non
 def test_cuda_zero_sync_all_resident_fast_path() -> None:
     device = torch.device("cuda")
     pin_mgr = PinManager(max_pinned_bytes=64 * 1024 * 1024, max_private_bytes=0)
-    budget = VramBudget(16 * 1024 * 1024)
-    schema = SlotSchema({"up": 512, "down": 256}, {"scale": (torch.float32, (16,))})
+    schema = SlotSchema({"up": 512, "down": 256, "scale": (torch.float32, (16,))})
     experts = [_make_synthetic_expert(i, up_bytes=512, down_bytes=256, scale_len=16) for i in range(4)]
     work_stream, other_stream = torch.cuda.Stream(device=device), torch.cuda.Stream(device=device)
     gpu_scales = torch.empty((4, 16), dtype=torch.float32, device=device)
@@ -1029,8 +862,7 @@ def test_cuda_zero_sync_all_resident_fast_path() -> None:
     try:
         with (
             DeviceTransferContext(device) as ctx,
-            Uint8DualArena(4 * 1024, device=device, slot_bytes=768, alignment=256, budget=budget) as arena,
-            ExpertSlabPool(arena, schema, max_slots=4, transfer_context=ctx, pin_manager=pin_mgr) as pool,
+            ExpertSlabPool(schema, max_slots=4, device=device, transfer_context=ctx, pin_manager=pin_mgr) as pool,
         ):
             pool.register_group("moe", experts)
             with pool.waves("moe", [0, 1, 2, 3]) as waves:
@@ -1097,23 +929,19 @@ def test_cuda_variable_byte_trellis_moe_ffn_end_to_end() -> None:
     topk_weights = torch.tensor([[0.6, 0.4], [0.5, 0.5], [0.7, 0.3]], dtype=torch.float32, device=device)
     expected = moe_ffn(x, full_weights, topk_ids, topk_weights)
 
-    schema = SlotSchema(
-        {"up_gate_qdata": max_up_bytes, "down_qdata": max_down_bytes},
-        {
-            "up_gate_block_scales": (torch.uint8, tuple(expert_dicts[0]["up_gate_block_scales"].shape)),
-            "down_block_scales": (torch.uint8, tuple(expert_dicts[0]["down_block_scales"].shape)),
-            "up_gate_scale": (torch.float32, tuple(expert_dicts[0]["up_gate_scale"].shape)),
-            "down_scale": (torch.float32, tuple(expert_dicts[0]["down_scale"].shape)),
-            "up_gate_row_widths": (torch.uint8, tuple(expert_dicts[0]["up_gate_row_widths"].shape)),
-            "down_row_widths": (torch.uint8, tuple(expert_dicts[0]["down_row_widths"].shape)),
-        },
-    )
+    schema = SlotSchema({
+        "up_gate_qdata": max_up_bytes,
+        "down_qdata": max_down_bytes,
+        "up_gate_block_scales": (torch.uint8, tuple(expert_dicts[0]["up_gate_block_scales"].shape)),
+        "down_block_scales": (torch.uint8, tuple(expert_dicts[0]["down_block_scales"].shape)),
+        "up_gate_scale": (torch.float32, tuple(expert_dicts[0]["up_gate_scale"].shape)),
+        "down_scale": (torch.float32, tuple(expert_dicts[0]["down_scale"].shape)),
+        "up_gate_row_widths": (torch.uint8, tuple(expert_dicts[0]["up_gate_row_widths"].shape)),
+        "down_row_widths": (torch.uint8, tuple(expert_dicts[0]["down_row_widths"].shape)),
+    })
     pin_mgr = PinManager(max_pinned_bytes=64 * 1024 * 1024, max_private_bytes=0)
     try:
-        with (
-            Uint8DualArena(4 * schema.drawer_bytes, device=device, alignment=256) as arena,
-            ExpertSlabPool(arena, schema, max_slots=2, pin_manager=pin_mgr) as pool,
-        ):
+        with ExpertSlabPool(schema, max_slots=2, device=device, pin_manager=pin_mgr) as pool:
             pool.register_group("layer0", expert_dicts)
             assert pool.prefetch("layer0", [0, 1]) == 2
 
@@ -1124,18 +952,16 @@ def test_cuda_variable_byte_trellis_moe_ffn_end_to_end() -> None:
                 for wave in waves:
                     wave_log.append((wave.index, wave.is_hit_wave, wave.expert_ids))
                     slot_weights = MoEWeights.from_quantized(
-                        up_gate_qdata=wave.arena_bytes,
-                        up_gate_scale=wave.side_views["up_gate_scale"],
-                        down_qdata=wave.arena_bytes,
-                        down_scale=wave.side_views["down_scale"],
+                        up_gate_qdata=wave.views["up_gate_qdata"],
+                        up_gate_scale=wave.views["up_gate_scale"],
+                        down_qdata=wave.views["down_qdata"],
+                        down_scale=wave.views["down_scale"],
                         logical_dtype=torch.bfloat16,
                         group_size=group_size,
-                        up_gate_block_scales=wave.side_views["up_gate_block_scales"],
-                        down_block_scales=wave.side_views["down_block_scales"],
-                        up_gate_row_widths=wave.side_views["up_gate_row_widths"],
-                        down_row_widths=wave.side_views["down_row_widths"],
-                        up_gate_slot_offsets=wave.slot_offsets["up_gate_qdata"],
-                        down_slot_offsets=wave.slot_offsets["down_qdata"],
+                        up_gate_block_scales=wave.views["up_gate_block_scales"],
+                        down_block_scales=wave.views["down_block_scales"],
+                        up_gate_row_widths=wave.views["up_gate_row_widths"],
+                        down_row_widths=wave.views["down_row_widths"],
                         up_gate_block_size=block_size,
                         down_block_size=block_size,
                     )
@@ -1153,26 +979,14 @@ def test_cuda_variable_byte_trellis_moe_ffn_end_to_end() -> None:
         wave_split_out = torch.empty_like(x)
         prep = prepare_moe_input(x, full_weights)
         moe_ffn(
-            x,
-            full_weights,
-            topk_ids,
-            topk_weights,
+            x, full_weights, topk_ids, topk_weights,
             expert_to_slot=torch.tensor([0, 1, -1, -1], dtype=torch.int32, device=device),
-            out=wave_split_out,
-            accumulate=False,
-            prepared_input=prep,
-            active_slots_hint=2,
+            out=wave_split_out, accumulate=False, prepared_input=prep, active_slots_hint=2,
         )
         moe_ffn(
-            x,
-            full_weights,
-            topk_ids,
-            topk_weights,
+            x, full_weights, topk_ids, topk_weights,
             expert_to_slot=torch.tensor([-1, -1, 2, 3], dtype=torch.int32, device=device),
-            out=wave_split_out,
-            accumulate=True,
-            prepared_input=prep,
-            active_slots_hint=2,
+            out=wave_split_out, accumulate=True, prepared_input=prep, active_slots_hint=2,
         )
         torch.cuda.synchronize(device)
         torch.testing.assert_close(streamed_out, wave_split_out, rtol=0, atol=0)
@@ -1181,42 +995,34 @@ def test_cuda_variable_byte_trellis_moe_ffn_end_to_end() -> None:
 
 
 @CUDA
-def test_cuda_expert_slab_pool_shares_arena_under_torch_compile_fullgraph(
+def test_cuda_expert_slab_pool_under_torch_compile_fullgraph(
     request: pytest.FixtureRequest,
 ) -> None:
     torch.compiler.reset()
     request.addfinalizer(torch.compiler.reset)
     device = torch.device("cuda")
     pin_mgr = PinManager(max_pinned_bytes=64 * 1024 * 1024, max_private_bytes=0)
-    schema = SlotSchema({"up": 256, "down": 128}, {"scale": (torch.float32, (8,))})
+    schema = SlotSchema({"up": 256, "down": 128, "scale": (torch.float32, (8,))})
     try:
-        with (
-            Uint8DualArena(4096, device=device, slot_bytes=512, alignment=256) as arena,
-            ExpertSlabPool(arena, schema, max_slots=4, pin_manager=pin_mgr) as pool,
-        ):
+        with ExpertSlabPool(schema, max_slots=4, device=device, pin_manager=pin_mgr) as pool:
             experts = [_make_synthetic_expert(i, up_bytes=256, down_bytes=128) for i in range(2)]
             pool.register_group("moe", experts)
-            kv_pool = arena.high_pool_view((512,))
-            kv_slot = arena.alloc_high_slot()
-            kv_pool[kv_slot].zero_()
 
             with pool.waves("moe", [0, 1]) as waves:
                 w = next(waves)
                 s0 = int(w.expert_to_slot[0].item())
 
-                def compiled_step(up_pool: torch.Tensor, scales: torch.Tensor, kv: torch.Tensor) -> torch.Tensor:
-                    kv[kv_slot, :16].fill_(7)
+                def compiled_step(up_pool: torch.Tensor, scales: torch.Tensor) -> torch.Tensor:
                     return up_pool[s0].to(torch.float32).sum() + scales[s0].sum()
 
                 fn = torch.compile(compiled_step, fullgraph=True)
-                out1 = fn(w.arena_views["up"], w.side_views["scale"], kv_pool)
-                out2 = fn(w.arena_views["up"], w.side_views["scale"], kv_pool)
+                out1 = fn(w.views["up"], w.views["scale"])
+                out2 = fn(w.views["up"], w.views["scale"])
                 torch.cuda.synchronize(device)
 
                 expected = experts[0]["up"].to(device, torch.float32).sum() + experts[0]["scale"].to(device).sum()
                 torch.testing.assert_close(out1, expected)
                 torch.testing.assert_close(out2, expected)
-                assert int(kv_pool[kv_slot, :16].min().item()) == 7
     finally:
         pin_mgr.clear()
 
@@ -1225,8 +1031,7 @@ def test_cuda_expert_slab_pool_shares_arena_under_torch_compile_fullgraph(
 def test_cuda_wave_release_failure_retries_and_recovers(monkeypatch: pytest.MonkeyPatch) -> None:
     device = torch.device("cuda")
     pin_mgr = PinManager(max_pinned_bytes=64 * 1024 * 1024, max_private_bytes=0)
-    budget = VramBudget(16 * 1024 * 1024)
-    schema = SlotSchema({"up": 256, "down": 128}, {"scale": (torch.float32, (8,))})
+    schema = SlotSchema({"up": 256, "down": 128, "scale": (torch.float32, (8,))})
     experts = [_make_synthetic_expert(i, up_bytes=256, down_bytes=128) for i in range(2)]
     orig_release = StreamLease.release
     fail_mode = "once"
@@ -1240,10 +1045,7 @@ def test_cuda_wave_release_failure_retries_and_recovers(monkeypatch: pytest.Monk
         orig_release(self_lease, stream)
 
     try:
-        with (
-            Uint8DualArena(1024, device=device, slot_bytes=512, alignment=256, budget=budget) as arena,
-            ExpertSlabPool(arena, schema, max_slots=1, pin_manager=pin_mgr) as pool,
-        ):
+        with ExpertSlabPool(schema, max_slots=1, device=device, pin_manager=pin_mgr) as pool:
             pool.register_group("moe", experts)
             monkeypatch.setattr(StreamLease, "release", _flaky_release)
 
@@ -1261,7 +1063,7 @@ def test_cuda_wave_release_failure_retries_and_recovers(monkeypatch: pytest.Monk
                 with pool.waves("moe", [1]) as waves:
                     _ = next(waves)
             assert pool._slots[0].active_readers > 0
-            with pytest.raises(ArenaCapacityError):
+            with pytest.raises(RuntimeError, match="No unleased expert slot"):
                 with pool.waves("moe", [0]) as waves:
                     _ = list(waves)
 
@@ -1270,7 +1072,6 @@ def test_cuda_wave_release_failure_retries_and_recovers(monkeypatch: pytest.Monk
             assert pool._slots[0].active_readers == 0
             with pool.waves("moe", [0]) as waves:
                 _ = list(waves)
-        assert budget.reserved_bytes == 0
         assert pin_mgr.stats.active_leases == 0
     finally:
         pin_mgr.clear()
@@ -1280,8 +1081,7 @@ def test_cuda_wave_release_failure_retries_and_recovers(monkeypatch: pytest.Monk
 def test_cuda_persistent_release_failure_closes_via_sync(monkeypatch: pytest.MonkeyPatch) -> None:
     device = torch.device("cuda")
     pin_mgr = PinManager(max_pinned_bytes=64 * 1024 * 1024, max_private_bytes=0)
-    budget = VramBudget(16 * 1024 * 1024)
-    schema = SlotSchema({"up": 256, "down": 128}, {"scale": (torch.float32, (8,))})
+    schema = SlotSchema({"up": 256, "down": 128, "scale": (torch.float32, (8,))})
     experts = [_make_synthetic_expert(i, up_bytes=256, down_bytes=128) for i in range(2)]
     alt_stream = torch.cuda.Stream(device=device)
     orig_sync_reset = StreamLease.synchronize_and_reset
@@ -1290,40 +1090,39 @@ def test_cuda_persistent_release_failure_closes_via_sync(monkeypatch: pytest.Mon
     def _always_fail_release(_self_lease: StreamLease, _stream: torch.cuda.Stream | None = None) -> None:
         raise RuntimeError("permanent release failure")
 
-    def _fail_first_sync(self_lease: StreamLease) -> None:
+    def _fail_first_sync(self_lease: StreamLease, *, preserve_staged: bool = False) -> None:
         nonlocal sync_calls
         sync_calls += 1
         if sync_calls == 1:
             raise RuntimeError("sync failed")
-        orig_sync_reset(self_lease)
+        orig_sync_reset(self_lease, preserve_staged=preserve_staged)
 
     try:
-        with Uint8DualArena(1024, device=device, slot_bytes=512, alignment=256, budget=budget) as arena:
-            pool = ExpertSlabPool(arena, schema, max_slots=2, pin_manager=pin_mgr)
-            pool.register_group("moe", experts)
-            monkeypatch.setattr(StreamLease, "release", _always_fail_release)
-            orig_stream = torch.cuda.current_stream(device)
-            try:
-                with pytest.raises(RuntimeError, match="permanent release failure"):
-                    with pool.waves("moe", [0]) as waves:
-                        _ = next(waves)
-                        torch.cuda.set_stream(alt_stream)
-            finally:
-                torch.cuda.set_stream(orig_stream)
+        pool = ExpertSlabPool(schema, max_slots=2, device=device, pin_manager=pin_mgr)
+        pool.register_group("moe", experts)
+        monkeypatch.setattr(StreamLease, "release", _always_fail_release)
+        orig_stream = torch.cuda.current_stream(device)
+        try:
+            with pytest.raises(RuntimeError, match="permanent release failure"):
+                with pool.waves("moe", [0]) as waves:
+                    _ = next(waves)
+                    torch.cuda.set_stream(alt_stream)
+        finally:
+            torch.cuda.set_stream(orig_stream)
 
-            assert pool._slots[0].active_readers > 0
-            with monkeypatch.context() as patch:
-                patch.setattr(StreamLease, "synchronize_and_reset", _fail_first_sync)
-                with pytest.raises(RuntimeError, match="sync failed"):
-                    pool.close()
-            assert pool._closing
-            assert not pool._closed
-            assert not pool.is_open
-            pool.close()
-            assert pool._closed
-            assert not pool.is_open
-            assert arena.low_frontier == 0
-        assert budget.reserved_bytes == 0
+        assert pool._slots[0].active_readers > 0
+        with monkeypatch.context() as patch:
+            patch.setattr(StreamLease, "synchronize_and_reset", _fail_first_sync)
+            with pytest.raises(RuntimeError, match="sync failed"):
+                pool.close()
+        assert pool._closing
+        assert not pool._closed
+        assert not pool.is_open
+        with pytest.raises(RuntimeError, match="closed"), pool.waves("moe", [0]):
+            pass
+        pool.close()
+        assert pool._closed
+        assert not pool.is_open
         assert pin_mgr.stats.active_leases == 0
     finally:
         pin_mgr.clear()
@@ -1333,8 +1132,7 @@ def test_cuda_persistent_release_failure_closes_via_sync(monkeypatch: pytest.Mon
 def test_cuda_record_stream_failure_recovery(monkeypatch: pytest.MonkeyPatch) -> None:
     device = torch.device("cuda")
     pin_mgr = PinManager(max_pinned_bytes=64 * 1024 * 1024, max_private_bytes=0)
-    budget = VramBudget(16 * 1024 * 1024)
-    schema = SlotSchema({"up": 256, "down": 128}, {"scale": (torch.float32, (8,))})
+    schema = SlotSchema({"up": 256, "down": 128, "scale": (torch.float32, (8,))})
     experts = [_make_synthetic_expert(i, up_bytes=256, down_bytes=128) for i in range(2)]
     alt_stream = torch.cuda.Stream(device=device)
     orig_record_stream = StreamLease.record_stream
@@ -1346,16 +1144,12 @@ def test_cuda_record_stream_failure_recovery(monkeypatch: pytest.MonkeyPatch) ->
         orig_record_stream(self_lease, stream)
 
     try:
-        with (
-            Uint8DualArena(1024, device=device, slot_bytes=512, alignment=256, budget=budget) as arena,
-            ExpertSlabPool(arena, schema, max_slots=2, pin_manager=pin_mgr) as pool,
-        ):
+        with ExpertSlabPool(schema, max_slots=2, device=device, pin_manager=pin_mgr) as pool:
             pool.register_group("moe", experts)
             with pool.waves("moe", [0, 1]) as waves:
                 _ = list(waves)
             monkeypatch.setattr(StreamLease, "record_stream", _maybe_fail_record)
 
-            # record_stream failure on stream switch must retain slot protection rather than releasing unsafely.
             orig_stream = torch.cuda.current_stream(device)
             fail_record = True
             try:
@@ -1370,151 +1164,190 @@ def test_cuda_record_stream_failure_recovery(monkeypatch: pytest.MonkeyPatch) ->
             assert pool._slots[0].lease is not None and pool._slots[0].lease.is_acquired
             _ = pool.stats()
             assert pool._slots[0].active_readers == 0
-        assert budget.reserved_bytes == 0
     finally:
         pin_mgr.clear()
 
 
 @CUDA
-def test_cuda_d2d_release_failure_recovery(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_cuda_resize_oom_and_transient_drop_preserve_staged_slots(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import piper_offload.expert_slab_pool as slab_mod
+
     device = torch.device("cuda")
     pin_mgr = PinManager(max_pinned_bytes=64 * 1024 * 1024, max_private_bytes=0)
-    budget = VramBudget(16 * 1024 * 1024)
-    schema = SlotSchema({"up": 256, "down": 128}, {"scale": (torch.float32, (8,))})
+    schema = SlotSchema({"up": 256, "down": 128, "scale": (torch.float32, (8,))})
     experts = [_make_synthetic_expert(i, up_bytes=256, down_bytes=128) for i in range(4)]
-    orig_release = StreamLease.release
-    fail_d2d = False
-
-    def _maybe_fail_release(self_lease: StreamLease, stream: torch.cuda.Stream | None = None) -> None:
-        if fail_d2d:
-            raise RuntimeError("d2d release failure")
-        orig_release(self_lease, stream)
 
     try:
-        with (
-            Uint8DualArena(2048, device=device, slot_bytes=512, alignment=256, budget=budget) as arena,
-            ExpertSlabPool(arena, schema, max_slots=4, pin_manager=pin_mgr) as pool,
-        ):
+        with ExpertSlabPool(schema, max_slots=3, device=device, pin_manager=pin_mgr) as pool:
             pool.register_group("moe", experts)
+            with pool.waves("moe", [0, 1]) as waves:
+                _ = list(waves)
+            with pool.waves("moe", [2], bypass=True) as waves:
+                _ = list(waves)
+
+            # OOM during _alloc_field_buffers leaves CUDA StreamLeases staged and hit-readable.
+            with monkeypatch.context() as patch:
+                patch.setattr(
+                    slab_mod,
+                    "_alloc_field_buffers",
+                    lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("cuda oom")),
+                )
+                with pytest.raises(RuntimeError, match="cuda oom"):
+                    pool.resize(4)
+            misses_before = pool.stats().misses
+            with pool.waves("moe", [0, 1]) as ws:
+                w = next(ws)
+                assert w.is_hit_wave
+                torch.cuda.synchronize(device)
+                _assert_wave_contents(w, experts)
+            assert pool.stats().misses == misses_before
+
+            # Grow drops transient slot [2]; all-resident fast-path tables clear on shrink.
+            pool.resize(4)
+            assert pool.stats().resident_experts == 2
+            assert pool.stats().transient_slots == 0
             with pool.waves("moe", [0, 1, 2, 3]) as waves:
                 _ = list(waves)
-            monkeypatch.setattr(StreamLease, "release", _maybe_fail_release)
-
-            # Sibling _queue_slot_d2d release failure keeps src slot protected and recovers cleanly on reap.
-            pool.commit_accepted([("moe", 3), ("moe", 3)])
-            fail_d2d = True
-            with pytest.raises(RuntimeError, match="d2d release failure"):
-                arena.alloc_high_slot()
-            src_slot = pool._slots[3]
-            assert src_slot.active_readers > 0
-            assert src_slot.lease is not None and src_slot.lease.is_acquired
-            fail_d2d = False
-            _ = pool.stats()
-            assert src_slot.active_readers == 0
-            assert not src_slot.lease.is_acquired
-        assert budget.reserved_bytes == 0
+            with pool.waves("moe", torch.tensor([0, 1], dtype=torch.int32, device=device)) as waves:
+                assert next(waves).is_hit_wave
+            assert pool.stats().fast_path_waves == 1
+            pool.resize(2)
+            assert pool._all_resident_tables == {}
     finally:
         pin_mgr.clear()
 
 
-def _run_expert_across_op_wait(
-    pool: ExpertSlabPool,
-    monkeypatch: pytest.MonkeyPatch,
-    setup_fn,
-    release_fn,
-    eid: int,
-    expected_up: torch.Tensor,
-) -> None:
-    wait_entered = threading.Event()
-    errors: list[BaseException] = []
-    orig_wait = pool._op_cond.wait
-
-    def spy_wait(timeout: float | None = None) -> bool:
-        wait_entered.set()
-        return orig_wait(timeout=timeout)
-
-    def worker_fn() -> None:
-        try:
-            with pool.waves("moe", [eid]) as ew:
-                w = next(ew)
-                sid = int(w.expert_to_slot[eid].item())
-                torch.testing.assert_close(w.arena_views["up"][sid, :256], expected_up)
-        except BaseException as exc:  # pragma: no cover
-            errors.append(exc)
-
-    setup_fn()
-    monkeypatch.setattr(pool._op_cond, "wait", spy_wait)
-    worker = threading.Thread(target=worker_fn)
-    worker.start()
-    try:
-        assert wait_entered.wait(timeout=5.0)
-        monkeypatch.undo()
-        release_fn()
-        worker.join(timeout=5.0)
-        assert not worker.is_alive() and not errors
-    finally:
-        monkeypatch.undo()
-        if worker.is_alive():
-            release_fn()
-            worker.join(timeout=2.0)
-
-
-def test_obtain_slot_waits_for_relocating_and_inflight_frees(
+@CUDA
+def test_cuda_resize_copy_failure_syncs_stream_and_preserves_old_slots(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from piper_offload.expert_slab_pool import _SlotPhase
+    device = torch.device("cuda")
+    pin_mgr = PinManager(max_pinned_bytes=64 * 1024 * 1024, max_private_bytes=0)
+    schema = SlotSchema({"up": 256, "down": 128, "scale": (torch.float32, (8,))})
+    experts = [_make_synthetic_expert(i, up_bytes=256, down_bytes=128) for i in range(4)]
 
-    schema = SlotSchema({"up": 256, "down": 128}, {"scale": (torch.float32, (8,))})
-    pm = PinManager(max_pinned_bytes=16 * 1024 * 1024, max_private_bytes=0)
-    experts = [_make_synthetic_expert(i, up_bytes=256, down_bytes=128) for i in range(3)]
     try:
-        with (
-            Uint8DualArena(2 * schema.drawer_bytes, device="cpu", alignment=256) as arena,
-            ExpertSlabPool(arena, schema, max_slots=2, pin_manager=pm) as pool,
-        ):
+        with ExpertSlabPool(schema, max_slots=3, device=device, pin_manager=pin_mgr) as pool:
             pool.register_group("moe", experts)
             with pool.waves("moe", [0, 1]) as waves:
                 _ = list(waves)
 
-            def setup_relocating() -> None:
-                with pool._lock:
-                    for s in pool._slots.values():
-                        s.phase = _SlotPhase.RELOCATING
+            sync_calls = 0
+            real_sync = pool._sync_resize_stream
+            real_stage = StreamLease.stage_with
+            stage_calls = 0
 
-            def release_relocating() -> None:
-                with pool._lock:
-                    for s in pool._slots.values():
-                        s.phase = _SlotPhase.READY
-                    pool._op_cond.notify_all()
+            def _spy_sync(stream: torch.cuda.Stream) -> BaseException | None:
+                nonlocal sync_calls
+                sync_calls += 1
+                return real_sync(stream)
 
-            _run_expert_across_op_wait(
-                pool, monkeypatch, setup_relocating, release_relocating, 2, experts[2]["up"]
-            )
+            def _fail_second_stage(self_lease: StreamLease, fn: Any, stream: torch.cuda.Stream) -> None:
+                nonlocal stage_calls
+                stage_calls += 1
+                if stage_calls == 2:
+                    raise RuntimeError("mid-copy failure")
+                real_stage(self_lease, fn, stream)
 
-            # Case 2: _inflight_arena_frees > 0 holds the only slot off-lock before free_low_slot.
-            with pool._lock:
-                slot0 = pool._slots[0]
-                slot0.active_readers = 1
-                slot1 = pool._slots.pop(1)
-                pool._unbind_slot_unlocked(slot1, count_eviction=False, next_phase=_SlotPhase.EMPTY)
-                pool._inflight_arena_frees = 1
-
-            def setup_inflight_free() -> None:
-                pass
-
-            def release_inflight_free() -> None:
-                arena.free_low_slot(1)
-                with pool._lock:
-                    slot0.active_readers = 0
-                    pool._inflight_arena_frees = 0
-                    pool._op_cond.notify_all()
-
-            _run_expert_across_op_wait(
-                pool, monkeypatch, setup_inflight_free, release_inflight_free, 1, experts[1]["up"]
-            )
+            with monkeypatch.context() as patch:
+                patch.setattr(pool, "_sync_resize_stream", _spy_sync)
+                patch.setattr(StreamLease, "stage_with", _fail_second_stage)
+                with pytest.raises(RuntimeError, match="mid-copy failure"):
+                    pool.resize(4)
+            assert sync_calls == 1
+            misses_before = pool.stats().misses
+            with pool.waves("moe", [0, 1]) as ws:
+                w = next(ws)
+                assert w.is_hit_wave
+                torch.cuda.synchronize(device)
+                _assert_wave_contents(w, experts)
+            assert pool.stats().misses == misses_before
     finally:
-        monkeypatch.undo()
-        pm.clear()
+        pin_mgr.clear()
+
+
+@CUDA
+def test_cuda_resize_deferred_interrupt_clears_pending_and_blocks_concurrent_ops(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tests.conftest import Interrupt
+
+    device = torch.device("cuda")
+    pin_mgr = PinManager(max_pinned_bytes=64 * 1024 * 1024, max_private_bytes=0)
+    schema = SlotSchema({"up": 256, "down": 128, "scale": (torch.float32, (8,))})
+    experts = [_make_synthetic_expert(i, up_bytes=256, down_bytes=128) for i in range(2)]
+    alt_stream = torch.cuda.Stream(device=device)
+
+    try:
+        with ExpertSlabPool(schema, max_slots=2, device=device, pin_manager=pin_mgr) as pool:
+            pool.register_group("moe", experts)
+            orig_stream = torch.cuda.current_stream(device)
+            with monkeypatch.context() as patch:
+                patch.setattr(
+                    StreamLease,
+                    "release",
+                    lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("rel fail")),
+                )
+                try:
+                    with pytest.raises(RuntimeError, match="rel fail"), pool.waves("moe", [0]) as waves:
+                        _ = next(waves)
+                        torch.cuda.set_stream(alt_stream)
+                finally:
+                    torch.cuda.set_stream(orig_stream)
+            assert pool._slots[0].active_readers == 1
+
+            orig_sync = StreamLease.synchronize_and_reset
+            interrupted = False
+
+            def _interrupt_once(self_lease: StreamLease, *, preserve_staged: bool = False) -> None:
+                nonlocal interrupted
+                if not interrupted:
+                    interrupted = True
+                    raise Interrupt("sync interrupt")
+                orig_sync(self_lease, preserve_staged=preserve_staged)
+
+            with monkeypatch.context() as patch:
+                patch.setattr(StreamLease, "synchronize_and_reset", _interrupt_once)
+                with pytest.raises(Interrupt, match="sync interrupt"):
+                    pool.resize(3)
+            assert pool._slots[0].active_readers == 0
+            assert not pool._wave_releases.pending
+            with pool.waves("moe", [0]) as waves:
+                assert next(waves).is_hit_wave
+
+            with pool._lock:
+                pool._resizing = True
+            try:
+                for fn, msg in (
+                    (lambda: pool.views, "resizing"),
+                    (lambda: pool.prefetch("moe", [1]), "resizing"),
+                    (pool.close, "resize work is active"),
+                ):
+                    with pytest.raises(RuntimeError, match=msg):
+                        fn()
+                with pytest.raises(RuntimeError, match="resizing"), pool.waves("moe", [0]):
+                    pass
+            finally:
+                with pool._lock:
+                    pool._resizing = False
+    finally:
+        pin_mgr.clear()
+
+
+@CUDA
+def test_cuda_fast_path_rejects_device_mismatch_on_expert_ids() -> None:
+    schema = SlotSchema({"up": 128, "down": 128, "scale": (torch.float32, (4,))})
+    experts = [_make_synthetic_expert(i, up_bytes=128, down_bytes=128, scale_len=4) for i in range(2)]
+    with ExpertSlabPool(schema, max_slots=2, device="cpu") as pool:
+        pool.register_group("moe", experts)
+        with pool.waves("moe", [0, 1]) as waves:
+            _ = list(waves)
+        cuda_ids = torch.tensor([0, 1], dtype=torch.int32, device="cuda")
+        with pytest.raises(ValueError, match="does not match pool device"):
+            with pool.waves("moe", cuda_ids) as waves:
+                _ = list(waves)
 
 
 def _write_file_tensor_experts(
@@ -1544,7 +1377,7 @@ def _write_file_tensor_experts(
     return [
         {
             name: FileBackedTensor(ref, off, dtype, shape)
-            for name, (off, nbytes, dtype, shape) in spec.items()
+            for name, (off, _nbytes, dtype, shape) in spec.items()
         }
         for spec in layout
     ]
@@ -1589,13 +1422,10 @@ def test_file_tensor_expert_slab_pool_validation_without_disk_reads(
     expected = [_make_synthetic_expert(0, up_bytes=192, down_bytes=96, scale_len=4)]
     ft_experts = _write_file_tensor_experts(tmp_path / "val_ft_experts.bin", expected)
     read_spans = _install_file_read_spies(monkeypatch)
-    schema = SlotSchema({"up": 256, "down": 128}, {"scale": (torch.float32, (4,))})
+    schema = SlotSchema({"up": 256, "down": 128, "scale": (torch.float32, (4,))})
     ref = ft_experts[0]["up"].file_ref
 
-    with (
-        Uint8DualArena(4096, device="cpu", alignment=256) as arena,
-        ExpertSlabPool(arena, schema, max_slots=2) as pool,
-    ):
+    with ExpertSlabPool(schema, max_slots=2, device="cpu") as pool:
         with pytest.raises(ValueError, match="must be torch.uint8"):
             pool.register_group(
                 "bad_dtype",
@@ -1607,7 +1437,7 @@ def test_file_tensor_expert_slab_pool_validation_without_disk_reads(
             )
         with pytest.raises(ValueError, match="must lie in"):
             pool.register_group(
-                "empty_arena",
+                "empty_drawer",
                 [{
                     "up": FileBackedTensor(ref, 0, torch.uint8, (0,)),
                     "down": ft_experts[0]["down"],
@@ -1616,7 +1446,7 @@ def test_file_tensor_expert_slab_pool_validation_without_disk_reads(
             )
         with pytest.raises(ValueError, match="must lie in"):
             pool.register_group(
-                "oversized_arena",
+                "oversized_drawer",
                 [{
                     "up": FileBackedTensor(ref, 0, torch.uint8, (257,)),
                     "down": ft_experts[0]["down"],
@@ -1625,7 +1455,7 @@ def test_file_tensor_expert_slab_pool_validation_without_disk_reads(
             )
         with pytest.raises(ValueError, match="expected"):
             pool.register_group(
-                "bad_side",
+                "bad_field",
                 [{
                     "up": ft_experts[0]["up"],
                     "down": ft_experts[0]["down"],
@@ -1648,13 +1478,10 @@ def test_file_tensor_expert_slab_pool_cpu_lazy_reads(
     assert ft_experts[0]["up"].ndim == 2
     read_spans = _install_file_read_spies(monkeypatch)
 
-    schema = SlotSchema({"up": 256, "down": 128}, {"scale": (torch.float32, (4,))})
+    schema = SlotSchema({"up": 256, "down": 128, "scale": (torch.float32, (4,))})
     pm = PinManager(max_pinned_bytes=0, max_private_bytes=0)
     try:
-        with (
-            Uint8DualArena(4096, device="cpu", alignment=256) as arena,
-            ExpertSlabPool(arena, schema, max_slots=3, pin_manager=pm) as pool,
-        ):
+        with ExpertSlabPool(schema, max_slots=3, device="cpu", pin_manager=pm) as pool:
             pool.register_group("ft_moe", ft_experts)
             assert read_spans == []
 
@@ -1683,7 +1510,7 @@ def test_file_tensor_expert_slab_pool_cpu_lazy_reads(
                 (ft_experts[2]["scale"].offset, 16),
             ]
 
-            # Mixed group (FileBackedTensor arena + plain CPU torch.Tensor side) works cleanly.
+            # Mixed group (FileBackedTensor + plain CPU torch.Tensor) works cleanly.
             read_spans.clear()
             mixed: list[dict[str, torch.Tensor | FileBackedTensor]] = [
                 {"up": ft_experts[1]["up"], "down": ft_experts[1]["down"], "scale": expected[1]["scale"]}
@@ -1713,7 +1540,7 @@ def test_cuda_file_tensor_expert_slab_pool_bypass_and_decode(
     ft_experts = _write_file_tensor_experts(tmp_path / "cuda_ft_experts.bin", expected, reshape_arena_2d=True)
     disk_reads = _install_file_read_spies(monkeypatch)
 
-    schema = SlotSchema({"up": 256, "down": 128}, {"scale": (torch.float32, (4,))})
+    schema = SlotSchema({"up": 256, "down": 128, "scale": (torch.float32, (4,))})
     pin_mgr = PinManager(max_pinned_bytes=64 * 1024 * 1024, max_private_bytes=0)
     work_stream = torch.cuda.Stream()
     out_scale = torch.empty((3, 4), dtype=torch.float32, device="cuda")
@@ -1722,8 +1549,7 @@ def test_cuda_file_tensor_expert_slab_pool_bypass_and_decode(
     try:
         with (
             DeviceTransferContext("cuda") as ctx,
-            Uint8DualArena(4096, device="cuda", alignment=256) as arena,
-            ExpertSlabPool(arena, schema, max_slots=2, transfer_context=ctx, pin_manager=pin_mgr) as pool,
+            ExpertSlabPool(schema, max_slots=2, device="cuda", transfer_context=ctx, pin_manager=pin_mgr) as pool,
         ):
             pool.register_group("ft_cuda", ft_experts)
             assert disk_reads == []

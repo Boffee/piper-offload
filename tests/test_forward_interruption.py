@@ -20,7 +20,6 @@ from piper_offload import (
     DeviceTransferContext,
     ModelOffloader,
     OffloadConfig,
-    VramBudget,
     host_pin_manager,
 )
 from tests.conftest import Interrupt, activated_model, residency_engine
@@ -94,7 +93,6 @@ class _Config:
     offload_paths: tuple[str, ...] = ("blocks",)
     vram_budget_bytes: int | None = None
     compiled: bool = False
-    use_vram_budget: bool = False
     use_transfer_context: bool = False
 
     def offloader(self, model: nn.Module) -> ModelOffloader:
@@ -120,7 +118,6 @@ _CONFIGS = (
     pytest.param(_Config(("embed", "blocks"), None), marks=CUDA, id="mixed-paths"),
     pytest.param(_Config(("blocks",), 2 * _UNIT_BYTES), marks=CUDA, id="partial-cache"),
     pytest.param(_Config(("embed", "blocks"), 1024 * 1024 * 1024), marks=CUDA, id="all-resident"),
-    pytest.param(_Config(("blocks",), None, use_vram_budget=True), marks=CUDA, id="shared-budget"),
     pytest.param(
         _Config(("blocks",), None, use_transfer_context=True),
         marks=CUDA,
@@ -193,7 +190,6 @@ def test_next_forward_recovers_from_interruption(
     offloader = config.offloader(model)
     leases = host_pin_manager.stats.active_leases
     x = torch.randn(2, _WIDTH, device="cuda")
-    budget = VramBudget(4 * _UNIT_BYTES) if config.use_vram_budget else None
     transfer_ctx = (
         DeviceTransferContext("cuda") if config.use_transfer_context else None
     )
@@ -203,7 +199,6 @@ def test_next_forward_recovers_from_interruption(
             activated_model(
                 offloader,
                 "cuda",
-                vram_budget=budget,
                 transfer_context=transfer_ctx,
             ),
             torch.inference_mode(),
@@ -220,8 +215,6 @@ def test_next_forward_recovers_from_interruption(
 
         torch.testing.assert_close(actual, expected, rtol=0, atol=0)
         assert host_pin_manager.stats.active_leases == leases
-        if budget is not None:
-            assert budget.used_bytes == 0
         if transfer_ctx is not None:
             assert transfer_ctx.borrower_count == 0
     finally:

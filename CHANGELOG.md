@@ -121,28 +121,14 @@ All notable changes to Piper Offload are documented here. Versions follow the po
   `PinManager`, `transfer_()`, `TransferLease`, and `ExpertSlabPool` with a
   32-idle-handle streaming direct-I/O handle LRU, refcounted byte-range owners,
   and unconditional bounded buffered-read fallback.
-- Added VRAM-only `KvChunkPool`, `KvBatch`, and `KvPoolStats` (exported from
-  top-level `piper_offload`), occupying the descending high end of a shared
-  `Uint8DualArena` alongside aligned `TypedSidePool` side pools: batched
-  `produce(keys)` via `StreamLease.write()` with capacity-error rollback,
-  single-batch `read(keys)` with prefix-sharing slot deduplication and
-  `None -> -1` sentinels, non-blocking `discard(keys)`, `ArenaCapacityError`
-  when VRAM is exhausted (no host RAM spill or live-chunk D2D compaction),
-  and `EMPTY`-only frontier reclaim for peer low-end `ExpertSlabPool` growth.
-- Added `ExpertSlabPool`, `ExpertWave`, `ExpertPoolStats`, and `SlotSchema`
-  (exported from top-level `piper_offload` alongside `Uint8DualArena` and
-  `ArenaCapacityError`; descriptor/layout types `ArenaFieldSpec`, `SideFieldSpec`,
-  `LowSlotLayout`, and `HighSlotLayout` live in `piper_offload.dual_arena`),
-  plus ascending fixed low-end slots, `high_max_slots`, `high_pool_view(..., field_offset=...)`,
-  and peer frontier reclaimer callbacks (`set_low_reclaimer`,
-  `clear_low_reclaimer`, `set_high_reclaimer`, `clear_high_reclaimer`) on
-  `Uint8DualArena`.
-  `ExpertSlabPool` manages keyed slabs across multiple groups in a shared
-  `Uint8DualArena` and aligned side pools with variable per-group/expert byte
-  sizes, hit-first waves with lookahead overlap staging, W-TinyLFU admission and
-  `bypass` transient streaming, `no_record_stats()` / `commit_accepted()`,
-  `prefetch()`, zero-sync all-resident waves, and automatic frontier relocation
-  or eviction on high-end space pressure.
+- Added standalone `ExpertSlabPool`, `ExpertWave`, `ExpertPoolStats`,
+  `SlotSchema`, and `FieldSpec` (exported from top-level `piper_offload`):
+  manages read-only keyed MoE expert slabs across multiple groups in contiguous
+  native-dtype `[max_slots, *shape]` device buffers (including variable-size
+  `uint8` byte drawers for packed formats), with hit-first double-buffered
+  waves, W-TinyLFU admission and prefill `bypass` transient streaming,
+  `no_record_stats()` / `commit_accepted()`, `prefetch()`, zero-sync
+  all-resident fast-path waves, and caller-controlled dynamic `resize(max_slots)`.
 - Added direct offload support for `piper_kernels.weights.QuantizedWeight`
   subclasses (`PiperNVFP4Tensor`, `ConvRotInt8Tensor`, `ConvRotNVFP4Tensor`,
   packed `ConvRotTrellisTensor` at `2–6` bpw uniform and variable-row
@@ -154,24 +140,14 @@ All notable changes to Piper Offload are documented here. Versions follow the po
   file-slice I/O (`_direct_io`), platform-aligned host allocation and memory budget
   helpers (`_host_memory`), and transfer-priority background yield chunk scheduling
   (`_transfer_priority`).
-- Added the shared Layer 1 residency substrate (available from submodules, with user
-  coordination types `Uint8DualArena`, `ArenaCapacityError`, `SlotSchema`,
-  `VramBudget`, `VramReservation`, `VramBudgetExhaustedError`, and
-  `DeviceTransferContext` exported from top-level `piper_offload`): multi-reader and
-  writer `StreamLease` (`write()`, `stage_with()`, `stream_lease.py`, composed
-  inside `CudaTargetLease`), reusable per-device `DeviceTransferContext` with
-  `ensure_stream()` and borrower reference tracking (`device_transfer.py`),
-  thread-safe `VramBudget` / `VramReservation` / `BudgetTenantHandle` coordinator
-  using live `usage_fn` accounting, atomic `try_claim()` capacity claims, and
-  opt-in `yield_to_peers` sharing (`vram_budget.py`), and thread-safe aligned
-  single-`torch.uint8` `Uint8DualArena` paired with `TypedSidePool` side pools
-  (`dual_arena.py`).
-- Wired optional `vram_budget` and `transfer_context` parameters into `ResidencyEngine`,
-  `ModelOffloader`, and `ModelCache`, and added re-entrant `no_record_trace()` to
-  `ModelOffloader` and `ResidencyEngine`. CUDA activations given a `VramBudget`
-  automatically reserve resident non-offloaded weights, register offloaded units as a
-  peer-yielding tenant, and coordinate dynamic eviction (`evict_idle_bytes()`) in
-  thread-safe `ElasticVramPool`.
+- Added shared Layer 1 CUDA transfer primitives (`StreamLease` in
+  `stream_lease.py`, composed inside `CudaTargetLease`, and top-level
+  `DeviceTransferContext` with lazy `ensure_stream()` and borrower tracking).
+- Wired optional `transfer_context` into `ResidencyEngine`, `ModelOffloader`,
+  `ModelCache`, and `ExpertSlabPool`, and added runtime
+  `ModelOffloader.set_vram_budget()` / `ResidencyEngine.set_vram_budget()` and
+  re-entrant `no_record_trace()` for dynamic budget control and speculative
+  draft isolation.
 - Added `auto_offload_paths(model, min_unit_bytes=...)` to automatically
   discover outermost `nn.ModuleList` containers and large callable standalone
   submodules for offloading while skipping non-callable containers and tied

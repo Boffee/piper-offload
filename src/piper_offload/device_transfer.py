@@ -21,8 +21,8 @@ class _State(enum.Enum):
 class DeviceTransferContext:
     """Shared per-device CUDA copy stream and optional background staging executor.
 
-    A transfer context may be shared across multiple offloaded models or KV/MoE
-    pools targeting the same CUDA device:
+    A transfer context may be shared across multiple offloaded models or MoE
+    slab pools targeting the same CUDA device:
 
     - Callers needing only asynchronous CUDA copies can call :meth:`ensure_stream`
       without spawning any background worker thread.
