@@ -22,7 +22,6 @@ from piper_offload import (
     PinManager,
     QuantizedCheckpointTensor,
     SlotSchema,
-    Uint8DualArena,
     transfer_,
 )
 from piper_offload._direct_io import DirectFileReader
@@ -419,8 +418,8 @@ def _assert_gguf_wave_matches(wave, expected: list[tuple[torch.Tensor, torch.Ten
         assert slot >= 0
         exp_packed, exp_bias = expected[eid]
         flat_len = exp_packed.numel()
-        actual_packed = wave.arena_views["qweight"][slot, :flat_len].cpu()
-        actual_bias = wave.side_views["bias"][slot].cpu()
+        actual_packed = wave.views["qweight"][slot, :flat_len].cpu()
+        actual_bias = wave.views["bias"][slot].cpu()
         torch.testing.assert_close(actual_packed, exp_packed.reshape(-1), rtol=0, atol=0)
         torch.testing.assert_close(actual_bias, exp_bias, rtol=0, atol=0)
 
@@ -461,15 +460,18 @@ def test_gguf_state_dict_slice_rows_expert_slab_pool_lazy_waves(
     experts, expected = _prepare_gguf_slices(tmp_path, monkeypatch)
     device = torch.device(device_name)
     reads = _install_read_spy(monkeypatch)
-    schema = SlotSchema({"qweight": expected[1][0].numel()}, {"bias": (torch.float32, (16,))})
+    schema = SlotSchema({"qweight": expected[1][0].numel(), "bias": (torch.float32, (16,))})
 
     pm = _make_pin_manager(device_name)
     transfer_ctx = DeviceTransferContext("cuda") if device_name == "cuda" else None
     try:
-        with (
-            Uint8DualArena(8192, device=device_name, alignment=256) as arena,
-            ExpertSlabPool(arena, schema, max_slots=3, transfer_context=transfer_ctx, pin_manager=pm) as pool,
-        ):
+        with ExpertSlabPool(
+            schema,
+            max_slots=3,
+            device=device_name,
+            transfer_context=transfer_ctx,
+            pin_manager=pm,
+        ) as pool:
             pool.register_group("gguf_moe", experts)
             assert reads == []
 

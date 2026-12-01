@@ -5,13 +5,14 @@
 - :class:`ModelStore` and :class:`ModelStoreSpec` hold reusable flat host
   backing that binds to compatible models with :class:`OffloadConfig`.
 - :class:`ModelOffloader` provides direct control over one bound model's
-  lifecycle, including whole-model uploads, block streaming, and
+  lifecycle, including whole-model uploads, block streaming, runtime
+  :meth:`~ModelOffloader.set_vram_budget` resizing, and
   :meth:`~ModelOffloader.no_record_trace` for speculative passes.
-- :class:`VramBudget`, :class:`VramReservation`, :class:`VramBudgetExhaustedError`,
-  :class:`Uint8DualArena`, :class:`SlotSchema`, :class:`ExpertSlabPool`,
-  :class:`KvChunkPool`, and :class:`DeviceTransferContext` coordinate shared
-  per-device CUDA VRAM budgets, reusable async transfer streams, global expert
-  slab residency, and high-end VRAM KV-chunk slots across models and pools.
+- :class:`SlotSchema`, :class:`FieldSpec`, :class:`ExpertSlabPool`,
+  :class:`ExpertWave`, :class:`ExpertPoolStats`, and
+  :class:`DeviceTransferContext` provide standalone native-dtype MoE expert
+  slab caching/wave streaming with dynamic resizing and reusable per-device
+  async transfer streams.
 - :class:`ResourceCache` and :class:`ObjectSpec` support other cached resources.
 - :class:`Adapter` holds reusable model updates applied at CUDA activation.
 - :class:`LazyStateDict`, :class:`FileRef`, :class:`FileBackedTensor`,
@@ -37,14 +38,14 @@ from .checkpoint import (
 )
 from .checkpoint_tensor import CheckpointTensor
 from .device_transfer import DeviceTransferContext
-from .dual_arena import (
-    ArenaCapacityError,
+from .expert_slab_pool import (
+    ExpertPoolStats,
+    ExpertSlabPool,
+    ExpertWave,
+    FieldSpec,
     SlotSchema,
-    Uint8DualArena,
 )
-from .expert_slab_pool import ExpertPoolStats, ExpertSlabPool, ExpertWave
 from .file_tensor import FileBackedTensor, FileRef
-from .kv_chunk_pool import KvBatch, KvChunkPool, KvPoolStats
 from .model_cache import ModelCache
 from .model_offloader import ModelOffloader, ModelRuntimeFailedError, ModelRuntimeInUseError
 from .model_store import EntrySchema, ModelStore
@@ -74,17 +75,11 @@ from .resource_cache import (
 )
 from .resource_specs import AdapterSpec, ModelSpec, ModelStoreSpec, ObjectSpec
 from .seeding import derive_seed
-from .vram_budget import (
-    VramBudget,
-    VramBudgetExhaustedError,
-    VramReservation,
-)
 
 __all__ = [
     "Adapter",
     "AdapterSpec",
     "AdapterStrength",
-    "ArenaCapacityError",
     "BlockCompileConfig",
     "CacheError",
     "CheckpointError",
@@ -99,12 +94,10 @@ __all__ = [
     "ExpertPoolStats",
     "ExpertSlabPool",
     "ExpertWave",
+    "FieldSpec",
     "FileBackedTensor",
     "FileRef",
     "HostRegistrationError",
-    "KvBatch",
-    "KvChunkPool",
-    "KvPoolStats",
     "LRUEvictionPolicy",
     "LazyStateDict",
     "ModelCache",
@@ -132,10 +125,6 @@ __all__ = [
     "ResourceTooLargeError",
     "SlotSchema",
     "StateDictValue",
-    "Uint8DualArena",
-    "VramBudget",
-    "VramBudgetExhaustedError",
-    "VramReservation",
     "auto_offload_paths",
     "derive_seed",
     "host_pin_manager",

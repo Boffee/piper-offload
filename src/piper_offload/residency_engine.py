@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import functools
 import logging
+import sys
 import threading
 import weakref
 from collections import deque
@@ -24,7 +25,6 @@ from .block_compile import BlockCompileConfig, _BlockCompileState
 from .device_transfer import DeviceTransferContext
 from .offload_config import _USE_CONFIG_BUDGET, _UseConfigBudget, validate_vram_budget
 from .target_lease import CudaTargetLease
-from .vram_budget import BudgetTenantHandle, VramBudget, VramReservation
 from .vram_pool import ElasticVramPool, VramSlot
 
 logger = logging.getLogger(__name__)
@@ -244,6 +244,8 @@ class _ActiveUnit:
     unit_idx: int
     slot: VramSlot
     installed: bool = False
+    in_forward: bool = False
+    forward_thread_id: int = 0
 
 
 @dataclass(slots=True)
@@ -258,7 +260,6 @@ def _validate_activation_resources(
     *,
     vram_budget_bytes: int | _UseConfigBudget | None,
     default_budget_bytes: int | None = None,
-    vram_budget: VramBudget | None,
     transfer_context: DeviceTransferContext | None,
     device_resolver: Callable[[torch.device | str | None], torch.device] | None = None,
 ) -> tuple[torch.device, int | None]:
@@ -268,10 +269,6 @@ def _validate_activation_resources(
         if isinstance(vram_budget_bytes, _UseConfigBudget)
         else validate_vram_budget(vram_budget_bytes)
     )
-    if vram_budget is not None and not isinstance(vram_budget, VramBudget):
-        raise TypeError(
-            f"vram_budget must be a VramBudget or None; got {type(vram_budget).__name__}."
-        )
     if transfer_context is not None and not isinstance(
         transfer_context, DeviceTransferContext
     ):
@@ -329,10 +326,10 @@ class ResidencyEngine:
         self._working_set_state = WorkingSetState.RELEASED
         self._active_device: torch.device | None = None
         self._session_device: torch.device | None = None
+        self._session_budget_bytes: int | _UseConfigBudget | None = _USE_CONFIG_BUDGET
 
         self._resident_plan: GroupLoadPlan | None = None
         self._resident_lease: CudaTargetLease | None = None
-        self._resident_reservation: VramReservation | None = None
         self._resident_transfer = _pin_manager.TransferLease()
         self._resident_use_hook: torch.utils.hooks.RemovableHandle | None = None
 
@@ -346,7 +343,6 @@ class ResidencyEngine:
         self._transfer_context: DeviceTransferContext | None = None
         self._owns_transfer_context = False
         self._transfer_context_borrowed = False
-        self._budget_handle: BudgetTenantHandle | None = None
         self._no_record_trace_depth = 0
         self._unit_hooks: list[torch.utils.hooks.RemovableHandle] = []
         self._cpu_materialized = False
@@ -381,7 +377,11 @@ class ResidencyEngine:
 
     @property
     def vram_budget_bytes(self) -> int | None:
-        return self._pool.budget_bytes if self._pool is not None else self._default_budget_bytes
+        if self._active_device is not None and self._pool is not None:
+            return self._pool.budget_bytes
+        if not isinstance(self._session_budget_bytes, _UseConfigBudget):
+            return self._session_budget_bytes
+        return self._default_budget_bytes
 
     @property
     def pool(self) -> ElasticVramPool | None:
@@ -404,10 +404,8 @@ class ResidencyEngine:
             or self._block_compile.installed
             or self._cpu_materialized
             or self._resident_lease is not None
-            or self._resident_reservation is not None
             or (self._pool is not None and self._pool.live_slot_count > 0)
             or self._pin_lease is not None
-            or self._budget_handle is not None
             or (
                 self._owns_transfer_context
                 and self._transfer_context is not None
@@ -417,6 +415,63 @@ class ResidencyEngine:
             or self._resident_transfer.open
             or self._units_transfer.open
         )
+
+    def _is_active_unit_in_forward(self) -> bool:
+        """Verify whether ``self._active`` is still on a live call stack.
+
+        ``always_call=True`` forward hooks run for ``Exception`` but not for
+        ``BaseException`` (such as ``KeyboardInterrupt``). Inspecting the
+        recorded thread's stack here (cold path only) lets ``set_vram_budget``
+        distinguish a genuinely running forward from an interrupted one.
+        """
+        active = self._active
+        if active is None or not active.in_forward:
+            return False
+        target_module = self._units[active.unit_idx].module
+        frame = sys._current_frames().get(active.forward_thread_id)
+        try:
+            while frame is not None:
+                if (
+                    frame.f_code.co_name in ("_call_impl", "_wrapped_call_impl", "_slow_forward")
+                    and frame.f_locals.get("self") is target_module
+                ):
+                    return True
+                frame = frame.f_back
+        finally:
+            frame = None
+        active.in_forward = False
+        return False
+
+    def set_vram_budget(self, vram_budget_bytes: int | None) -> None:
+        """Dynamically adjust the offloaded-unit VRAM budget for the active session.
+
+        Drains any pending lookahead copy, returns any idle parked unit back to
+        the pool (without detaching a unit actively inside ``forward()``), and
+        immediately evicts furthest-future-use idle slots down to the new budget.
+        """
+        validated = validate_vram_budget(vram_budget_bytes)
+        if self._active_device is None:
+            raise RuntimeError("ResidencyEngine.set_vram_budget() requires an active session.")
+        pool = self._pool
+        prefetch_error: BaseException | None = None
+        if pool is not None:
+            prefetch_error = self._drain_lookahead()
+            try:
+                if (
+                    self._active is not None
+                    and not self._is_active_unit_in_forward()
+                    and validated is not None
+                    and (validated == 0 or pool.used_bytes > validated)
+                ):
+                    self._release_active_unit()
+                pool.set_budget_bytes(validated, distance_fn=self._distance_fn())
+            except Exception as exc:
+                if prefetch_error is not None and not isinstance(prefetch_error, Exception):
+                    raise prefetch_error from exc
+                raise
+        self._session_budget_bytes = validated
+        if prefetch_error is not None:
+            raise prefetch_error
 
     @property
     def is_recording_trace(self) -> bool:
@@ -442,11 +497,6 @@ class ResidencyEngine:
         if self._pin_lease is not None:
             self._pin_lease.close()
             self._pin_lease = None
-
-    def _unregister_budget_handle(self) -> None:
-        if self._budget_handle is not None:
-            self._budget_handle.unregister()
-            self._budget_handle = None
 
     def _remove_resident_use_hook(self) -> None:
         hook = self._resident_use_hook
@@ -538,16 +588,9 @@ class ResidencyEngine:
         active_device: torch.device,
         resident_plan: GroupLoadPlan | None,
         stream: torch.cuda.Stream,
-        *,
-        vram_budget: VramBudget | None = None,
     ) -> None:
         if resident_plan is None or self._resident is None or not resident_plan.has_loads:
             return
-        if vram_budget is not None:
-            self._resident_reservation = vram_budget.reserve(
-                resident_plan.gpu_bytes,
-                name="residency_engine.resident",
-            )
         self._resident_transfer.start(
             _pin_manager.host_pin_manager,
             resident_plan.storage_tensors(),
@@ -559,10 +602,6 @@ class ResidencyEngine:
             allocation_stream=stream,
         )
         self._resident_lease = lease
-        if self._resident_reservation is not None:
-            actual_bytes = lease.target.nbytes
-            if actual_bytes != self._resident_reservation.nbytes:
-                self._resident_reservation.resize(actual_bytes)
         lease.stage(resident_plan, stream, non_blocking=True)
         stream.synchronize()
         self._resident_transfer.close()
@@ -577,7 +616,6 @@ class ResidencyEngine:
         stream: torch.cuda.Stream,
         *,
         vram_budget_bytes: int | None,
-        vram_budget: VramBudget | None,
     ) -> None:
         if not self._units:
             return
@@ -587,28 +625,11 @@ class ResidencyEngine:
             active_device,
             vram_budget_bytes=vram_budget_bytes,
         )
-        if vram_budget is not None:
-            handle = vram_budget.register_tenant(
-                "residency_engine",
-                priority=10,
-                evict_cb=lambda needed: pool.evict_idle_bytes(
-                    needed,
-                    distance_fn=predictor.distance,
-                ),
-                usage_fn=lambda: pool.used_bytes,
-                yield_to_peers=True,
-            )
-            self._budget_handle = handle
-            pool.set_budget_callbacks(
-                budget_fn=handle.ceiling_bytes,
-                claim_bytes_fn=handle.try_claim,
-            )
         self._pool = pool
 
         total_unit_bytes = sum(plan.gpu_bytes for plan in unit_plans)
         all_resident = (
-            vram_budget is None
-            and vram_budget_bytes is not None
+            vram_budget_bytes is not None
             and total_unit_bytes <= vram_budget_bytes
         )
         if all_resident:
@@ -714,7 +735,6 @@ class ResidencyEngine:
         resident_overrides: Mapping[str, ParameterOverride] | None = None,
         unit_overrides: Sequence[Mapping[str, ParameterOverride] | None] | None = None,
         vram_budget_bytes: int | _UseConfigBudget | None = _USE_CONFIG_BUDGET,
-        vram_budget: VramBudget | None = None,
         transfer_context: DeviceTransferContext | None = None,
     ) -> None:
         """Activate residency on ``device`` (CPU or CUDA)."""
@@ -731,7 +751,6 @@ class ResidencyEngine:
             device,
             vram_budget_bytes=vram_budget_bytes,
             default_budget_bytes=self._default_budget_bytes,
-            vram_budget=vram_budget,
             transfer_context=transfer_context,
         )
 
@@ -749,6 +768,7 @@ class ResidencyEngine:
                 resident_overrides,
                 per_unit_overrides,
             )
+            self._session_budget_bytes = session_budget
             return
 
         resident_plan = (
@@ -763,6 +783,7 @@ class ResidencyEngine:
 
         self._active_device = active_device
         self._session_device = active_device
+        self._session_budget_bytes = session_budget
         self._resident_plan = resident_plan
         self._unit_plans = unit_plans
         self._working_set_state = WorkingSetState.CHANGING
@@ -778,14 +799,12 @@ class ResidencyEngine:
                 active_device,
                 resident_plan,
                 stream,
-                vram_budget=vram_budget,
             )
             self._activate_units_cuda(
                 active_device,
                 unit_plans,
                 stream,
                 vram_budget_bytes=session_budget,
-                vram_budget=vram_budget,
             )
         except BaseException:
             self.deactivate()
@@ -838,6 +857,8 @@ class ResidencyEngine:
         current_stream = torch.cuda.current_stream(device)
         if self._no_record_trace_depth == 0:
             self._predictor.record(idx)
+        active.in_forward = True
+        active.forward_thread_id = threading.get_ident()
         active.slot.lease.record_stream(current_stream)
         if self._lookahead is None and self._pool.budget_bytes != 0:
             next_idx = self._predictor.next_after(idx)
@@ -913,7 +934,13 @@ class ResidencyEngine:
                     )
                     raise
 
-        active = _ActiveUnit(unit_idx=idx, slot=slot, installed=False)
+        active = _ActiveUnit(
+            unit_idx=idx,
+            slot=slot,
+            installed=False,
+            in_forward=True,
+            forward_thread_id=threading.get_ident(),
+        )
         self._active = active
         target = slot.lease.acquire(current_stream)
         self._unit_plans[idx].install_target(target)
@@ -969,6 +996,7 @@ class ResidencyEngine:
         active = self._active
         if active is None or active.unit_idx != idx:
             return
+        active.in_forward = False
         pool = self._pool
         if pool is not None:
             budget = pool.budget_bytes
@@ -1003,10 +1031,7 @@ class ResidencyEngine:
             pool = self._pool
             _capture(pool.close_all if self._active is None else pool.close_idle)
             if pool.live_slot_count == 0:
-                self._unregister_budget_handle()
                 self._pool = None
-        else:
-            self._unregister_budget_handle()
         if (
             self._lookahead is None
             and self._active is None
@@ -1062,9 +1087,6 @@ class ResidencyEngine:
             _capture(_close_resident)
         else:
             self._resident_plan = None
-        if self._resident_lease is None and self._resident_reservation is not None:
-            self._resident_reservation.release()
-            self._resident_reservation = None
         return cleanup_error
 
     def release(self) -> None:
@@ -1087,9 +1109,7 @@ class ResidencyEngine:
             and self._active is None
             and self._pool is None
             and self._pin_lease is None
-            and self._budget_handle is None
             and self._resident_lease is None
-            and self._resident_reservation is None
             and not self._units_transfer.open
             and not self._resident_transfer.open
         )
@@ -1124,6 +1144,7 @@ class ResidencyEngine:
                     first_error = exc
         finally:
             self._active_device = None
+            self._session_budget_bytes = _USE_CONFIG_BUDGET
         if first_error is not None:
             raise first_error
 

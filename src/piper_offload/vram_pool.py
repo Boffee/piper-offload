@@ -5,17 +5,12 @@ from __future__ import annotations
 import threading
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Protocol
 
 import torch
 
 from ._bound_group import GroupLoadPlan, GroupSignature
 from .offload_config import validate_vram_budget
 from .target_lease import CudaTargetLease
-
-
-class _CapacityClaim(Protocol):
-    def release(self) -> None: ...
 
 
 @dataclass(slots=True)
@@ -46,61 +41,37 @@ class ElasticVramPool:
         device: torch.device,
         *,
         vram_budget_bytes: int | None,
-        budget_fn: Callable[[], int | None] | None = None,
-        claim_bytes_fn: Callable[[int], _CapacityClaim | None] | None = None,
     ) -> None:
         self._device = device
         self._budget_bytes = validate_vram_budget(vram_budget_bytes)
-        self._budget_fn = budget_fn
-        self._claim_bytes_fn = claim_bytes_fn
         self._lock = threading.Lock()
         self._slots: list[VramSlot] = []
         self._seq = 0
 
-    def set_budget_callbacks(
-        self,
-        *,
-        budget_fn: Callable[[], int | None] | None,
-        claim_bytes_fn: Callable[[int], _CapacityClaim | None] | None,
-    ) -> None:
-        """Bind dynamic budget ceiling/claim callbacks prior to pool use."""
-        with self._lock:
-            self._budget_fn = budget_fn
-            self._claim_bytes_fn = claim_bytes_fn
-
-    def _dynamic_budget_bytes(self) -> int | None:
-        dynamic = None if self._budget_fn is None else self._budget_fn()
-        if dynamic is not None:
-            dynamic = validate_vram_budget(dynamic)
-        return dynamic
-
-    def _combine_budget(self, dynamic: int | None) -> int | None:
-        if self._budget_bytes is None:
-            return dynamic
-        if dynamic is None:
-            return self._budget_bytes
-        return min(self._budget_bytes, dynamic)
-
     @property
     def budget_bytes(self) -> int | None:
-        return self._combine_budget(self._dynamic_budget_bytes())
+        with self._lock:
+            return self._budget_bytes
 
     @property
     def used_bytes(self) -> int:
-        # Read without ``self._lock`` so VramBudget usage queries never invert lock order.
-        return sum(slot.nbytes for slot in tuple(self._slots))
+        with self._lock:
+            return self._used_bytes_locked()
 
     def _used_bytes_locked(self) -> int:
         return sum(slot.nbytes for slot in self._slots)
 
-    def _checked_out_bytes_locked(self) -> int:
-        return sum(slot.nbytes for slot in self._slots if slot.checked_out)
-
-    def _checkout_slot_locked(self, slot: VramSlot) -> VramSlot:
-        slot.staged_unit_idx = None
-        slot.checked_out = True
-        slot.last_used_seq = self._next_seq()
-        return slot
+    def set_budget_bytes(
+        self,
+        vram_budget_bytes: int | None,
+        *,
+        distance_fn: Callable[[int], float],
+    ) -> None:
+        """Update the budget and immediately evict excess idle slots."""
+        validated = validate_vram_budget(vram_budget_bytes)
+        with self._lock:
+            self._budget_bytes = validated
+            self._trim_to_budget_locked(distance_fn, budget=validated)
 
     @property
     def live_slot_count(self) -> int:
@@ -194,35 +165,6 @@ class ElasticVramPool:
         if first_error is not None:
             raise first_error
 
-    def evict_idle_bytes(
-        self,
-        needed_bytes: int,
-        *,
-        distance_fn: Callable[[int], float],
-    ) -> int:
-        """Close idle cached slots via ``_pick_victim`` until ``needed_bytes`` is freed."""
-        if (
-            isinstance(needed_bytes, bool)
-            or not isinstance(needed_bytes, int)
-            or needed_bytes < 0
-        ):
-            raise ValueError(
-                f"needed_bytes must be a non-negative integer; got {needed_bytes!r}."
-            )
-        if needed_bytes == 0:
-            return 0
-        freed = 0
-        with self._lock:
-            while freed < needed_bytes:
-                idle = self._idle_slots()
-                if not idle:
-                    break
-                victim = self._pick_victim(idle, distance_fn)
-                victim_bytes = victim.nbytes
-                self._close_slot(victim)
-                freed += victim_bytes
-        return freed
-
     def close_idle(self) -> None:
         """Close all idle cached slots immediately; retry-safe on close errors."""
         with self._lock:
@@ -258,12 +200,11 @@ class ElasticVramPool:
         *,
         distance_fn: Callable[[int], float],
         is_lookahead: bool,
-        budget: int | None,
     ) -> VramSlot | None:
         matching_idle = [s for s in self._idle_slots() if s.signature == sig]
         if matching_idle:
             slot = self._pick_victim(matching_idle, distance_fn)
-            self._trim_to_budget_locked(distance_fn, budget=budget, exclude=slot)
+            self._trim_to_budget_locked(distance_fn, budget=None, exclude=slot)
             slot.staged_unit_idx = None
             slot.checked_out = True
             slot.last_used_seq = self._next_seq()
@@ -347,251 +288,6 @@ class ElasticVramPool:
                 return slot
         return None
 
-    def _reclaim_for_budget_locked(
-        self,
-        sig: GroupSignature,
-        *,
-        needed_bytes: int,
-        target_budget: int,
-        ceiling: int | None,
-        distance_fn: Callable[[int], float],
-    ) -> VramSlot | None:
-        while self._used_bytes_locked() + needed_bytes > target_budget:
-            idle = self._idle_slots()
-            if not idle:
-                break
-            victim = self._pick_victim(idle, distance_fn)
-            if (
-                victim.signature == sig
-                and self._used_bytes_locked() <= target_budget
-                and (ceiling is None or self._used_bytes_locked() <= ceiling)
-            ):
-                return self._checkout_slot_locked(victim)
-            self._close_slot(victim)
-        return None
-
-    def _try_streaming_reuse_locked(
-        self,
-        sig: GroupSignature,
-        *,
-        distance_fn: Callable[[int], float],
-        is_lookahead: bool,
-    ) -> tuple[VramSlot | None, bool, bool]:
-        matching_idle = [s for s in self._idle_slots() if s.signature == sig]
-        if matching_idle:
-            slot = self._pick_victim(matching_idle, distance_fn)
-            self._trim_to_budget_locked(distance_fn, budget=None, exclude=slot)
-            return self._checkout_slot_locked(slot), False, True
-        while len(self._slots) >= 2:
-            idle = self._idle_slots()
-            if not idle:
-                if is_lookahead:
-                    return None, False, True
-                raise RuntimeError(
-                    "Streaming VRAM pool ceiling (2 slots) reached with no idle slot."
-                )
-            self._close_slot(self._pick_victim(idle, distance_fn))
-        return None, False, False
-
-    def _try_budgeted_reuse_locked(
-        self,
-        sig: GroupSignature,
-        *,
-        distance_fn: Callable[[int], float],
-        is_lookahead: bool,
-        needed_bytes: int,
-        budget: int,
-    ) -> tuple[VramSlot | None, bool, bool]:
-        self._trim_to_budget_locked(distance_fn, budget=budget)
-        unstaged = [
-            s
-            for s in self._idle_slots()
-            if s.signature == sig and (s.staged_unit_idx is None or not s.lease.is_staged)
-        ]
-        if unstaged and self._used_bytes_locked() <= budget:
-            return self._checkout_slot_locked(unstaged[0]), False, True
-        if self._budget_bytes is not None:
-            if (
-                is_lookahead
-                and self._checked_out_bytes_locked() + needed_bytes > self._budget_bytes
-            ):
-                return None, False, True
-            reused = self._reclaim_for_budget_locked(
-                sig,
-                needed_bytes=needed_bytes,
-                target_budget=self._budget_bytes,
-                ceiling=budget,
-                distance_fn=distance_fn,
-            )
-            if reused is not None:
-                return reused, False, True
-            if is_lookahead and self._used_bytes_locked() + needed_bytes > self._budget_bytes:
-                return None, False, True
-        return None, False, False
-
-    def _try_local_reuse_locked(
-        self,
-        unit_idx: int,
-        sig: GroupSignature,
-        *,
-        distance_fn: Callable[[int], float],
-        is_lookahead: bool,
-        needed_bytes: int,
-        budget: int | None,
-    ) -> tuple[VramSlot | None, bool, bool]:
-        hit = self._find_cached_hit_locked(unit_idx, distance_fn, budget=budget)
-        if hit is not None:
-            return hit, True, True
-        if budget is None:
-            return self._try_streaming_reuse_locked(
-                sig,
-                distance_fn=distance_fn,
-                is_lookahead=is_lookahead,
-            )
-        return self._try_budgeted_reuse_locked(
-            sig,
-            distance_fn=distance_fn,
-            is_lookahead=is_lookahead,
-            needed_bytes=needed_bytes,
-            budget=budget,
-        )
-
-    def _allocate_under_claim_locked(
-        self,
-        unit_idx: int,
-        sig: GroupSignature,
-        plan: GroupLoadPlan,
-        stream: torch.cuda.Stream,
-        *,
-        distance_fn: Callable[[int], float],
-        is_lookahead: bool,
-        needed_bytes: int,
-        was_streaming: bool,
-    ) -> tuple[VramSlot | None, bool]:
-        hit = self._find_cached_hit_locked(unit_idx, distance_fn, budget=self._budget_bytes)
-        if hit is not None:
-            return hit, True
-        if self._budget_bytes is not None:
-            self._trim_to_budget_locked(distance_fn, budget=self._budget_bytes)
-            if is_lookahead and self._checked_out_bytes_locked() + needed_bytes > self._budget_bytes:
-                return None, False
-            reused = self._reclaim_for_budget_locked(
-                sig,
-                needed_bytes=needed_bytes,
-                target_budget=self._budget_bytes,
-                ceiling=self._budget_bytes,
-                distance_fn=distance_fn,
-            )
-            if reused is not None:
-                return reused, False
-            if is_lookahead and self._used_bytes_locked() + needed_bytes > self._budget_bytes:
-                return None, False
-        elif was_streaming:
-            while len(self._slots) >= 2:
-                idle = self._idle_slots()
-                if not idle:
-                    if is_lookahead:
-                        return None, False
-                    break
-                self._close_slot(self._pick_victim(idle, distance_fn))
-        return self._allocate_slot(plan, sig, stream), False
-
-    def _reclaim_own_slots_on_denial_locked(
-        self,
-        unit_idx: int,
-        sig: GroupSignature,
-        *,
-        distance_fn: Callable[[int], float],
-        is_lookahead: bool,
-        needed_bytes: int,
-        eff_budget: int | None,
-    ) -> tuple[VramSlot | None, bool, int, bool]:
-        before_used = self._used_bytes_locked()
-        hit = self._find_cached_hit_locked(unit_idx, distance_fn, budget=eff_budget)
-        if hit is not None:
-            return hit, True, 0, False
-        if eff_budget is not None:
-            self._trim_to_budget_locked(distance_fn, budget=eff_budget)
-            if is_lookahead and self._checked_out_bytes_locked() + needed_bytes > eff_budget:
-                return None, False, 0, True
-        while before_used - self._used_bytes_locked() < needed_bytes:
-            idle = self._idle_slots()
-            if not idle:
-                break
-            victim = self._pick_victim(idle, distance_fn)
-            if victim.signature == sig and (
-                eff_budget is None or self._used_bytes_locked() <= eff_budget
-            ):
-                return self._checkout_slot_locked(victim), False, 0, False
-            self._close_slot(victim)
-        return None, False, max(0, before_used - self._used_bytes_locked()), False
-
-    def _checkout_with_claim(
-        self,
-        unit_idx: int,
-        sig: GroupSignature,
-        plan: GroupLoadPlan,
-        stream: torch.cuda.Stream,
-        *,
-        distance_fn: Callable[[int], float],
-        is_lookahead: bool,
-        needed_bytes: int,
-        claim_fn: Callable[[int], _CapacityClaim | None],
-    ) -> tuple[VramSlot | None, bool]:
-        budget = self.budget_bytes
-        with self._lock:
-            slot, hit, handled = self._try_local_reuse_locked(
-                unit_idx,
-                sig,
-                distance_fn=distance_fn,
-                is_lookahead=is_lookahead,
-                needed_bytes=needed_bytes,
-                budget=budget,
-            )
-        if handled:
-            return slot, hit
-
-        was_streaming = budget is None
-        while True:
-            claim = claim_fn(needed_bytes)
-            if claim is not None:
-                try:
-                    with self._lock:
-                        return self._allocate_under_claim_locked(
-                            unit_idx,
-                            sig,
-                            plan,
-                            stream,
-                            distance_fn=distance_fn,
-                            is_lookahead=is_lookahead,
-                            needed_bytes=needed_bytes,
-                            was_streaming=was_streaming,
-                        )
-                finally:
-                    claim.release()
-
-            eff_budget = self.budget_bytes
-            with self._lock:
-                slot, hit, freed_own, exhausted = self._reclaim_own_slots_on_denial_locked(
-                    unit_idx,
-                    sig,
-                    distance_fn=distance_fn,
-                    is_lookahead=is_lookahead,
-                    needed_bytes=needed_bytes,
-                    eff_budget=eff_budget,
-                )
-            if slot is not None:
-                return slot, hit
-            if exhausted:
-                return None, False
-            if freed_own <= 0:
-                break
-
-        if is_lookahead:
-            return None, False
-        with self._lock:
-            return self._allocate_slot(plan, sig, stream), False
-
     def checkout(
         self,
         unit_idx: int,
@@ -609,21 +305,8 @@ class ElasticVramPool:
         """
         sig = plan.signature
         needed_bytes = plan.gpu_bytes
-        claim_fn = self._claim_bytes_fn
-        if claim_fn is not None:
-            return self._checkout_with_claim(
-                unit_idx,
-                sig,
-                plan,
-                stream,
-                distance_fn=distance_fn,
-                is_lookahead=is_lookahead,
-                needed_bytes=needed_bytes,
-                claim_fn=claim_fn,
-            )
-
-        budget = self.budget_bytes
         with self._lock:
+            budget = self._budget_bytes
             hit = self._find_cached_hit_locked(unit_idx, distance_fn, budget=budget)
             if hit is not None:
                 return hit, True
@@ -635,7 +318,6 @@ class ElasticVramPool:
                         stream,
                         distance_fn=distance_fn,
                         is_lookahead=is_lookahead,
-                        budget=budget,
                     ),
                     False,
                 )
@@ -659,16 +341,14 @@ class ElasticVramPool:
         staged_unit_idx: int | None,
         distance_fn: Callable[[int], float],
     ) -> None:
-        """Return a checked-out slot to idle and trim to budget/ceiling."""
+        """Return a checked-out slot to idle and trim to budget."""
         with self._lock:
             if slot not in self._slots:
                 raise RuntimeError("Returned VramSlot does not belong to this ElasticVramPool.")
             slot.checked_out = False
             slot.staged_unit_idx = staged_unit_idx if slot.lease.is_staged else None
             slot.last_used_seq = self._next_seq()
-        budget = self.budget_bytes
-        with self._lock:
-            self._trim_to_budget_locked(distance_fn, budget=budget)
+            self._trim_to_budget_locked(distance_fn, budget=self._budget_bytes)
 
     def admit_preloaded_slot(
         self,

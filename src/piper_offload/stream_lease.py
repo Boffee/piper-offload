@@ -188,8 +188,13 @@ class StreamLease:
         self._stream_readers.clear()
         self._acquired_count = 0
 
-    def synchronize_and_reset(self) -> None:
-        """Synchronize every pending ready, consumer, and allocation stream."""
+    def synchronize_and_reset(self, *, preserve_staged: bool = False) -> None:
+        """Synchronize every pending ready, consumer, and allocation stream.
+
+        When ``preserve_staged=True``, keeps ``is_staged`` intact after all
+        streams are host-synchronized (used by quiescent resize rollbacks so
+        already-populated storage remains acquirable).
+        """
         if self._writing:
             raise RuntimeError(
                 "StreamLease cannot be synchronized or reset while a write is active"
@@ -208,7 +213,8 @@ class StreamLease:
         self._acquired_count = 0
         self._exclusive = False
         self._stream_readers.clear()
-        self._staged = False
+        if not preserve_staged:
+            self._staged = False
         self._writing = False
         self._waited_streams.clear()
 

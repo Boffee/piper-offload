@@ -25,7 +25,6 @@ from piper_offload import (
     ModelOffloader,
     ModelRuntimeFailedError,
     OffloadConfig,
-    VramBudget,
 )
 from piper_offload._bound_group import BoundGroup, GroupLoadPlan
 from piper_offload.block_compile import _BlockCompileState
@@ -69,7 +68,6 @@ class _Config:
     offload_paths: tuple[str, ...]
     vram_budget_bytes: int | None = None
     compiled: bool = False
-    use_vram_budget: bool = False
     use_transfer_context: bool = False
 
     def offloader(self, model: nn.Module) -> ModelOffloader:
@@ -93,7 +91,6 @@ _CONFIGS = (
     pytest.param(_Config(("blocks",), 0), id="zero-budget"),
     pytest.param(_Config(("blocks",), 2 * _UNIT_BYTES), id="partial-cache"),
     pytest.param(_Config(("blocks",), 1024 * 1024 * 1024), id="all-resident"),
-    pytest.param(_Config(("blocks",), None, use_vram_budget=True), id="shared-budget"),
     pytest.param(_Config(("blocks",), None, use_transfer_context=True), id="shared-transfer-context"),
     pytest.param(_Config(("embed", "blocks"), None, compiled=True), id="mixed-compiled"),
 )
@@ -168,7 +165,6 @@ def test_failed_release_step_is_reported(
     model = _Model()
     offloader = config.offloader(model)
     x = torch.randn(2, _WIDTH, device="cuda")
-    budget = VramBudget(4 * _UNIT_BYTES) if config.use_vram_budget else None
     transfer_ctx = (
         DeviceTransferContext("cuda") if config.use_transfer_context else None
     )
@@ -176,7 +172,6 @@ def test_failed_release_step_is_reported(
     try:
         offloader.activate(
             "cuda",
-            vram_budget=budget,
             transfer_context=transfer_ctx,
         )
         with torch.inference_mode():
@@ -202,7 +197,6 @@ def test_failed_release_step_is_reported(
             activated_model(
                 offloader,
                 "cuda",
-                vram_budget=budget,
                 transfer_context=transfer_ctx,
             ),
             torch.inference_mode(),
@@ -210,8 +204,6 @@ def test_failed_release_step_is_reported(
             actual = model(x).cpu()
         assert not offloader.failed
         assert _on_device(model) == []
-        if budget is not None:
-            assert budget.used_bytes == 0
         if transfer_ctx is not None:
             assert transfer_ctx.borrower_count == 0
         torch.testing.assert_close(actual, expected, rtol=0, atol=0)
@@ -539,7 +531,7 @@ def test_unit_release_failure_still_releases_resident_weights(
 
 
 @CUDA
-def test_vram_budget_and_borrowed_context_retained_until_release_retry_succeeds(
+def test_borrowed_context_retained_until_release_retry_succeeds(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from piper_offload.vram_pool import ElasticVramPool
@@ -547,13 +539,11 @@ def test_vram_budget_and_borrowed_context_retained_until_release_retry_succeeds(
     torch.manual_seed(0)
     model = _Model()
     offloader = _Config(("blocks",), None).offloader(model)
-    engine = residency_engine(offloader)
-    budget = VramBudget(4 * _UNIT_BYTES)
     ctx = DeviceTransferContext("cuda")
     x = torch.randn(2, _WIDTH, device="cuda")
 
     try:
-        offloader.activate("cuda", vram_budget=budget, transfer_context=ctx)
+        offloader.activate("cuda", transfer_context=ctx)
         with torch.inference_mode():
             expected = model(x).cpu()
 
@@ -573,16 +563,14 @@ def test_vram_budget_and_borrowed_context_retained_until_release_retry_succeeds(
                 offloader.deactivate()
 
         assert offloader.failed
-        assert engine._budget_handle is not None
         assert ctx.borrower_count == 1
         with pytest.raises(RuntimeError, match="active borrowers"):
             ctx.close()
 
         offloader.deactivate()
         assert not offloader.failed
-        assert budget.used_bytes == 0
         assert ctx.borrower_count == 0
-        with activated_model(offloader, "cuda", vram_budget=budget, transfer_context=ctx):
+        with activated_model(offloader, "cuda", transfer_context=ctx):
             with torch.inference_mode():
                 torch.testing.assert_close(model(x).cpu(), expected, rtol=0, atol=0)
     finally:
@@ -592,7 +580,7 @@ def test_vram_budget_and_borrowed_context_retained_until_release_retry_succeeds(
 
 
 @CUDA
-def test_resident_reservation_and_borrowed_context_retained_until_retry(
+def test_resident_close_failure_retries_and_releases_borrowed_context(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from piper_offload.target_lease import CudaTargetLease
@@ -601,12 +589,11 @@ def test_resident_reservation_and_borrowed_context_retained_until_retry(
     model = _Model()
     offloader = _Config(("blocks",), None).offloader(model)
     engine = residency_engine(offloader)
-    budget = VramBudget(4 * _UNIT_BYTES)
     ctx = DeviceTransferContext("cuda")
     x = torch.randn(2, _WIDTH, device="cuda")
 
     try:
-        offloader.activate("cuda", vram_budget=budget, transfer_context=ctx)
+        offloader.activate("cuda", transfer_context=ctx)
         with torch.inference_mode():
             expected = model(x).cpu()
 
@@ -626,58 +613,17 @@ def test_resident_reservation_and_borrowed_context_retained_until_retry(
                 offloader.deactivate()
 
         assert offloader.failed
-        assert engine._resident_reservation is not None
-        assert budget.reserved_bytes == 2 * _UNIT_BYTES
+        assert engine._resident_lease is not None
         assert ctx.borrower_count == 0
 
         offloader.deactivate()
         assert not offloader.failed
-        assert budget.used_bytes == 0
         assert ctx.borrower_count == 0
         assert _on_device(model) == []
-        with activated_model(offloader, "cuda", vram_budget=budget, transfer_context=ctx):
+        with activated_model(offloader, "cuda", transfer_context=ctx):
             with torch.inference_mode():
                 torch.testing.assert_close(model(x).cpu(), expected, rtol=0, atol=0)
     finally:
         if offloader.failed or offloader.active_device is not None:
             offloader.deactivate()
         ctx.close()
-
-
-@CUDA
-def test_return_slot_budget_query_interrupt_does_not_wedge_slot(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    torch.manual_seed(0)
-    model = _Model()
-    offloader = _Config(("blocks",), None).offloader(model)
-    engine = residency_engine(offloader)
-    budget = VramBudget(4 * _UNIT_BYTES)
-    x = torch.randn(2, _WIDTH, device="cuda")
-
-    with activated_model(offloader, "cuda", vram_budget=budget), torch.inference_mode():
-        expected = model(x).cpu()
-        assert engine._active is not None
-        assert engine.pool is not None
-        released_slot = engine._active.slot
-
-        original_ceiling_for = VramBudget.ceiling_for
-        raised_once = False
-
-        def flaky_ceiling(self_budget: VramBudget, tenant: object) -> int | None:
-            nonlocal raised_once
-            if not raised_once:
-                raised_once = True
-                raise Interrupt("injected ceiling interrupt")
-            return original_ceiling_for(self_budget, tenant)  # type: ignore[arg-type]
-
-        with monkeypatch.context() as patch:
-            patch.setattr(VramBudget, "ceiling_for", flaky_ceiling)
-            with pytest.raises(Interrupt, match="injected ceiling interrupt"):
-                engine._release_active_unit()
-
-        assert engine._active is None
-        assert not released_slot.checked_out
-        actual = model(x).cpu()
-        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
-    assert budget.used_bytes == 0
