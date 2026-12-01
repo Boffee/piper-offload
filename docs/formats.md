@@ -8,36 +8,36 @@ and optional `meta` weights, [streaming](streaming.md) for execution modes, and 
 
 ## Choose a supported representation
 
-The table lists the extras required to execute each representation. Reading a
-GGUF checkpoint with `LazyStateDict` requires only the base install.
-`piper-kernels>=0.9.0rc2,<0.10` is a core dependency, so all
+`piper-kernels[triton]>=0.9.0rc2,<0.10` is a core dependency, so all
 `piper_kernels.weights.QuantizedWeight` weight classes (`PiperNVFP4Tensor`,
-`ConvRotInt8Tensor`, `ConvRotNVFP4Tensor`, `ConvRotTrellisTensor`, and future
-subclasses) are supported out of the box without optional extras. Install
-`piper-offload[all]` for every optional integration. The supported dependency
-ranges are maintained in [pyproject.toml](../pyproject.toml). Native execution still requires the
-format's compatible hardware and PyTorch stack.
+`ConvRotInt8Tensor`, `ConvRotNVFP4Tensor`, `ConvRotTrellisTensor`, `GgufTensor`,
+and future subclasses) are supported out of the box without optional extras.
+The supported dependency ranges are maintained in [pyproject.toml](../pyproject.toml).
+Native execution still requires the format's compatible hardware and PyTorch stack.
 
-On Linux, PyTorch supplies its matching CUDA or ROCm Triton; the composable
-`triton` extra adds `triton-windows` on 64-bit Windows. Piper Kernels owns
-execution, transcoding, and merge kernels for its `QuantizedWeight` classes;
-GGUF and trellis transcoding to ConvRot INT8 require Triton (with no fallback),
-whereas direct `ConvRotTrellisTensor` execution works without Triton via Piper
-Kernels' portable reference and uses Triton for fast GPU execution (install
-`piper-offload[triton]` on Windows). Windows GPU execution
-requires Windows 10 or 11, a supported NVIDIA GPU and current driver, and the
-Visual C++ Redistributable for Visual Studio 2015–2022. A separate CUDA toolkit
-or Visual Studio installation is not required for eager GPU execution.
+On Linux, install the CUDA or ROCm PyTorch build, which supplies its matching
+`triton` or `triton-rocm` package. On 64-bit Windows, `piper-kernels[triton]`
+installs the matching `triton-windows` package alongside PyTorch 2.15. Piper
+Kernels owns execution, transcoding, and merge kernels for its `QuantizedWeight`
+classes; GGUF and trellis transcoding to ConvRot INT8 require Triton (with no
+fallback), whereas direct `ConvRotTrellisTensor` execution uses Triton for fast
+GPU execution and falls back to Piper Kernels' portable reference otherwise.
+Windows GPU execution requires Windows 10 or 11, a supported GPU with a current
+driver, and the Visual C++ Redistributable for Visual Studio 2015–2022. For
+NVIDIA, `triton-windows` bundles the CUDA toolchain and TinyCC, so no separate
+CUDA toolkit or Visual Studio installation is required for eager GPU execution;
+for AMD, use TheRock's Windows ROCm PyTorch build and its matching GPU device
+packages.
 
-| Weight representation | Extra | LoRA merge | Dense / mixed merge |
-|---|---|---|---|
-| Plain floating point, excluding plain float8 | None | Native | Native |
-| Piper NVFP4 | None | Yes, 2-D contiguous matrices | Yes, 2-D contiguous matrices |
-| Piper ConvRot INT8 | None | Yes, 2-D matrices only | Yes, 2-D matrices only |
-| Piper ConvRot NVFP4 | None | Yes, 2-D layout restrictions | Yes, 2-D layout restrictions |
-| Piper ConvRot Trellis (`ConvRotTrellisTensor`) | None (`triton` for fast GPU) | No (direct) / Activation only (`active_type=ConvRotInt8Tensor`) | No (direct) / Activation only (`active_type=ConvRotInt8Tensor`) |
-| Packed GGUF (`GgufTensor` → `ConvRotInt8Tensor`) | `gguf` | Activation only | Activation only |
-| Other Piper `QuantizedWeight` subclasses | None | Declared by `QuantizedWeight.capabilities` | Declared by `QuantizedWeight.capabilities` |
+| Weight representation | LoRA merge | Dense / mixed merge |
+|---|---|---|
+| Plain floating point, excluding plain float8 | Native | Native |
+| Piper NVFP4 | Yes, 2-D contiguous matrices | Yes, 2-D contiguous matrices |
+| Piper ConvRot INT8 | Yes, 2-D matrices only | Yes, 2-D matrices only |
+| Piper ConvRot NVFP4 | Yes, 2-D layout restrictions | Yes, 2-D layout restrictions |
+| Piper ConvRot Trellis (`ConvRotTrellisTensor`) | No (direct) / Activation only (`active_type=ConvRotInt8Tensor`) | No (direct) / Activation only (`active_type=ConvRotInt8Tensor`) |
+| Packed GGUF (`GgufTensor` → `ConvRotInt8Tensor`) | Activation only | Activation only |
+| Other Piper `QuantizedWeight` subclasses | Declared by `QuantizedWeight.capabilities` | Declared by `QuantizedWeight.capabilities` |
 
 Plain float8 storage can move but is not an additive merge target.
 
@@ -170,9 +170,9 @@ weights of the same active layout. The logical input width must be divisible by
 16.
 
 Direct conversion supports F32, F16, BF16, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0,
-Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, IQ4_NL, and IQ4_XS. The `gguf` extra adds Triton
-(on Windows; Linux PyTorch supplies Triton) alongside the core `piper-kernels`
-dependency for this conversion. LoRA and dense updates apply during CUDA
+Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, IQ4_NL, and IQ4_XS via the core
+`piper-kernels[triton]` dependency (Linux PyTorch supplies its matching Triton;
+Windows installs `triton-windows`). LoRA and dense updates apply during CUDA
 activation to the active ConvRot target.
 
 ## Load trellis-coded weights

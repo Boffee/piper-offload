@@ -5,6 +5,13 @@ All notable changes to Piper Offload are documented here. Versions follow the po
 
 ## [Unreleased]
 
+### Changed
+
+- Breaking: Require `piper-kernels[triton]>=0.9.0rc2,<0.10` as a core dependency
+  and remove all optional extras (`gguf`, `triton`, `all`); install plain
+  `piper-offload` instead of `piper-offload[gguf]`, `piper-offload[triton]`, or
+  `piper-offload[all]`.
+
 ## [0.11.0rc2] - 2026-12-01
 
 ### Changed

@@ -17,10 +17,10 @@ Requires Python 3.14 or newer and PyTorch 2.15.
 pip install piper-offload
 ```
 
-The base install can read safetensors and GGUF checkpoints. To execute packed
-GGUF weights, install `piper-offload[gguf]`. For other weight representations
-and their required extras, see [supported formats](https://github.com/Boffee/piper-offload/blob/main/docs/formats.md)
-for backend requirements.
+The base install includes `piper-kernels[triton]` and supports all documented
+checkpoint and weight formats without optional extras. See
+[supported formats](https://github.com/Boffee/piper-offload/blob/main/docs/formats.md)
+for platform and backend requirements.
 
 ## Quick start
 
@@ -90,7 +90,7 @@ a pinned release.
 | Run models larger than VRAM or compile inference blocks | [Streaming](https://github.com/Boffee/piper-offload/blob/main/docs/streaming.md) |
 | Apply LoRA, dense deltas, or optional meta weights | [Adapters](https://github.com/Boffee/piper-offload/blob/main/docs/adapters.md) |
 | Configure checkpoint backing, host pinning, and two-tier memory | [Memory](https://github.com/Boffee/piper-offload/blob/main/docs/memory.md) |
-| Check tensor formats and optional dependencies | [Formats](https://github.com/Boffee/piper-offload/blob/main/docs/formats.md) |
+| Check tensor formats and backend requirements | [Formats](https://github.com/Boffee/piper-offload/blob/main/docs/formats.md) |
 | Understand the implementation or contribute changes | [Development](https://github.com/Boffee/piper-offload/blob/main/docs/development.md) |
 
 Contributor instructions are in [AGENTS.md](https://github.com/Boffee/piper-offload/blob/main/AGENTS.md). See
