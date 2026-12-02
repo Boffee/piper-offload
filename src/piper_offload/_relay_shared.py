@@ -33,15 +33,28 @@ from collections.abc import Callable, Generator, Sequence
 from contextlib import closing, contextmanager, nullcontext
 from datetime import timedelta
 from pathlib import Path
+from typing import Protocol
 
 import torch
 import torch.distributed as dist
 
 from ._host_region import PinnedHostBuffer
-from ._relay_ipc import IpcArena, IpcSlotView, open_ipc_arena
-from ._relay_signal import RelayControl, SharedControl, control_bytes, shared_control_supported
+from ._relay_ipc import IpcSlotView, PeerStagingArena, open_ipc_arena
+from ._relay_signal import (
+    OrphanedCollectiveError,
+    RelayControl,
+    SharedControl,
+    control_bytes,
+    shared_control_supported,
+)
 
 type _Slot = torch.Tensor | IpcSlotView
+
+
+class _PinProvider(Protocol):
+    def ensure_pinned(self, device: torch.device | None = None) -> bool: ...
+
+    def close(self) -> bool: ...
 
 BUFFERS_PER_RANK = 3
 _REDUCTION_LANES = 3
@@ -60,6 +73,7 @@ _OPERATIONS = (
     "reduce_scatter",
     "reduce_scatter_coalesced",
     "alltoall",
+    "barrier",
 )
 REDUCTION_DTYPES = (torch.float32, torch.float16, torch.bfloat16)
 COPY_DTYPES = (
@@ -384,18 +398,80 @@ class SharedRelay:
         self, store: dist.Store, group: dist.ProcessGroupGloo, rank: int, world_size: int,
         nbytes: int, timeout: timedelta, *, ipc: bool = False,
     ) -> None:
-        self._group = group
-        self._control: RelayControl
+        self._group: dist.ProcessGroupGloo | None = group
+        control: RelayControl
         if shared_control_supported():
             payload_mapping, control_mapping = _create_shared_mappings(
                 store, rank, world_size, (nbytes, control_bytes(world_size)), timeout,
             )
-            self.buffer = torch.frombuffer(payload_mapping, dtype=torch.uint8)
-            self._control = SharedControl(control_mapping, rank, world_size)
+            buffer = torch.frombuffer(payload_mapping, dtype=torch.uint8)
+            control = SharedControl(control_mapping, rank, world_size)
         else:
-            self.buffer = create_shared_buffer(store, rank, world_size, nbytes, timeout)
-            self._control = _GlooControl(group, world_size)
-        self._buffer_pin = PinnedHostBuffer(self.buffer, label="shared relay buffer")
+            buffer = create_shared_buffer(store, rank, world_size, nbytes, timeout)
+            control = _GlooControl(group, world_size)
+        buffer_pin = PinnedHostBuffer(buffer, label="shared relay buffer")
+        self._init_common(
+            buffer=buffer,
+            buffer_pin=buffer_pin,
+            owns_buffer_pin=True,
+            control=control,
+            rank=rank,
+            world_size=world_size,
+            nbytes=nbytes,
+            timeout=timeout,
+            peer_opener=self._open_ipc if (ipc and world_size > 1) else None,
+        )
+
+    @classmethod
+    def from_local(
+        cls,
+        *,
+        buffer: torch.Tensor,
+        buffer_pin: _PinProvider,
+        control: RelayControl,
+        rank: int,
+        world_size: int,
+        nbytes: int,
+        timeout: timedelta,
+        peer_opener: Callable[[torch.device, int, int], PeerStagingArena | None] | None = None,
+    ) -> SharedRelay:
+        """Build an in-process rank handle sharing a group-owned host buffer and control hub."""
+        relay = cls.__new__(cls)
+        relay._group = None
+        relay._init_common(
+            buffer=buffer,
+            buffer_pin=buffer_pin,
+            owns_buffer_pin=False,
+            control=control,
+            rank=rank,
+            world_size=world_size,
+            nbytes=nbytes,
+            timeout=timeout,
+            peer_opener=(
+                (lambda device: peer_opener(device, relay.capacity, relay.buffer_count))
+                if (peer_opener is not None and world_size > 1)
+                else None
+            ),
+        )
+        return relay
+
+    def _init_common(
+        self,
+        *,
+        buffer: torch.Tensor,
+        buffer_pin: _PinProvider,
+        owns_buffer_pin: bool,
+        control: RelayControl,
+        rank: int,
+        world_size: int,
+        nbytes: int,
+        timeout: timedelta,
+        peer_opener: Callable[[torch.device], PeerStagingArena | None] | None,
+    ) -> None:
+        self.buffer = buffer
+        self._buffer_pin = buffer_pin
+        self._owns_buffer_pin = owns_buffer_pin
+        self._control: RelayControl = control
         self.rank = rank
         self.world_size = world_size
         self._peers: tuple[tuple[int, int], ...] = tuple(
@@ -405,7 +481,7 @@ class SharedRelay:
         self.capacity = shared_slot_bytes(nbytes, world_size)
         self.timeout = timeout
         # Set once a collective fails or is interrupted after its metadata
-        # exchange begins; the process group then refuses every later operation.
+        # exchange begins; the group then refuses every later operation.
         self.broken = False
         self.device: torch.device | None = None
         self.download: torch.cuda.Stream | None = None
@@ -415,10 +491,11 @@ class SharedRelay:
         self._reduction_buffer: torch.Tensor | None = None
         self._download_dirty = False
         self._upload_dirty = False
-        self._ipc_enabled = ipc and world_size > 1
+        self._peer_opener = peer_opener
+        self._ipc_enabled = peer_opener is not None
         self._ipc_checked = False
-        self._ipc: IpcArena | None = None
-        self._active_ipc: IpcArena | None = None
+        self._ipc: PeerStagingArena | None = None
+        self._active_ipc: PeerStagingArena | None = None
 
     @property
     def ipc_active(self) -> bool:
@@ -432,6 +509,7 @@ class SharedRelay:
         return 1 if self._ipc is not None and device == self._ipc.device else 0
 
     def _ipc_exchange(self, payload: bytes, timeout: timedelta) -> list[bytes]:
+        assert self._group is not None
         local = torch.frombuffer(bytearray(payload), dtype=torch.uint8)
         gathered = [torch.empty_like(local) for _ in range(self.world_size)]
         self._group.allgather([gathered], [local]).wait(timeout)  # type: ignore[attr-defined]
@@ -440,22 +518,37 @@ class SharedRelay:
     def _ipc_close_barrier(self, timeout: timedelta) -> None:
         self._control.agree(_IPC_CLOSE_OP, 0, 0, 0, timeout)
 
-    def _ensure_ipc(self, device: torch.device) -> None:
-        self._ipc_checked = True
-        self._ipc = open_ipc_arena(
+    def _open_ipc(self, device: torch.device) -> PeerStagingArena | None:
+        return open_ipc_arena(
             self._ipc_exchange, self._ipc_close_barrier, self.rank, self.world_size, device,
             self.capacity, self.buffer_count, self.timeout,
         )
+
+    def _ensure_ipc(self, device: torch.device) -> None:
+        self._ipc_checked = True
+        assert self._peer_opener is not None
+        self._ipc = self._peer_opener(device)
 
     def close(self) -> None:
         ipc = self._ipc
         self._ipc = None
         self._active_ipc = None
+        self._peer_opener = None
+        self._reduction_buffer = None
         try:
             if ipc is not None:
                 ipc.close(broken=self.broken, timeout=self.timeout)
         finally:
-            self._buffer_pin.close()
+            try:
+                if self._owns_buffer_pin:
+                    self._buffer_pin.close()
+            finally:
+                self.download = None
+                self.upload = None
+                self.ready = []
+                self.uploaded = []
+                with torch.inference_mode(False):
+                    self.buffer = torch.empty(0, dtype=torch.uint8)
 
     def local_buffer(self) -> torch.Tensor:
         start = self.rank * self.buffer_count * self.capacity
@@ -721,9 +814,10 @@ class SharedRelay:
         if buffer is None or buffer.device != device:
             # Three capacity-sized lanes hold either up to three incoming peer
             # chunks (fused Triton SUM) or one chunk plus 2x FP32 accumulators.
-            buffer = self._reduction_buffer = torch.empty(
-                _REDUCTION_LANES * self.capacity, dtype=torch.uint8, device=device,
-            )
+            with torch.inference_mode(False):
+                buffer = self._reduction_buffer = torch.empty(
+                    _REDUCTION_LANES * self.capacity, dtype=torch.uint8, device=device,
+                )
         return buffer
 
     def _allreduce_direct(
@@ -1112,6 +1206,9 @@ class SharedRelay:
             else:
                 self._alltoall_serial(byte_outputs, byte_sources, matrix, asynchronous)
 
+    def barrier(self) -> None:
+        self._agree_operation("barrier", (), -1, ipc_mode=0)
+
     def _mark_broken(self) -> None:
         if not self.broken:
             self.broken = True
@@ -1120,8 +1217,13 @@ class SharedRelay:
     def _agree_operation(
         self, operation: str, tensors: Sequence[torch.Tensor], detail: int, *, ipc_mode: int = 0,
     ) -> None:
-        op_index = _OPERATIONS.index(operation) + (ipc_mode << 8)
-        if operation in ("allgather_coalesced", "allreduce_coalesced", "reduce_scatter_coalesced"):
+        device_flag = int(bool(tensors) and tensors[0].device.type == "cuda")
+        op_index = _OPERATIONS.index(operation) + (ipc_mode << 8) + (device_flag << 9)
+        if operation == "barrier":
+            nbytes = 0
+            kind = 0
+            meta_detail = -1
+        elif operation in ("allgather_coalesced", "allreduce_coalesced", "reduce_scatter_coalesced"):
             nbytes = sum(t.nbytes for t in tensors)
             kind = len(tensors)
             meta_detail = _batch_signature(tensors)
@@ -1137,11 +1239,14 @@ class SharedRelay:
             self._control.agree(op_index, nbytes, kind, meta_detail, self.timeout)
         except ValueError:
             raise
+        except OrphanedCollectiveError:
+            self.broken = True
+            raise
         except BaseException:
             self._mark_broken()
             raise
 
-    def _active_ipc_for(self, device: torch.device, ipc_mode: int) -> IpcArena | None:
+    def _active_ipc_for(self, device: torch.device, ipc_mode: int) -> PeerStagingArena | None:
         if not ipc_mode:
             return None
         if not self._ipc_checked:

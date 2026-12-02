@@ -1,19 +1,42 @@
-"""Experimental host-relay process group for multi-GPU inference.
+"""Experimental host-relay communication for multi-GPU inference.
 
-Call ``register_relay_backend()`` in each worker before initializing a
-``piper_relay`` process group. The application supplies its launcher and rank
-layout. With ``local_rank`` provided by the launcher::
+Provides two interfaces over the same underlying relay transport:
 
-    import torch
-    import torch.distributed as dist
-    from piper_offload.communication import RelayOptions, register_relay_backend
+1. **Single-process multi-GPU (``LocalRelayGroup`` / ``LocalRelay``)** — drives
+   multiple accelerators (or CPU ranks) from one Python process with no Gloo,
+   ``torch.distributed``, shared-memory files, or CUDA IPC handles::
 
-    torch.cuda.set_device(local_rank)
-    register_relay_backend()
-    dist.init_process_group(
-        "piper_relay",
-        pg_options=RelayOptions(staging_bytes=8 * 1024 * 1024),
-    )
+       from piper_offload.communication import LocalRelayGroup
+
+       with LocalRelayGroup(world_size=2, staging_bytes=8 * 1024 * 1024) as group:
+           rank0, rank1 = group[0], group[1]
+           # Call matching collectives concurrently from one thread per rank:
+           # rank.all_gather_into_tensor(out, inp)
+           # rank.reduce_scatter_tensor(out, inp)
+           # rank.all_reduce(tensor)
+           # rank.all_to_all_single(out, inp, ...)
+
+   ``LocalRelayGroup`` shares one ``PinnedHostBuffer`` across all local ranks,
+   uses direct in-process GPU-to-GPU peer staging when ``p2p=True`` and all
+   ranks are on distinct P2P-capable CUDA/HIP devices (automatically falling
+   back to three-slot pipelined pinned host memory otherwise), and marks GPU
+   collectives as foreground transfers ahead of background block streaming.
+
+2. **Multi-process ``torch.distributed`` backend (``piper_relay``)** — call
+   ``register_relay_backend()`` in each worker before initializing a
+   ``piper_relay`` process group. The application supplies its launcher and rank
+   layout. With ``local_rank`` provided by the launcher::
+
+       import torch
+       import torch.distributed as dist
+       from piper_offload.communication import RelayOptions, register_relay_backend
+
+       torch.cuda.set_device(local_rank)
+       register_relay_backend()
+       dist.init_process_group(
+           "piper_relay",
+           pg_options=RelayOptions(staging_bytes=8 * 1024 * 1024),
+       )
 
 Omit ``device_id``; this backend does not implement eager accelerator connection.
 Select ``transport="shared"`` for same-machine transfers through shared host slots
@@ -65,19 +88,21 @@ pageable storage. Non-SUM reductions and CUDA graph
 capture are unsupported. Direct C++ functional all-gather ``out`` calls bypass
 the Python override and are unsupported for accelerator tensors.
 
-If a shared- or IPC-transport collective fails or is interrupted, its outputs may
-be partial and every later operation on the group raises; destroy and recreate
-the process group. Linux ROCm distinct-GPU IPC has been validated; NVIDIA
-distinct-GPU and Windows GPU behavior need validation on their target hardware.
+If a shared-, P2P-, or IPC-transport collective fails or is interrupted, its
+outputs may be partial and every later operation on the group raises; destroy
+or close and recreate the group. Linux ROCm distinct-GPU IPC has been
+validated; NVIDIA distinct-GPU, Windows GPU, and multi-GPU ``LocalRelayGroup``
+P2P behavior need validation on their target hardware.
 """
 
 import threading
-from collections.abc import Callable, Generator, Sequence
+from collections.abc import Callable, Generator, Iterator, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from datetime import timedelta
 from itertools import pairwise
+from typing import Self
 
 import torch
 import torch.distributed as dist
@@ -91,12 +116,15 @@ from torch._C._distributed_c10d import (
 )
 
 from ._host_region import PinnedHostBuffer
+from ._relay_ipc import PeerStagingArena, open_local_peer_arena
 from ._relay_shared import BUFFERS_PER_RANK, COPY_DTYPES, REDUCTION_DTYPES, SharedRelay, shared_slot_bytes
+from ._relay_signal import ThreadControl, ThreadControlHub
 from ._relay_staging import HostChunk, TransferPipeline, chunk_ranges, make_host_chunk
 from ._transfer_priority import ForegroundProducer, foreground_transfer, register_foreground_producer
 
 _BACKEND_NAME = "piper_relay"
 _SHARED_BROKEN_ERROR = "shared relay failed previously; destroy and recreate the process group"
+_LOCAL_BROKEN_ERROR = "local relay failed previously; close and recreate the LocalRelayGroup"
 _GLOO_EXCHANGE_TAG = 2
 _P2P_TAG_BASE = 8
 _MAX_P2P_TAG = (1 << 31) - 1 - _P2P_TAG_BASE
@@ -864,19 +892,7 @@ class _RelayProcessGroup(dist.ProcessGroup):
         opts: AllgatherOptions | None = None,
     ) -> dist.Work:
         options = opts if opts is not None else AllgatherOptions()
-        if len(output_lists) != len(input_list) or not input_list:
-            raise ValueError("piper_relay all-gather requires matching nonempty input/output lists")
-        _validate_tensors([*input_list, *output_lists])
-        _validate_batched_outputs(output_lists, input_list)
-        # Validate the whole batch before starting communication or mutation.
-        destinations: list[list[torch.Tensor]] = []
-        for output, source in zip(output_lists, input_list, strict=True):
-            _validate_pair(output, source, source.numel() * self.size())
-            views = list(output.view(self.size(), source.numel()).unbind(0))
-            self._validate_own_slice_aliases(
-                source, views, "piper_relay all-gather input may overlap only its exact local output slice",
-            )
-            destinations.append(views)
+        destinations = _prepare_allgather_coalesced(self.rank(), self.size(), output_lists, input_list)
         def body() -> None:
             if self._shared is not None:
                 self._shared.allgather(input_list, destinations)
@@ -889,11 +905,7 @@ class _RelayProcessGroup(dist.ProcessGroup):
     def _validate_own_slice_aliases(
         self, single: torch.Tensor, per_rank: Sequence[torch.Tensor], message: str,
     ) -> None:
-        for rank, slice_tensor in enumerate(per_rank):
-            if _overlap(slice_tensor, single) and (
-                rank != self.rank() or slice_tensor.data_ptr() != single.data_ptr()
-            ):
-                raise ValueError(message)
+        _validate_own_slice_aliases(self.rank(), single, per_rank, message)
 
     def reduce_scatter(  # type: ignore[override]
         self,
@@ -944,19 +956,9 @@ class _RelayProcessGroup(dist.ProcessGroup):
         opts: ReduceScatterOptions | None = None,
     ) -> dist.Work:
         options = opts if opts is not None else ReduceScatterOptions()
-        if len(output_tensors) != len(input_tensors) or not output_tensors:
-            raise ValueError("piper_relay reduce-scatter requires matching nonempty output/input lists")
-        _validate_reduction([*output_tensors, *input_tensors], options)
-        _validate_batched_outputs(output_tensors, input_tensors)
-        # Validate the whole batch before starting communication or mutation.
-        sources_list: list[list[torch.Tensor]] = []
-        for output, source in zip(output_tensors, input_tensors, strict=True):
-            _validate_pair(source, output, output.numel() * self.size())
-            views = list(source.view(self.size(), output.numel()).unbind(0))
-            self._validate_own_slice_aliases(
-                output, views, "piper_relay reduce-scatter output may overlap only its exact local input slice",
-            )
-            sources_list.append(views)
+        if options.reduceOp != dist.ReduceOp.SUM:
+            raise NotImplementedError("piper_relay currently supports only SUM reductions")
+        sources_list = _prepare_reduce_scatter_coalesced(self.rank(), self.size(), output_tensors, input_tensors)
 
         def body() -> None:
             if self._shared is not None and output_tensors[0].device.type == "cuda":
@@ -1046,19 +1048,7 @@ class _RelayProcessGroup(dist.ProcessGroup):
                 self._cpu_group.allgather([chunk.outputs], chunk.inputs, options).wait()  # type: ignore[attr-defined]
 
     def _validate_alltoall_aliases(self, outputs: Sequence[torch.Tensor], sources: Sequence[torch.Tensor]) -> None:
-        rank = self.rank()
-        if outputs[rank].nbytes != sources[rank].nbytes:
-            raise ValueError("piper_relay all-to-all own-rank input and output byte sizes must match")
-        for out_rank, output in enumerate(outputs):
-            for in_rank, source in enumerate(sources):
-                if _overlap(output, source) and not (
-                    out_rank == in_rank == rank
-                    and output.data_ptr() == source.data_ptr()
-                    and output.nbytes == source.nbytes
-                ):
-                    raise ValueError(
-                        "piper_relay all-to-all output may overlap inputs only at its exact local slice",
-                    )
+        _validate_alltoall_aliases(self.rank(), outputs, sources)
 
     def alltoall(  # type: ignore[override]
         self,
@@ -1088,18 +1078,9 @@ class _RelayProcessGroup(dist.ProcessGroup):
         opts: AllToAllOptions | None = None,
     ) -> dist.Work:
         options = opts if opts is not None else AllToAllOptions()
-        _validate_tensors([output, input])
-        if output.dtype != input.dtype:
-            raise ValueError("piper_relay all-to-all input and output dtypes must match")
-        if output.ndim < 1 or input.ndim < 1:
-            raise ValueError("piper_relay all_to_all_single requires tensors with at least one dimension")
-        if output.shape[1:] != input.shape[1:]:
-            raise ValueError("piper_relay all_to_all_single input and output trailing dimensions must match")
-        out_splits = _resolve_alltoall_splits(output, output_split_sizes, self.size())
-        in_splits = _resolve_alltoall_splits(input, input_split_sizes, self.size())
-        out_views = list(output.split(out_splits, dim=0))
-        in_views = list(input.split(in_splits, dim=0))
-        self._validate_alltoall_aliases(out_views, in_views)
+        out_views, in_views = _prepare_alltoall_single(
+            self.rank(), self.size(), output, input, output_split_sizes, input_split_sizes,
+        )
         return self._submit(output.device, lambda: self._alltoall(out_views, in_views, options), [output])
 
     def alltoall_base(  # type: ignore[override]
@@ -1254,8 +1235,7 @@ class _RelayProcessGroup(dist.ProcessGroup):
                     destination[start:end].copy_(host, non_blocking=False)
 
     def _validate_root(self, root: int) -> None:
-        if not 0 <= root < self.size():
-            raise ValueError("piper_relay root rank is outside the process group")
+        _validate_root_rank(root, self.size())
 
 
 class _PendingWork(dist.Work):
@@ -1322,15 +1302,545 @@ class _PendingWork(dist.Work):
         self.wait()
 
 
+class _LatchedPinnedBuffer:
+    """Coordinate one-time host pinning across local ranks so registration never races peer DMA."""
+
+    def __init__(self, inner: PinnedHostBuffer) -> None:
+        self._inner = inner
+        self._lock = threading.Lock()
+        self._attempted = False
+        self._pinned = False
+
+    def ensure_pinned(self, device: torch.device | None = None) -> bool:
+        with self._lock:
+            if self._attempted:
+                return self._pinned
+            pinned = self._inner.ensure_pinned(device)
+            self._pinned = pinned
+            self._attempted = True
+            return pinned
+
+    def close(self) -> bool:
+        with self._lock:
+            ok = self._inner.close()
+            self._pinned = False
+            self._attempted = False
+            return ok
+
+
+class LocalRelay:
+    """Per-rank collective interface for a single-process :class:`LocalRelayGroup`.
+
+    Each rank handle is intended for one worker thread (for example, one thread per
+    GPU). Calling two collectives concurrently on the same ``LocalRelay`` raises
+    ``RuntimeError``. All methods run synchronously on the calling thread: CUDA/HIP
+    copies wait until the caller's current stream has produced its inputs before
+    entering foreground transfer priority ahead of background block streaming, and
+    synchronize before returning so outputs are ready for every stream.
+
+    If a collective fails or is interrupted after rank agreement begins, outputs may
+    be partial and every later operation on the group raises ``RuntimeError``; close
+    and recreate the :class:`LocalRelayGroup`.
+
+    Lock ordering (strict acyclic DAG):
+    - ``LocalRelay._busy_lock`` -> ``LocalRelayGroup._state_cond`` -> ``ThreadControlHub._cond``
+    - ``LocalRelay._busy_lock`` -> ``_LatchedPinnedBuffer._lock`` -> ``PinnedHostBuffer`` state lock
+    - ``LocalRelay._busy_lock`` -> ``_transfer_priority`` foreground condition
+    """
+
+    def __init__(self, group: LocalRelayGroup, rank: int, relay: SharedRelay, control: ThreadControl) -> None:
+        self._group = group
+        self._rank = rank
+        self._relay = relay
+        self._control = control
+        self._busy_lock = threading.Lock()
+
+    @property
+    def rank(self) -> int:
+        return self._rank
+
+    @property
+    def world_size(self) -> int:
+        return self._group.world_size
+
+    @property
+    def p2p_active(self) -> bool:
+        """Whether in-process GPU-to-GPU P2P staging is active for this rank."""
+        return self._relay.ipc_active
+
+    @property
+    def broken(self) -> bool:
+        return self._relay.broken or self._control.aborted
+
+    def _run_collective(self, device: torch.device | None, body: Callable[[], None]) -> None:
+        if device is not None and device.type == "cuda":
+            with torch.cuda.device(device):
+                if torch.cuda.is_current_stream_capturing():
+                    raise RuntimeError("piper_relay transfers do not support CUDA graph capture")
+        if not self._busy_lock.acquire(blocking=False):
+            raise RuntimeError(f"LocalRelay rank {self._rank} already has an active collective")
+        try:
+            with self._group._acquire_call(self._rank):
+                if self.broken:
+                    raise RuntimeError(_LOCAL_BROKEN_ERROR)
+                if device is not None and device.type == "cuda":
+                    with torch.no_grad(), torch.cuda.device(device):
+                        if self.world_size > 1:
+                            # Wait for the caller's stream to produce inputs before
+                            # pausing background lookahead copies via foreground_transfer.
+                            ready = torch.cuda.Event()
+                            ready.record(torch.cuda.current_stream(device))
+                            ready.synchronize()
+                            with foreground_transfer(device):
+                                body()
+                        else:
+                            body()
+                else:
+                    with torch.no_grad():
+                        body()
+        finally:
+            self._busy_lock.release()
+
+    def barrier(self) -> None:
+        """Synchronize all ranks in the group."""
+        self._run_collective(None, self._relay.barrier)
+
+    def broadcast(self, tensor: torch.Tensor, root: int = 0) -> None:
+        """Broadcast ``tensor`` in-place from ``root`` to every rank."""
+        _validate_tensors([tensor])
+        _validate_root_rank(root, self.world_size)
+        self._run_collective(tensor.device, lambda: self._relay.broadcast(tensor, root))
+
+    def scatter(
+        self, output: torch.Tensor, inputs: Sequence[torch.Tensor] | None = None, root: int = 0,
+    ) -> None:
+        """Scatter ``inputs`` on ``root`` (one tensor per rank) into ``output`` on every rank."""
+        _validate_root_rank(root, self.world_size)
+        sources: list[torch.Tensor] = []
+        if self._rank == root:
+            if inputs is None or len(inputs) != self.world_size:
+                raise ValueError("piper_relay scatter root must provide one tensor per rank")
+            sources = list(inputs)
+        elif inputs:
+            raise ValueError("piper_relay scatter inputs belong only on the root rank")
+        _validate_tensors([output, *sources])
+        for source_rank, tensor in enumerate(sources):
+            _validate_pair(output, tensor, tensor.numel(), same_shape=True)
+            if _overlap(output, tensor) and (
+                source_rank != root or output.data_ptr() != tensor.data_ptr()
+            ):
+                raise ValueError("piper_relay scatter output must not overlap inputs except its exact root slice")
+        self._run_collective(output.device, lambda: self._relay.scatter(sources, output, root))
+
+    def all_gather(self, outputs: Sequence[torch.Tensor], input: torch.Tensor) -> None:  # noqa: A002
+        """Gather ``input`` from every rank into the per-rank ``outputs`` sequence."""
+        destinations = list(outputs)
+        if len(destinations) != self.world_size:
+            raise ValueError("piper_relay all-gather requires one output tensor per rank")
+        _validate_tensors([input, *destinations])
+        _validate_disjoint(destinations)
+        for output in destinations:
+            _validate_pair(output, input, input.numel(), same_shape=True)
+        _validate_own_slice_aliases(
+            self._rank, input, destinations,
+            "piper_relay all-gather input may overlap only its exact local output slice",
+        )
+        self._run_collective(input.device, lambda: self._relay.allgather([input], [destinations]))
+
+    def all_gather_into_tensor(self, output: torch.Tensor, input: torch.Tensor) -> None:  # noqa: A002
+        """Gather ``input`` from every rank into contiguous ``output`` (``world_size * input.numel()``)."""
+        self.all_gather_coalesced([output], [input])
+
+    def all_gather_coalesced(
+        self, outputs: Sequence[torch.Tensor], inputs: Sequence[torch.Tensor],
+    ) -> None:
+        """Coalesced single-buffer all-gather across matching ``outputs`` and ``inputs`` lists."""
+        destinations = _prepare_allgather_coalesced(self._rank, self.world_size, outputs, inputs)
+        self._run_collective(inputs[0].device, lambda: self._relay.allgather(list(inputs), destinations))
+
+    def reduce_scatter(self, output: torch.Tensor, inputs: Sequence[torch.Tensor]) -> None:
+        """SUM-reduce per-rank ``inputs`` across ranks and write this rank's slice into ``output``."""
+        sources = list(inputs)
+        if len(sources) != self.world_size:
+            raise ValueError("piper_relay reduce-scatter requires one input tensor per rank")
+        _validate_sum_tensors([output, *sources])
+        for source in sources:
+            _validate_pair(output, source, source.numel(), same_shape=True)
+        _validate_own_slice_aliases(
+            self._rank, output, sources,
+            "piper_relay reduce-scatter output may overlap only its exact local input slice",
+        )
+        self._run_collective(output.device, lambda: self._relay.reduce_scatter([output], [sources]))
+
+    def reduce_scatter_tensor(self, output: torch.Tensor, input: torch.Tensor) -> None:  # noqa: A002
+        """SUM-reduce contiguous ``input`` (``world_size * output.numel()``) and scatter into ``output``."""
+        self.reduce_scatter_coalesced([output], [input])
+
+    def reduce_scatter_coalesced(
+        self, outputs: Sequence[torch.Tensor], inputs: Sequence[torch.Tensor],
+    ) -> None:
+        """Coalesced single-buffer SUM reduce-scatter across matching ``outputs`` and ``inputs`` lists."""
+        sources_list = _prepare_reduce_scatter_coalesced(self._rank, self.world_size, outputs, inputs)
+        self._run_collective(outputs[0].device, lambda: self._relay.reduce_scatter(list(outputs), sources_list))
+
+    def all_reduce(self, tensor: torch.Tensor) -> None:
+        """In-place SUM all-reduce (FP32-accumulated for FP16/BF16)."""
+        _validate_sum_tensors([tensor])
+        self._run_collective(tensor.device, lambda: self._relay.allreduce([tensor]))
+
+    def all_reduce_coalesced(self, tensors: Sequence[torch.Tensor]) -> None:
+        """Coalesced in-place SUM all-reduce over disjoint tensors on one device."""
+        tensor_list = list(tensors)
+        _validate_sum_tensors(tensor_list)
+        _validate_disjoint(tensor_list)
+        self._run_collective(tensor_list[0].device, lambda: self._relay.allreduce(tensor_list))
+
+    def all_to_all(self, outputs: Sequence[torch.Tensor], inputs: Sequence[torch.Tensor]) -> None:
+        """Exchange per-peer tensor slices (equal or unequal sizes) across all ranks."""
+        out_list = list(outputs)
+        in_list = list(inputs)
+        if len(out_list) != self.world_size or len(in_list) != self.world_size:
+            raise ValueError("piper_relay all-to-all requires one input and one output tensor per rank")
+        _validate_tensors([*out_list, *in_list])
+        dtype = out_list[0].dtype
+        if any(tensor.dtype != dtype for tensor in (*out_list, *in_list)):
+            raise ValueError("piper_relay all-to-all requires one dtype across all input and output tensors")
+        _validate_disjoint(out_list)
+        _validate_alltoall_aliases(self._rank, out_list, in_list)
+        self._run_collective(out_list[0].device, lambda: self._relay.alltoall(out_list, in_list))
+
+    def all_to_all_single(
+        self,
+        output: torch.Tensor,
+        input: torch.Tensor,  # noqa: A002
+        output_split_sizes: Sequence[int] | None = None,
+        input_split_sizes: Sequence[int] | None = None,
+    ) -> None:
+        """Single-buffer all-to-all with optional uneven dim-0 split sizes."""
+        out_views, in_views = _prepare_alltoall_single(
+            self._rank, self.world_size, output, input, output_split_sizes, input_split_sizes,
+        )
+        self._run_collective(output.device, lambda: self._relay.alltoall(out_views, in_views))
+
+
+class LocalRelayGroup:
+    """Single-process multi-GPU collective group backed by :class:`SharedRelay`.
+
+    Creates ``world_size`` local :class:`LocalRelay` rank handles (indexed as
+    ``group[rank]``) sharing one pinned host staging buffer and an in-process
+    ``Condition`` control hub. Requires no Gloo, ``torch.distributed``, temporary
+    shared-memory files, or CUDA IPC handles.
+
+    When ``p2p=True`` (default) and ``world_size > 1``, the first GPU collective
+    probes CUDA/HIP peer access across all distinct devices and uses stream-ordered
+    ``cudaMemcpyPeerAsync`` / ``hipMemcpyPeerAsync`` staging when supported, falling
+    back automatically to the shared three-slot pipelined pinned host buffer on
+    non-P2P topologies (including non-P2P WDDM Windows setups), shared-device ranks,
+    or CPU collectives.
+    """
+
+    def __init__(
+        self,
+        world_size: int,
+        *,
+        staging_bytes: int = 8 * 1024 * 1024,
+        p2p: bool = True,
+        timeout: timedelta = timedelta(minutes=30),
+    ) -> None:
+        if type(world_size) is not int or world_size < 1:
+            raise ValueError(f"LocalRelayGroup world_size must be a positive integer, got {world_size!r}")
+        if type(p2p) is not bool:
+            raise TypeError(f"LocalRelayGroup p2p must be a bool, got {p2p!r}")
+        if not isinstance(timeout, timedelta) or timeout <= timedelta(0):
+            raise ValueError(f"LocalRelayGroup timeout must be a positive timedelta, got {timeout!r}")
+        RelayOptions(staging_bytes=staging_bytes, transport="ipc" if p2p else "shared")._validate_group_size(
+            world_size,
+        )
+        self._world_size = world_size
+        self._staging_bytes = staging_bytes
+        self._p2p = p2p
+        self._timeout = timeout
+        self._state_cond = threading.Condition()
+        self._active_ranks: list[bool] = [False] * world_size
+        self._active_calls = 0
+        self._closing = False
+        self._releasing = False
+        self._closed = False
+        self._hub = ThreadControlHub(world_size)
+        with torch.inference_mode(False):
+            buf_size = staging_bytes if world_size > 1 else 0
+            self._buffer = torch.empty(buf_size, dtype=torch.uint8, device="cpu")
+        self._buffer_pin = _LatchedPinnedBuffer(
+            PinnedHostBuffer(self._buffer, label="local relay buffer"),
+        )
+        self._foreground_producer: ForegroundProducer | None = (
+            register_foreground_producer() if world_size > 1 else None
+        )
+        try:
+            ranks: list[LocalRelay] = []
+            for rank in range(world_size):
+                control = ThreadControl(self._hub, rank)
+                peer_opener = self._make_peer_opener(rank) if (p2p and world_size > 1) else None
+                relay = SharedRelay.from_local(
+                    buffer=self._buffer,
+                    buffer_pin=self._buffer_pin,
+                    control=control,
+                    rank=rank,
+                    world_size=world_size,
+                    nbytes=staging_bytes,
+                    timeout=timeout,
+                    peer_opener=peer_opener,
+                )
+                ranks.append(LocalRelay(self, rank, relay, control))
+            self._ranks: tuple[LocalRelay, ...] = tuple(ranks)
+        except BaseException:
+            try:
+                self._buffer_pin.close()
+            finally:
+                if self._foreground_producer is not None:
+                    self._foreground_producer.close()
+                    self._foreground_producer = None
+            raise
+
+    def _make_peer_opener(self, rank: int) -> Callable[[torch.device, int, int], PeerStagingArena | None]:
+        def opener(device: torch.device, slot_bytes: int, buffer_count: int) -> PeerStagingArena | None:
+            return open_local_peer_arena(
+                lambda payload, timeout: self._hub.exchange(rank, payload, timeout),
+                rank,
+                self._world_size,
+                device,
+                slot_bytes,
+                buffer_count,
+                self._timeout,
+            )
+
+        return opener
+
+    @property
+    def world_size(self) -> int:
+        return self._world_size
+
+    @property
+    def staging_bytes(self) -> int:
+        return self._staging_bytes
+
+    @property
+    def p2p(self) -> bool:
+        return self._p2p
+
+    @property
+    def ranks(self) -> tuple[LocalRelay, ...]:
+        return self._ranks
+
+    @property
+    def broken(self) -> bool:
+        return self._hub.aborted or any(rank.broken for rank in self._ranks)
+
+    @property
+    def closed(self) -> bool:
+        return self._closed
+
+    def __len__(self) -> int:
+        return self._world_size
+
+    def __getitem__(self, rank: int) -> LocalRelay:
+        if type(rank) is not int:
+            raise TypeError(f"LocalRelayGroup rank index must be an int, got {type(rank).__name__}")
+        return self._ranks[rank]
+
+    def __iter__(self) -> Iterator[LocalRelay]:
+        return iter(self._ranks)
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.close()
+
+    def abort(self) -> None:
+        """Abort any blocked rank waits immediately; marks the group broken."""
+        self._hub.abort()
+
+    @contextmanager
+    def _acquire_call(self, rank: int) -> Generator[None]:
+        with self._state_cond:
+            if self._closing or self._closed:
+                raise RuntimeError("LocalRelayGroup is closed")
+            self._active_ranks[rank] = True
+            self._active_calls += 1
+        try:
+            yield
+        finally:
+            with self._state_cond:
+                self._active_ranks[rank] = False
+                self._active_calls -= 1
+                if self._active_calls == 0 or self._closing:
+                    self._state_cond.notify_all()
+
+    def _release_resources(self) -> None:
+        first_error: BaseException | None = None
+        try:
+            self._hub.clear_exchange_slots()
+            for rank in self._ranks:
+                try:
+                    rank._relay.close()
+                except BaseException as exc:
+                    if first_error is None:
+                        first_error = exc
+        finally:
+            try:
+                self._buffer_pin.close()
+                with torch.inference_mode(False):
+                    self._buffer = torch.empty(0, dtype=torch.uint8)
+            except BaseException as exc:
+                if first_error is None:
+                    first_error = exc
+            finally:
+                if self._foreground_producer is not None:
+                    self._foreground_producer.close()
+                    self._foreground_producer = None
+        if first_error is not None:
+            raise first_error
+
+    def close(self) -> None:
+        """Wait for active collectives to drain, then release P2P buffers and pinned host staging.
+
+        Collectives already agreed by all ranks finish cleanly. Any rank waiting in
+        a newer orphaned agreement epoch missing an inactive peer is cancelled so
+        teardown does not deadlock. Concurrent ``close()`` callers wait until
+        teardown finishes, and an interrupted wait or release leaves teardown
+        retryable by a later ``close()``.
+        """
+        with self._state_cond:
+            if self._closed:
+                return
+            self._closing = True
+            while self._active_calls > 0 or self._releasing:
+                if not self._releasing and self._active_calls < self._world_size:
+                    self._hub.abort_orphaned(self._active_ranks)
+                timeout = 0.01 if (not self._releasing and self._active_calls < self._world_size) else None
+                self._state_cond.wait(timeout=timeout)
+            if self._closed:
+                return
+            self._releasing = True
+        succeeded = False
+        try:
+            self._release_resources()
+            succeeded = True
+        finally:
+            with self._state_cond:
+                self._releasing = False
+                if succeeded:
+                    self._closed = True
+                self._state_cond.notify_all()
+
+
+def _validate_root_rank(root: int, world_size: int) -> None:
+    if type(root) is not int or not 0 <= root < world_size:
+        raise ValueError("piper_relay root rank is outside the process group")
+
+
+def _validate_sum_tensors(tensors: Sequence[torch.Tensor]) -> None:
+    _validate_tensors(tensors)
+    for tensor in tensors:
+        if tensor.dtype not in REDUCTION_DTYPES:
+            raise NotImplementedError("piper_relay SUM reduction supports FP32, FP16 and BF16")
+
+
 def _validate_reduction(
     tensors: list[torch.Tensor], options: dist.AllreduceOptions | ReduceScatterOptions,
 ) -> None:
     if options.reduceOp != dist.ReduceOp.SUM:
         raise NotImplementedError("piper_relay currently supports only SUM reductions")
-    _validate_tensors(tensors)
-    for tensor in tensors:
-        if tensor.dtype not in REDUCTION_DTYPES:
-            raise NotImplementedError("piper_relay SUM reduction supports FP32, FP16 and BF16")
+    _validate_sum_tensors(tensors)
+
+
+def _validate_own_slice_aliases(
+    rank: int, single: torch.Tensor, per_rank: Sequence[torch.Tensor], message: str,
+) -> None:
+    for slice_rank, slice_tensor in enumerate(per_rank):
+        if _overlap(slice_tensor, single) and (
+            slice_rank != rank or slice_tensor.data_ptr() != single.data_ptr()
+        ):
+            raise ValueError(message)
+
+
+def _validate_alltoall_aliases(
+    rank: int, outputs: Sequence[torch.Tensor], sources: Sequence[torch.Tensor],
+) -> None:
+    if outputs[rank].nbytes != sources[rank].nbytes:
+        raise ValueError("piper_relay all-to-all own-rank input and output byte sizes must match")
+    for out_rank, output in enumerate(outputs):
+        for in_rank, source in enumerate(sources):
+            if _overlap(output, source) and not (
+                out_rank == in_rank == rank
+                and output.data_ptr() == source.data_ptr()
+                and output.nbytes == source.nbytes
+            ):
+                raise ValueError(
+                    "piper_relay all-to-all output may overlap inputs only at its exact local slice",
+                )
+
+
+def _prepare_allgather_coalesced(
+    rank: int, world_size: int, output_lists: Sequence[torch.Tensor], input_list: Sequence[torch.Tensor],
+) -> list[list[torch.Tensor]]:
+    if len(output_lists) != len(input_list) or not input_list:
+        raise ValueError("piper_relay all-gather requires matching nonempty input/output lists")
+    _validate_tensors([*input_list, *output_lists])
+    _validate_batched_outputs(output_lists, input_list)
+    destinations: list[list[torch.Tensor]] = []
+    for output, source in zip(output_lists, input_list, strict=True):
+        _validate_pair(output, source, source.numel() * world_size)
+        views = list(output.view(world_size, source.numel()).unbind(0))
+        _validate_own_slice_aliases(
+            rank, source, views,
+            "piper_relay all-gather input may overlap only its exact local output slice",
+        )
+        destinations.append(views)
+    return destinations
+
+
+def _prepare_reduce_scatter_coalesced(
+    rank: int, world_size: int, output_tensors: Sequence[torch.Tensor], input_tensors: Sequence[torch.Tensor],
+) -> list[list[torch.Tensor]]:
+    if len(output_tensors) != len(input_tensors) or not output_tensors:
+        raise ValueError("piper_relay reduce-scatter requires matching nonempty output/input lists")
+    _validate_sum_tensors([*output_tensors, *input_tensors])
+    _validate_batched_outputs(output_tensors, input_tensors)
+    sources_list: list[list[torch.Tensor]] = []
+    for output, source in zip(output_tensors, input_tensors, strict=True):
+        _validate_pair(source, output, output.numel() * world_size)
+        views = list(source.view(world_size, output.numel()).unbind(0))
+        _validate_own_slice_aliases(
+            rank, output, views,
+            "piper_relay reduce-scatter output may overlap only its exact local input slice",
+        )
+        sources_list.append(views)
+    return sources_list
+
+
+def _prepare_alltoall_single(
+    rank: int,
+    world_size: int,
+    output: torch.Tensor,
+    source: torch.Tensor,
+    output_split_sizes: Sequence[int] | None,
+    input_split_sizes: Sequence[int] | None,
+) -> tuple[list[torch.Tensor], list[torch.Tensor]]:
+    _validate_tensors([output, source])
+    if output.dtype != source.dtype:
+        raise ValueError("piper_relay all-to-all input and output dtypes must match")
+    if output.ndim < 1 or source.ndim < 1:
+        raise ValueError("piper_relay all_to_all_single requires tensors with at least one dimension")
+    if output.shape[1:] != source.shape[1:]:
+        raise ValueError("piper_relay all_to_all_single input and output trailing dimensions must match")
+    out_splits = _resolve_alltoall_splits(output, output_split_sizes, world_size)
+    in_splits = _resolve_alltoall_splits(source, input_split_sizes, world_size)
+    out_views = list(output.split(out_splits, dim=0))
+    in_views = list(source.split(in_splits, dim=0))
+    _validate_alltoall_aliases(rank, out_views, in_views)
+    return out_views, in_views
 
 
 def _single_tensor(tensors: list[torch.Tensor]) -> torch.Tensor:
@@ -1357,6 +1867,8 @@ def _validate_tensor(tensor: torch.Tensor) -> None:
         raise NotImplementedError(f"piper_relay does not support dtype {tensor.dtype}")
     if tensor.layout != torch.strided or not tensor.is_contiguous():
         raise NotImplementedError("piper_relay requires a contiguous strided tensor")
+    if tensor.is_conj() or tensor.is_neg():
+        raise NotImplementedError("piper_relay does not support conjugate or negated tensor views")
 
 
 def _validate_pair(
@@ -1418,4 +1930,4 @@ def _bytes(tensor: torch.Tensor) -> torch.Tensor:
     return tensor.reshape(-1).view(torch.uint8)
 
 
-__all__ = ["RelayOptions", "register_relay_backend"]
+__all__ = ["LocalRelay", "LocalRelayGroup", "RelayOptions", "register_relay_backend"]

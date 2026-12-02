@@ -5,6 +5,19 @@ All notable changes to Piper Offload are documented here. Versions follow the po
 
 ## [Unreleased]
 
+### Added
+
+- Added `LocalRelayGroup` and `LocalRelay` in `piper_offload.communication` for
+  single-process multi-GPU collectives (`all_gather`, `all_gather_into_tensor`,
+  `all_gather_coalesced`, `reduce_scatter`, `reduce_scatter_tensor`,
+  `reduce_scatter_coalesced`, `all_reduce`, `all_reduce_coalesced`, `all_to_all`,
+  `all_to_all_single`, `broadcast`, `scatter`, and `barrier`) backed by `SharedRelay`
+  without `torch.distributed`, Gloo, temporary shared-memory files, or CUDA IPC handles.
+  Uses in-process GPU-to-GPU P2P staging when all ranks reside on distinct P2P-capable
+  CUDA/HIP devices (`p2p=True`) and falls back automatically to one shared
+  `PinnedHostBuffer` with three-slot chunked pipelining, fused Triton FP32 SUM
+  accumulation, and foreground transfer priority over background block streaming.
+
 ### Changed
 
 - Breaking: Require `piper-kernels[triton]>=0.9.0rc2,<0.10` as a core dependency

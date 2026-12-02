@@ -1,10 +1,17 @@
-"""Linux CUDA/HIP IPC peer staging for same-machine multi-GPU collectives.
+"""Device peer staging rings for same-machine multi-GPU collectives.
 
-Exports one device buffer per rank via ``cudaIpcGetMemHandle`` /
-``hipIpcGetMemHandle`` and opens peer buffers directly into a bounded staging
-ring. Any failure during probe or handle exchange rolls back cleanly (closing
-imported peer handles across a barrier before freeing local device memory) and
-falls back to host-memory staging.
+Provides two staging implementations behind the ``PeerStagingArena`` protocol:
+
+- **Cross-process Linux IPC (``IpcArena`` / ``open_ipc_arena``):** exports one
+  device buffer per rank via ``cudaIpcGetMemHandle`` / ``hipIpcGetMemHandle``
+  and opens peer buffers directly into a bounded staging ring.
+- **In-process P2P (``LocalPeerArena`` / ``open_local_peer_arena``):** allocates
+  one device staging buffer per local rank and copies directly onto the caller's
+  ``download`` / ``upload`` CUDA/HIP streams via ``cudaMemcpyAsync`` and
+  ``cudaMemcpyPeerAsync`` (or HIP equivalents) without IPC handles or touching
+  peer devices' default streams.
+
+Any failure or unsupported topology falls back cleanly to shared host memory.
 """
 
 from __future__ import annotations
@@ -30,6 +37,7 @@ _IPC_HANDLE_SIZE = 64
 _BUS_ID_SIZE = 32
 _IPC_LAZY_ENABLE_PEER_ACCESS = 0x01
 _MEMCPY_DEFAULT = 4
+_PEER_ACCESS_ALREADY_ENABLED = 704
 _CLOSE_RENDEZVOUS_MAX_SECONDS = 5.0
 _STATUS_FALLBACK = 0
 _STATUS_OK = 1
@@ -254,6 +262,21 @@ def _device_context(device: torch.device) -> AbstractContextManager[object]:
     return nullcontext()
 
 
+class PeerStagingArena(Protocol):
+    """Per-rank device staging ring shared by cross-process IPC and in-process P2P."""
+
+    device: torch.device
+    rank: int
+
+    def copy_to_slot(self, lane: int, offset: int, src: torch.Tensor, stream: torch.cuda.Stream) -> None: ...
+
+    def copy_from_slot(
+        self, peer: int, lane: int, offset: int, dst: torch.Tensor, stream: torch.cuda.Stream,
+    ) -> None: ...
+
+    def close(self, *, broken: bool = False, timeout: timedelta = timedelta(seconds=5)) -> None: ...
+
+
 class IpcArena:
     """Per-rank device staging buffer and imported peer IPC handles for one process group."""
 
@@ -338,9 +361,9 @@ class IpcArena:
 
 @dataclass(frozen=True, slots=True)
 class IpcSlotView:
-    """Sliceable byte view over a local outgoing or peer incoming IPC staging slot."""
+    """Sliceable byte view over a local outgoing or peer incoming device staging slot."""
 
-    arena: IpcArena
+    arena: PeerStagingArena
     rank: int
     lane: int
     offset: int
@@ -524,3 +547,284 @@ def open_ipc_arena(
         raise RuntimeError("CUDA/HIP IPC initialization failed on a peer rank")
     logger.info("CUDA/HIP IPC unavailable for rank %d on %s; falling back to shared host memory", rank, device)
     return None
+
+
+class LocalPeerRuntime(Protocol):
+    """Protocol for in-process CUDA/HIP peer probing, enabling, and stream-ordered peer copies."""
+
+    def check_prior_error(self) -> None: ...
+
+    def device_can_access_peer(self, device_index: int, peer_device_index: int) -> bool: ...
+
+    def device_enable_peer_access(self, peer_device_index: int) -> bool: ...
+
+    def memcpy_async(self, dst_ptr: int, src_ptr: int, nbytes: int, stream_ptr: int) -> None: ...
+
+    def memcpy_peer_async(
+        self, dst_ptr: int, dst_device: int, src_ptr: int, src_device: int, nbytes: int, stream_ptr: int,
+    ) -> None: ...
+
+
+class DeviceLocalPeerRuntime:
+    """Bind CUDA or HIP peer-probe, peer-enable, and stream-ordered copy entry points via ctypes."""
+
+    def __init__(self, library: ctypes.CDLL, prefix: str) -> None:
+        self._library = library
+        get_last_error = getattr(library, f"{prefix}GetLastError")
+        get_last_error.argtypes = []
+        get_last_error.restype = ctypes.c_int
+        self._get_last_error = cast(Callable[[], int], get_last_error)
+
+        can_peer = getattr(library, f"{prefix}DeviceCanAccessPeer")
+        can_peer.argtypes = [ctypes.POINTER(ctypes.c_int), ctypes.c_int, ctypes.c_int]
+        can_peer.restype = ctypes.c_int
+        self._device_can_access_peer = cast(Callable[[object, int, int], int], can_peer)
+
+        enable_peer = getattr(library, f"{prefix}DeviceEnablePeerAccess")
+        enable_peer.argtypes = [ctypes.c_int, ctypes.c_uint]
+        enable_peer.restype = ctypes.c_int
+        self._device_enable_peer_access = cast(Callable[[int, int], int], enable_peer)
+
+        memcpy_async = getattr(library, f"{prefix}MemcpyAsync")
+        memcpy_async.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_size_t,
+            ctypes.c_int,
+            ctypes.c_void_p,
+        ]
+        memcpy_async.restype = ctypes.c_int
+        self._memcpy_async = cast(Callable[[int, int, int, int, int], int], memcpy_async)
+
+        memcpy_peer_async = getattr(library, f"{prefix}MemcpyPeerAsync")
+        memcpy_peer_async.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_int,
+            ctypes.c_void_p,
+            ctypes.c_int,
+            ctypes.c_size_t,
+            ctypes.c_void_p,
+        ]
+        memcpy_peer_async.restype = ctypes.c_int
+        self._memcpy_peer_async = cast(Callable[[int, int, int, int, int, int], int], memcpy_peer_async)
+
+    def check_prior_error(self) -> None:
+        code = self._get_last_error()
+        if code:
+            raise RuntimeError(f"Prior CUDA/HIP runtime work failed with error {code}")
+
+    def _clear_failed_call(self, operation: str, code: int) -> None:
+        pending = self._get_last_error()
+        if pending not in (0, code):
+            raise RuntimeError(f"CUDA/HIP runtime error {pending} while handling {operation} failure {code}")
+
+    def device_can_access_peer(self, device_index: int, peer_device_index: int) -> bool:
+        self.check_prior_error()
+        can_access = ctypes.c_int()
+        code = self._device_can_access_peer(ctypes.byref(can_access), device_index, peer_device_index)
+        if code:
+            self._clear_failed_call("device_can_access_peer", code)
+            return False
+        return bool(can_access.value)
+
+    def device_enable_peer_access(self, peer_device_index: int) -> bool:
+        """Enable P2P access from the active device to ``peer_device_index``.
+
+        Peer access is process-wide per device pair and is intentionally never
+        disabled on close so PyTorch's cached P2P state and sibling groups remain
+        valid.
+        """
+        self.check_prior_error()
+        code = self._device_enable_peer_access(peer_device_index, 0)
+        if code == 0:
+            return True
+        self._clear_failed_call("device_enable_peer_access", code)
+        return code == _PEER_ACCESS_ALREADY_ENABLED
+
+    def memcpy_async(self, dst_ptr: int, src_ptr: int, nbytes: int, stream_ptr: int) -> None:
+        if nbytes == 0:
+            return
+        code = self._memcpy_async(dst_ptr, src_ptr, nbytes, _MEMCPY_DEFAULT, stream_ptr)
+        if code:
+            self._clear_failed_call("memcpy_async", code)
+            raise RuntimeError(f"CUDA/HIP memcpyAsync failed with error {code}")
+
+    def memcpy_peer_async(
+        self, dst_ptr: int, dst_device: int, src_ptr: int, src_device: int, nbytes: int, stream_ptr: int,
+    ) -> None:
+        if nbytes == 0:
+            return
+        code = self._memcpy_peer_async(dst_ptr, dst_device, src_ptr, src_device, nbytes, stream_ptr)
+        if code:
+            self._clear_failed_call("memcpy_peer_async", code)
+            raise RuntimeError(f"CUDA/HIP memcpyPeerAsync failed with error {code}")
+
+
+def load_local_peer_runtime() -> LocalPeerRuntime | None:
+    """Return the in-process CUDA/HIP peer copy wrapper, or None when unavailable."""
+    loaded = load_device_runtime_library()
+    if loaded is None:
+        return None
+    library, prefix = loaded
+    try:
+        return DeviceLocalPeerRuntime(library, prefix)
+    except AttributeError as error:
+        logger.info("CUDA/HIP local peer runtime symbols unavailable (%s); falling back to shared host memory", error)
+        return None
+
+
+class LocalPeerArena:
+    """In-process per-rank CUDA/HIP staging ring using stream-ordered peer DMA copies.
+
+    Every rank owns a ``(buffer_count, slot_bytes)`` ``uint8`` device tensor on its
+    own accelerator and copies directly on its own ``download`` / ``upload`` streams
+    via ``cudaMemcpyAsync`` / ``cudaMemcpyPeerAsync`` (or HIP equivalents) without
+    IPC handles or touching peer devices' legacy default streams.
+    """
+
+    def __init__(
+        self,
+        device: torch.device,
+        rank: int,
+        world_size: int,
+        slot_bytes: int,
+        buffer_count: int,
+        buffers: Sequence[torch.Tensor],
+        runtime: LocalPeerRuntime,
+        *,
+        device_index: int | None = None,
+        peer_devices: Sequence[int] | None = None,
+    ) -> None:
+        self.device = device
+        self.rank = rank
+        self.world_size = world_size
+        self.slot_bytes = slot_bytes
+        self.buffer_count = buffer_count
+        self._buffers: tuple[torch.Tensor, ...] | None = tuple(buffers)
+        self._runtime = runtime
+        self._device_index = _device_index(device) if device_index is None else device_index
+        self._local_ptr = buffers[rank].data_ptr()
+        self._peer_ptrs: tuple[int, ...] = tuple(buf.data_ptr() for buf in buffers)
+        self._peer_devices: tuple[int, ...] = (
+            tuple(_device_index(buf.device) for buf in buffers)
+            if peer_devices is None
+            else tuple(peer_devices)
+        )
+
+    def _validate_slice(self, lane: int, offset: int, tensor: torch.Tensor) -> int:
+        if self._buffers is None:
+            raise RuntimeError("Local GPU P2P arena is closed")
+        if not 0 <= lane < self.buffer_count:
+            raise IndexError(f"P2P slot lane {lane} is out of bounds")
+        nbytes = tensor.nbytes
+        if offset < 0 or offset + nbytes > self.slot_bytes:
+            raise IndexError(f"P2P slot slice [{offset}, {offset + nbytes}) exceeds {self.slot_bytes}")
+        if tensor.device != self.device:
+            raise ValueError(f"Expected tensor on {self.device}, got {tensor.device}")
+        if not tensor.is_contiguous():
+            raise ValueError("P2P slot transfers require a contiguous tensor")
+        return nbytes
+
+    def copy_to_slot(self, lane: int, offset: int, src: torch.Tensor, stream: torch.cuda.Stream) -> None:
+        nbytes = self._validate_slice(lane, offset, src)
+        if nbytes == 0:
+            return
+        dst_ptr = self._local_ptr + lane * self.slot_bytes + offset
+        self._runtime.memcpy_async(dst_ptr, src.data_ptr(), nbytes, int(stream.cuda_stream))
+
+    def copy_from_slot(self, peer: int, lane: int, offset: int, dst: torch.Tensor, stream: torch.cuda.Stream) -> None:
+        if not 0 <= peer < self.world_size:
+            raise IndexError(f"P2P peer rank {peer} is out of bounds for world_size={self.world_size}")
+        if peer == self.rank:
+            raise ValueError("Cannot read local P2P slot as peer slot")
+        nbytes = self._validate_slice(lane, offset, dst)
+        if nbytes == 0:
+            return
+        src_ptr = self._peer_ptrs[peer] + lane * self.slot_bytes + offset
+        self._runtime.memcpy_peer_async(
+            dst.data_ptr(),
+            self._device_index,
+            src_ptr,
+            self._peer_devices[peer],
+            nbytes,
+            int(stream.cuda_stream),
+        )
+
+    def close(self, *, broken: bool = False, timeout: timedelta = timedelta(seconds=5)) -> None:
+        del broken, timeout
+        self._buffers = None
+
+
+def open_local_peer_arena(
+    exchange: Callable[[object, timedelta], list[object]],
+    rank: int,
+    world_size: int,
+    device: torch.device,
+    slot_bytes: int,
+    buffer_count: int,
+    timeout: timedelta,
+    *,
+    runtime: LocalPeerRuntime | None = None,
+) -> LocalPeerArena | None:
+    """Probe in-process GPU peer access across local ranks, or return None to fall back to host memory."""
+    rt = load_local_peer_runtime() if runtime is None else runtime
+    device_index = _device_index(device)
+    indices = cast(list[int], exchange(device_index, timeout))
+    if rt is None or len(set(indices)) != world_size:
+        logger.info(
+            "In-process P2P unavailable for rank %d on %s; falling back to shared host memory",
+            rank,
+            device,
+        )
+        return None
+    local_can_peer = True
+    try:
+        with _device_context(device):
+            rt.check_prior_error()
+            for peer, peer_index in enumerate(indices):
+                if peer != rank and (
+                    not rt.device_can_access_peer(device_index, peer_index)
+                    or not rt.device_enable_peer_access(peer_index)
+                ):
+                    local_can_peer = False
+                    break
+    except Exception:
+        local_can_peer = False
+    peer_ok = cast(list[bool], exchange(local_can_peer, timeout))
+    if not all(peer_ok):
+        logger.info(
+            "In-process GPU P2P unavailable for rank %d on %s; falling back to shared host memory",
+            rank,
+            device,
+        )
+        return None
+
+    local_buf: torch.Tensor | None = None
+    alloc_error: Exception | None = None
+    try:
+        with torch.inference_mode(False), _device_context(device):
+            local_buf = torch.empty((buffer_count, slot_bytes), dtype=torch.uint8, device=device)
+    except Exception as error:
+        alloc_error = error
+    results = cast(
+        list[tuple[torch.Tensor | None, bool]],
+        exchange((local_buf, alloc_error is not None), timeout),
+    )
+    if any(failed for _, failed in results):
+        local_buf = None
+        results.clear()
+        if alloc_error is not None:
+            raise alloc_error
+        raise RuntimeError("In-process GPU P2P initialization failed on a peer rank")
+    buffers = [cast(torch.Tensor, buf) for buf, _ in results]
+    return LocalPeerArena(
+        device,
+        rank,
+        world_size,
+        slot_bytes,
+        buffer_count,
+        buffers,
+        rt,
+        device_index=_device_index(device),
+        peer_devices=tuple(_device_index(buf.device) for buf in buffers),
+    )

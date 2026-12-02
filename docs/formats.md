@@ -211,8 +211,11 @@ and [_host_weights.py](../src/piper_offload/_host_weights.py). See
 [development](development.md#adding-a-quantized-weight-format) for contributing
 changes.
 
-For multi-GPU collective communication through host memory,
-[communication.py](../src/piper_offload/communication.py) documents the
-`piper_relay` `ProcessGroup` backend. Block streaming yields host transfers to
-`piper_relay` collectives via `foreground_transfer`, as
-[streaming](streaming.md#yield-to-collectives) describes.
+For multi-GPU collective communication,
+[communication.py](../src/piper_offload/communication.py) provides both
+`LocalRelayGroup` / `LocalRelay` (for single-process multi-GPU threads sharing
+one host `ModelStore` and `PinManager`, with direct in-process GPU P2P staging
+and automatic pinned-host fallback) and the multi-process `piper_relay`
+`ProcessGroup` backend. Block streaming yields host transfers to both via
+`foreground_transfer`, as [streaming](streaming.md#yield-to-collectives)
+describes.
