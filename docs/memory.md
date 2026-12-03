@@ -39,8 +39,7 @@ custom mount. If memory discovery fails, defaults fall back to zero with a
 warning. Configuration does not initialize CUDA.
 
 Set `max_pinned_bytes` to `0` to disable `host_pin_manager` registrations and the
-bounce ring (`piper_relay` staging buffers register directly outside this
-budget), or `None` to register up to available CUDA/HIP runtime capacity. Reducing
+bounce ring, or `None` to register up to available CUDA/HIP runtime capacity. Reducing
 `max_pinned_bytes` evicts idle registrations immediately (demoting eligible
 Tier 2a checkpoint copies into Tier 2b when `max_private_bytes` allows); active
 leases remain pinned until those leases close.
@@ -184,10 +183,7 @@ files stay untouched, and reads reuse a bounded streaming handle cache (up to
 Plain CPU `torch.Tensor` inputs are never pinned in place by `host_pin_manager`;
 they stay pageable on leases (`registered_bytes == 0`) and stream to CUDA
 through the sticky `PinnedBounceRing` when eligible (falling back to PyTorch's
-pageable copy otherwise). (`piper_relay` staging and shared host buffers
-register directly with CUDA/HIP on first accelerator use outside
-`host_pin_manager` budgets and unregister on teardown or slot discard, falling
-back to synchronous pageable copies if registration is unavailable or refused.)
+pageable copy otherwise).
 
 ## Custom transfers
 
@@ -247,8 +243,8 @@ acquisition stays pageable. An invalid-value refusal affects only that slab
 attempt; later requests still run. Allocation or Direct I/O read failures also
 leave affected `FileBackedTensor`s pageable. Unexpected runtime errors propagate as
 `HostRegistrationError`; errors from prior GPU work are not hidden. Failed
-unregistration of a Tier 2a slab, `PinnedBounceRing`, or relay staging
-buffer detaches the mapping from active ownership and retains the backing
-mapping safely in process memory without further retries.
+unregistration of a Tier 2a slab or `PinnedBounceRing` detaches the mapping from
+active ownership and retains the backing mapping safely in process memory
+without further retries.
 
 [Back to the README](../README.md)

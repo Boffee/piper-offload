@@ -21,7 +21,6 @@ from piper_offload import (
     ResourceStore,
 )
 from piper_offload._bound_group import BoundGroup, ParameterOverride
-from piper_offload._transfer_priority import foreground_transfer
 from piper_offload._working_set import WorkingSetState
 from piper_offload.pin_manager import host_pin_manager
 from piper_offload.residency_engine import (
@@ -961,25 +960,6 @@ class TestTraversalPrefetch:
             torch.cuda.synchronize()
 
         torch.testing.assert_close(actual, expected, atol=1e-5, rtol=1e-5)
-
-    @CUDA
-    def test_lookahead_waits_while_a_foreground_transfer_runs(self) -> None:
-        m = _make_block_model(num_blocks=2, width=8)
-        strategy = ModelOffloader.from_module(
-            m,
-            OffloadConfig(offload_paths=("transformer_blocks",)),
-        )
-        engine = residency_engine(strategy)
-        x = torch.randn(2, 8, device="cuda")
-
-        with activated_model(strategy, "cuda"), torch.no_grad():
-            with foreground_transfer("cuda"):
-                m.transformer_blocks[0](x)
-                lookahead = engine._lookahead
-                assert lookahead is not None
-                with pytest.raises(TimeoutError):
-                    lookahead.future.result(timeout=0.2)
-            lookahead.future.result(timeout=30)
 
     @CUDA
     def test_activation_inside_inference_mode_keeps_pooled_targets_mutable(self) -> None:

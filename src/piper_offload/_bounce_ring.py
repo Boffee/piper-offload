@@ -16,7 +16,6 @@ from typing import Any, Self, cast
 import torch
 
 from . import _host_memory as host_memory
-from . import _transfer_priority as transfer_priority
 from ._direct_io import AlignedSpan, DirectFileReader, align_span
 from ._host_memory import AlignedRegion
 from ._host_region import (
@@ -451,8 +450,6 @@ class PinnedBounceRing:
         src_end: int,
         device: torch.device,
         target_stream: torch.cuda.Stream,
-        *,
-        sync_immediately: bool,
     ) -> None:
         copy_enqueued = False
         recorded_ok = False
@@ -460,19 +457,15 @@ class PinnedBounceRing:
             with torch.cuda.device(device), torch.cuda.stream(target_stream):
                 dst_slice.copy_(slot.uint8_view[src_start:src_end], non_blocking=True)
                 copy_enqueued = True
-                if sync_immediately:
-                    target_stream.synchronize()
-                    recorded_ok = True
-                else:
-                    dev_index = (
-                        device.index if device.index is not None else torch.cuda.current_device()
-                    )
-                    if slot.event is None or slot.event_device_index != dev_index:
-                        slot.event = cast(torch.cuda.Event, torch.cuda.Event())
-                        slot.event_device_index = dev_index
-                    target_stream.record_event(slot.event)
-                    slot.event_pending = True
-                    recorded_ok = True
+                dev_index = (
+                    device.index if device.index is not None else torch.cuda.current_device()
+                )
+                if slot.event is None or slot.event_device_index != dev_index:
+                    slot.event = cast(torch.cuda.Event, torch.cuda.Event())
+                    slot.event_device_index = dev_index
+                target_stream.record_event(slot.event)
+                slot.event_pending = True
+                recorded_ok = True
         except BaseException:
             if copy_enqueued and not recorded_ok:
                 try:
@@ -506,13 +499,10 @@ class PinnedBounceRing:
         src_u8 = _as_flat_uint8(source)
         dst_u8 = _as_flat_uint8(destination)
         target_stream = torch.cuda.current_stream(destination.device) if stream is None else stream
-        yield_chunk = transfer_priority.background_yield_chunk_bytes(destination.device)
-        step = geom.slot_bytes if yield_chunk is None else min(geom.slot_bytes, yield_chunk)
+        step = geom.slot_bytes
 
         for pos in range(0, nbytes, step):
             chunk = min(step, nbytes - pos)
-            if yield_chunk is not None:
-                transfer_priority.wait_for_foreground_if_background(destination.device)
             slot = self._checkout_slot(blocking=True)
             assert slot is not None
             try:
@@ -524,7 +514,6 @@ class PinnedBounceRing:
                     chunk,
                     destination.device,
                     target_stream,
-                    sync_immediately=(yield_chunk is not None),
                 )
             finally:
                 self._checkin_slot(slot)
@@ -717,7 +706,6 @@ class PinnedBounceRing:
                         span.head_pad + span.data_length,
                         device,
                         target_stream,
-                        sync_immediately=False,
                     )
                 finally:
                     interrupt = self._drain_and_checkin_slot(slot, future)
@@ -747,12 +735,8 @@ class PinnedBounceRing:
         reader: DirectFileReader,
         device: torch.device,
         target_stream: torch.cuda.Stream,
-        *,
-        yielding: bool,
     ) -> None:
         for dst_pos, chunk_len, span in chunks:
-            if yielding:
-                transfer_priority.wait_for_foreground_if_background(device)
             slot = self._checkout_slot(blocking=True)
             assert slot is not None
             try:
@@ -764,7 +748,6 @@ class PinnedBounceRing:
                     span.head_pad + span.data_length,
                     device,
                     target_stream,
-                    sync_immediately=yielding,
                 )
             finally:
                 self._checkin_slot(slot)
@@ -790,12 +773,10 @@ class PinnedBounceRing:
         if geom.slot_bytes < 2 * sector or (geom.pointer % sector) != 0 or (geom.slot_bytes % sector) != 0:
             return False
 
-        yield_chunk = transfer_priority.background_yield_chunk_bytes(destination.device)
-        max_chunk = geom.slot_bytes if yield_chunk is None else max(2 * sector, min(geom.slot_bytes, yield_chunk))
-        chunks = self._build_file_chunks(source, view_offset_bytes, nbytes, max_chunk, sector)
+        chunks = self._build_file_chunks(source, view_offset_bytes, nbytes, geom.slot_bytes, sector)
         dst_u8 = _as_flat_uint8(destination)
         target_stream = torch.cuda.current_stream(destination.device) if stream is None else stream
-        if yield_chunk is not None or len(chunks) == 1 or geom.num_slots < 2:
+        if len(chunks) == 1 or geom.num_slots < 2:
             self._run_serial_chunks(
                 chunks,
                 dst_u8,
@@ -803,7 +784,6 @@ class PinnedBounceRing:
                 reader,
                 destination.device,
                 target_stream,
-                yielding=(yield_chunk is not None),
             )
             return True
 

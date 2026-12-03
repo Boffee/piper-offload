@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import contextlib
 import ctypes
 import gc
 import logging
@@ -27,7 +26,6 @@ import piper_offload._host_memory_linux as linux_memory
 import piper_offload._host_memory_windows as windows_memory
 import piper_offload._host_region as host_region_mod
 import piper_offload._host_registration as host_registration_mod
-import piper_offload._transfer_priority as transfer_priority
 import piper_offload.host_arena as host_arena_mod
 from piper_offload import LazyStateDict, FileRef, FileBackedTensor
 from piper_offload.file_tensor import _FileSlice
@@ -596,7 +594,7 @@ class TestPinnedBounceRing:
         refused_ring.close()
 
     @CUDA
-    def test_copy_pageable_to_device_dtypes_views_concurrency_and_priority(self) -> None:
+    def test_copy_pageable_to_device_dtypes_views_and_concurrency(self) -> None:
         with PinnedBounceRing(
             slot_bytes=4 * PAGE,
             num_slots=2,
@@ -641,31 +639,6 @@ class TestPinnedBounceRing:
             with ThreadPoolExecutor(max_workers=4) as pool:
                 for f in [pool.submit(run_worker, i) for i in range(4)]:
                     f.result()
-
-            # Background copy yields while foreground_transfer is active on target device.
-            fg_entered = threading.Event()
-            bg_done = threading.Event()
-            dev = torch.device("cuda:0")
-            src_bg = torch.ones(1024, dtype=torch.float32)
-            dst_bg = torch.empty_like(src_bg, device=dev)
-
-            def bg_worker() -> None:
-                fg_entered.wait(timeout=2.0)
-                with transfer_priority.background_transfers():
-                    assert ring.copy_pageable_to_device(dst_bg, src_bg)
-                bg_done.set()
-
-            t = threading.Thread(target=bg_worker)
-            t.start()
-            try:
-                with transfer_priority.foreground_transfer(dev):
-                    fg_entered.set()
-                    assert not bg_done.wait(timeout=0.05)
-                assert bg_done.wait(timeout=2.0)
-            finally:
-                t.join(timeout=2.0)
-            torch.cuda.synchronize()
-            torch.testing.assert_close(dst_bg.cpu(), src_bg, rtol=0, atol=0)
 
     @CUDA
     def test_stream_file_slice_to_device_single_pipelined_serial_and_partial(self, tmp_path: Path) -> None:
@@ -835,8 +808,8 @@ class TestPinnedBounceRing:
                     host_region_mod._RETAINED_REGIONS.pop(key, None)
 
     @CUDA
-    def test_concurrent_pipelined_streaming_no_deadlock_and_1slot_yield(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    def test_concurrent_pipelined_streaming_no_deadlock_and_1slot_serial(
+        self, tmp_path: Path
     ) -> None:
         st_path = tmp_path / "concurrent_stream.safetensors"
         tensor = torch.randn(192, 192, dtype=torch.float32)
@@ -860,23 +833,7 @@ class TestPinnedBounceRing:
         with DirectFileReader() as reader, PinnedBounceRing(slot_bytes=4 * PAGE, num_slots=1) as ring1:
             dev = torch.device("cuda:0")
             dst1 = torch.empty_like(tensor, device=dev)
-            monkeypatch.setattr(transfer_priority, "_BACKGROUND_CHUNK_BYTES", 4 * PAGE)
-            fg_ready = threading.Event()
-            bg_done = threading.Event()
-
-            def bg_stream() -> None:
-                fg_ready.wait(timeout=3.0)
-                with transfer_priority.background_transfers():
-                    assert ring1.stream_file_slice_to_device(dst1, fs, reader=reader)
-                bg_done.set()
-
-            th = threading.Thread(target=bg_stream)
-            th.start()
-            with transfer_priority.foreground_transfer(dev):
-                fg_ready.set()
-                assert not bg_done.wait(timeout=0.05)
-            th.join(timeout=5.0)
-            assert bg_done.is_set()
+            assert ring1.stream_file_slice_to_device(dst1, fs, reader=reader)
             torch.cuda.synchronize()
             torch.testing.assert_close(dst1.cpu(), tensor, rtol=0, atol=0)
 
@@ -2073,233 +2030,4 @@ class TestCleanupPr1Regressions:
         assert not backend.registered
         with ring.use() as ok_after_close:
             assert not ok_after_close
-
-
-class TestPinnedHostBuffer:
-    def test_lazy_pinning_idempotency_empty_and_close(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.setattr(
-            host_registration_mod,
-            "_load_runtime",
-            lambda: (_ for _ in ()).throw(AssertionError("init must not load CUDA")),
-        )
-        tensor = torch.empty(PAGE, dtype=torch.uint8)
-        buf = host_region_mod.PinnedHostBuffer(tensor)
-        assert not buf.pinned
-        assert buf.size == PAGE
-
-        backend = _FakeBackend()
-        monkeypatch.setattr(host_region_mod, "_DEFAULT_HOST_REGISTRATION", backend)
-        assert buf.ensure_pinned()
-        assert buf.pinned and len(backend.register_calls) == 1
-        # Repeated ensure_pinned() is a no-op; close() still unregisters on original backend.
-        assert buf.ensure_pinned()
-        assert len(backend.register_calls) == 1
-        monkeypatch.setattr(host_region_mod, "_DEFAULT_HOST_REGISTRATION", _FakeBackend())
-        assert buf.close()
-        assert not buf.pinned
-        assert backend.unregister_calls == [buf.pointer]
-        assert buf.close()
-        assert len(backend.unregister_calls) == 1
-        with pytest.raises(RuntimeError, match="already been closed"):
-            _ = buf.tensor
-        with pytest.raises(RuntimeError, match="already been closed"):
-            buf.ensure_pinned()
-
-        empty = host_region_mod.PinnedHostBuffer(torch.empty(0, dtype=torch.uint8), backend=backend)
-        assert empty.ensure_pinned()
-        assert empty.close()
-        assert len(backend.register_calls) == 1 and len(backend.unregister_calls) == 1
-
-    def test_refusal_capacity_and_unexpected_error_handling(self) -> None:
-        tensor = torch.empty(PAGE, dtype=torch.uint8)
-        backend = _FakeBackend()
-        buf = host_region_mod.PinnedHostBuffer(tensor, backend=backend)
-        backend.raise_refused_error = True
-        assert not buf.ensure_pinned() and not buf.pinned
-        backend.raise_refused_error = False
-
-        backend.refuse_pointers.add(buf.pointer)
-        assert not buf.ensure_pinned() and not buf.pinned
-        backend.refuse_pointers.clear()
-
-        backend.register_errors.add(buf.pointer)
-        with pytest.raises(HostRegistrationError):
-            buf.ensure_pinned()
-        assert not buf.pinned
-        backend.register_errors.clear()
-
-        assert buf.ensure_pinned() and buf.pinned
-        assert buf.close() and backend.registered == {}
-
-    def test_unregister_failure_retains_storage_and_interrupt_preserves_retry(
-        self, caplog: pytest.LogCaptureFixture
-    ) -> None:
-        tensor = torch.empty(PAGE, dtype=torch.uint8)
-        storage = tensor.untyped_storage()
-        storage_id = id(storage)
-        ptr = storage.data_ptr()
-        del storage
-        backend = _FakeBackend()
-        backend.unregister_errors.add(ptr)
-        buf = host_region_mod.PinnedHostBuffer(tensor, backend=backend, label="test host buf")
-        del tensor
-        try:
-            assert buf.ensure_pinned()
-            with caplog.at_level(logging.WARNING):
-                assert not buf.close()
-            assert "retaining storage" in caplog.text
-            assert not buf.pinned
-            with host_region_mod._RETAINED_STORAGES_LOCK:
-                assert storage_id in host_region_mod._RETAINED_STORAGES
-            assert buf.close()
-            assert backend.unregister_calls == [ptr]
-        finally:
-            with host_region_mod._RETAINED_STORAGES_LOCK:
-                host_region_mod._RETAINED_STORAGES.pop(storage_id, None)
-
-        class _InterruptOnceBackend(_FakeBackend):
-            def __init__(self) -> None:
-                super().__init__()
-                self.interrupt = True
-
-            def unregister(self, pointer: int) -> None:
-                if self.interrupt:
-                    self.interrupt = False
-                    raise KeyboardInterrupt("injected interrupt")
-                super().unregister(pointer)
-
-        t2 = torch.empty(PAGE, dtype=torch.uint8)
-        b2 = _InterruptOnceBackend()
-        buf2 = host_region_mod.PinnedHostBuffer(t2, backend=b2)
-        assert buf2.ensure_pinned()
-        with pytest.raises(KeyboardInterrupt, match="injected interrupt"):
-            buf2.close()
-        assert buf2.pinned and buf2.pointer in b2.registered
-        assert buf2.close()
-        assert not buf2.pinned and b2.registered == {}
-
-    def test_gc_finalizer_unregisters_and_retains_on_error(self, caplog: pytest.LogCaptureFixture) -> None:
-        def make_and_drop(fail_unreg: bool) -> tuple[weakref.ref[object], _FakeBackend, int, int]:
-            tensor = torch.empty(PAGE, dtype=torch.uint8)
-            storage = tensor.untyped_storage()
-            storage_id = id(storage)
-            ptr = storage.data_ptr()
-            del storage
-            backend = _FakeBackend()
-            if fail_unreg:
-                backend.unregister_errors.add(ptr)
-            buf = host_region_mod.PinnedHostBuffer(tensor, backend=backend, label="gc host buf")
-            assert buf.ensure_pinned()
-            return weakref.ref(buf), backend, ptr, storage_id
-
-        ref1, ok_backend, _, _ = make_and_drop(False)
-        gc.collect()
-        assert ref1() is None and ok_backend.registered == {}
-
-        err_id: int | None = None
-        try:
-            with caplog.at_level(logging.WARNING):
-                ref2, err_backend, err_ptr, err_id = make_and_drop(True)
-                gc.collect()
-            assert ref2() is None
-            assert err_ptr in err_backend.registered
-            assert "GC cleanup failed" in caplog.text
-            with host_region_mod._RETAINED_STORAGES_LOCK:
-                assert err_id in host_region_mod._RETAINED_STORAGES
-        finally:
-            if err_id is not None:
-                with host_region_mod._RETAINED_STORAGES_LOCK:
-                    host_region_mod._RETAINED_STORAGES.pop(err_id, None)
-
-        class _InterruptOnceFinalizerBackend(_FakeBackend):
-            def unregister(self, pointer: int) -> None:
-                raise KeyboardInterrupt("injected finalizer interrupt")
-
-        kb_tensor = torch.empty(PAGE, dtype=torch.uint8)
-        kb_storage = kb_tensor.untyped_storage()
-        kb_id = id(kb_storage)
-        kb_state = host_region_mod._PinState(
-            storage=kb_storage,
-            pointer=kb_storage.data_ptr(),
-            size=PAGE,
-            backend=_InterruptOnceFinalizerBackend(),
-            pinned=True,
-            lock=threading.Lock(),
-        )
-        del kb_storage
-        try:
-            with pytest.raises(KeyboardInterrupt, match="injected finalizer interrupt"):
-                host_region_mod._finalize_pin_state(kb_state, "kb finalizer buf")
-            assert not kb_state.pinned and kb_state.storage is None
-            with host_region_mod._RETAINED_STORAGES_LOCK:
-                assert kb_id in host_region_mod._RETAINED_STORAGES
-        finally:
-            with host_region_mod._RETAINED_STORAGES_LOCK:
-                host_region_mod._RETAINED_STORAGES.pop(kb_id, None)
-
-    def test_non_cpu_precondition_and_cuda_device_scoping(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        with pytest.raises(ValueError, match="requires a CPU tensor"):
-            host_region_mod.PinnedHostBuffer(torch.empty(4, device="meta"), label="meta test buf")
-        if torch.cuda.is_available():
-            with pytest.raises(ValueError, match="requires a CPU tensor"):
-                host_region_mod.PinnedHostBuffer(torch.empty(4, device="cuda"), label="cuda test buf")
-
-        active_devices: list[torch.device] = []
-
-        @contextlib.contextmanager
-        def track_cuda_device(dev: object):
-            assert isinstance(dev, torch.device)
-            active_devices.append(dev)
-            try:
-                yield
-            finally:
-                active_devices.pop()
-
-        class _DeviceTrackingBackend(_FakeBackend):
-            def __init__(self) -> None:
-                super().__init__()
-                self.interrupt_next = False
-                self.register_devices: list[torch.device | None] = []
-                self.unregister_devices: list[torch.device | None] = []
-
-            def register(self, pointer: int, size: int) -> bool:
-                self.register_devices.append(active_devices[-1] if active_devices else None)
-                return super().register(pointer, size)
-
-            def unregister(self, pointer: int) -> None:
-                self.unregister_devices.append(active_devices[-1] if active_devices else None)
-                if self.interrupt_next:
-                    self.interrupt_next = False
-                    raise KeyboardInterrupt("injected device-scoped unregister interrupt")
-                super().unregister(pointer)
-
-        monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
-        monkeypatch.setattr(torch.cuda, "device", track_cuda_device)
-        target_device = torch.device("cuda", 1)
-        backend = _DeviceTrackingBackend()
-
-        buf = host_region_mod.PinnedHostBuffer(torch.empty(PAGE, dtype=torch.uint8), backend=backend)
-        assert buf.ensure_pinned(target_device)
-        assert backend.register_devices == [target_device]
-        assert buf._state.device == target_device
-
-        backend.interrupt_next = True
-        with pytest.raises(KeyboardInterrupt, match="injected device-scoped unregister interrupt"):
-            buf.close()
-        assert backend.unregister_devices == [target_device]
-        assert buf.pinned and buf._state.device == target_device
-
-        assert buf.close()
-        assert backend.unregister_devices == [target_device, target_device]
-        assert not buf.pinned and buf._state.device is None
-
-        gc_backend = _DeviceTrackingBackend()
-        buf_gc = host_region_mod.PinnedHostBuffer(torch.empty(PAGE, dtype=torch.uint8), backend=gc_backend)
-        assert buf_gc.ensure_pinned(target_device)
-        ref_gc = weakref.ref(buf_gc)
-        del buf_gc
-        gc.collect()
-        assert ref_gc() is None
-        assert gc_backend.register_devices == [target_device]
-        assert gc_backend.unregister_devices == [target_device]
 

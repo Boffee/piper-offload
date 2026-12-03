@@ -24,8 +24,7 @@ To enable the optional local Ruff, Pyright, and CPU test hooks, run
 [CI](../.github/workflows/ci.yml) runs the portable suite on Linux and Windows
 with CUDA hidden. Tests that need a GPU must mark that requirement explicitly.
 Run relevant tests on the affected hardware for transfers, scheduling,
-compilation, or quantized operations. For relay changes that depend on rank
-coordination, exercise the affected transport with multiple processes.
+compilation, or quantized operations.
 
 For performance claims, compare the same workload and configuration on the
 same hardware, checking outputs before comparing latency and allocator residency.
@@ -89,9 +88,7 @@ Keep latency and throughput measurements in [benchmarks](../benchmarks).
 | Host weights | Capture, account for, transfer, and merge `torch.Tensor`, `FileBackedTensor`, `QuantizedCheckpointTensor`, and virtual `ZeroWeight` host weights | [_host_weights.py](../src/piper_offload/_host_weights.py) |
 | Model adapters & merge | Immutable LoRA/dense/quantized adapter resources, per-path strength resolution, activation preflight, and in-place CUDA `MergeOp` execution | [adapter.py](../src/piper_offload/adapter.py), [_merge.py](../src/piper_offload/_merge.py) |
 | Pin manager | Transfer leases over `torch.Tensor` and `FileBackedTensor` sources, Tier 2a/2b file-slab cache, Direct I/O checkpoint fill, sticky bounce streaming, buffered fallback, and budget accounting | [pin_manager.py](../src/piper_offload/pin_manager.py), [_pin_stores.py](../src/piper_offload/_pin_stores.py) |
-| Transfer priority | Background host-to-device copies wait while foreground transfers move data | [_transfer_priority.py](../src/piper_offload/_transfer_priority.py) |
-| Host arena & direct I/O | Page-aligned direct file reader with 32-idle-handle `FileRef` LRU, OS host region ownership, `PinnedHostBuffer` direct host registration, Tier 2a/2b slab arena, and pinned bounce ring staging | [_direct_io.py](../src/piper_offload/_direct_io.py), [_host_region.py](../src/piper_offload/_host_region.py), [_bounce_ring.py](../src/piper_offload/_bounce_ring.py), [host_arena.py](../src/piper_offload/host_arena.py) |
-| Relay process group | Coordinate collectives, point-to-point operations, and host staging across ranks | [communication.py](../src/piper_offload/communication.py) |
+| Host arena & direct I/O | Page-aligned direct file reader with 32-idle-handle `FileRef` LRU, OS host region ownership, Tier 2a/2b slab arena, and pinned bounce ring staging | [_direct_io.py](../src/piper_offload/_direct_io.py), [_host_region.py](../src/piper_offload/_host_region.py), [_bounce_ring.py](../src/piper_offload/_bounce_ring.py), [host_arena.py](../src/piper_offload/host_arena.py) |
 | Platform host memory | Physical and cgroup memory budgets and aligned OS region allocation | [_host_memory.py](../src/piper_offload/_host_memory.py), [_host_memory_linux.py](../src/piper_offload/_host_memory_linux.py), [_host_memory_windows.py](../src/piper_offload/_host_memory_windows.py) |
 | Block compilation | Compile declared offloaded unit forwards | [block_compile.py](../src/piper_offload/block_compile.py) |
 
@@ -218,9 +215,7 @@ apply.
   view that uses it. Check where its bounds are established. The GGUF reader,
   for example, skips tokenizer metadata it never needs to decode.
 - **When can storage change hands?** Follow one interruption through cleanup
-  and the next use. For relay staging, identify what proves a copy is complete
-  before another transfer gets the buffer. Check the relevant failure case in
-  the [relay tests](../tests/test_communication.py).
+  and the next use.
 - **Does the change simplify correct use?** Identify the caller that needs
   each new option or precondition. Look for an existing owner that can enforce
   the rule once. Check any restriction on supported use against the
@@ -246,8 +241,8 @@ replaces.
   pinning, formats, dependencies, or numerical results. Describe any migration
   for callers, including Piper Engine when it updates its pin.
 - **Validation.** Give the commands run and their outcomes. Name affected
-  paths you could not exercise, such as Windows GPU or distinct-GPU relay
-  transfers. Include hardware, workload, and configuration for performance claims.
+  paths you could not exercise, such as Windows GPU transfers. Include hardware,
+  workload, and configuration for performance claims.
 
 Link related issues and PRs. For a caller-visible change, add an entry under
 **Unreleased** in `CHANGELOG.md`. Use Added, Changed, or Fixed, reusing

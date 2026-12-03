@@ -201,19 +201,6 @@ Key behaviors and contracts of [`ExpertSlabPool`](../src/piper_offload/expert_sl
   storage immutably. Treat all yielded `ExpertWave` views as strictly read-only.
   Close `pool` outside active `waves()` sessions.
 
-## Yield to collectives
-
-Weight copies and transfers of the `piper_relay` process group share PCIe/host
-transfer resources, and running both at once on the same GPU slows both. While a
-`piper_relay` process group is active in the process, lookahead streaming copies
-one tensor at a time, pipelining large contiguous tensors in 2 MiB chunks with
-at most two chunks (4 MiB) in flight on the copy stream and yielding between
-chunks (and between smaller or non-contiguous tensors), so a collective issued
-inside a unit waits for at most the queued chunks per active background copy
-stream rather than the whole tensor or unit. When no `piper_relay` process group
-is active, lookahead copies enqueue directly without per-chunk or per-tensor
-stream synchronizations.
-
 ## Compile unit forwards
 
 Compilation is optional. Add `block_compile=BlockCompileConfig()` to

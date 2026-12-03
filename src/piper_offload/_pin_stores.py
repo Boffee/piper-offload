@@ -13,7 +13,6 @@ from enum import Enum
 
 import torch
 
-from . import _transfer_priority as transfer_priority
 from . import file_tensor as _file_tensor
 from ._direct_io import DirectFileReader, DirectReadRequest
 from ._host_registration import HostRegistrationBackend
@@ -66,7 +65,7 @@ def _buffered_async_cuda_copy(
                     reuse_t = torch.frombuffer(reuse_buf, dtype=torch.uint8)
             with memoryview(reuse_buf) as base_mv, base_mv[:chunk_len] as mv:
                 _file_tensor._read_opened_exact(handle, offset + rel, mv)
-            transfer_priority.copy_host_to_device(dst_u8[rel : rel + chunk_len], reuse_t[:chunk_len])
+            dst_u8[rel : rel + chunk_len].copy_(reuse_t[:chunk_len], non_blocking=True)
             ev = torch.cuda.Event()
             ev.record(stream)
             inflight.append((ev, reuse_t, reuse_buf))

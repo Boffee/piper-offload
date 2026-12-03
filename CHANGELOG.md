@@ -11,6 +11,10 @@ All notable changes to Piper Offload are documented here. Versions follow the po
   and remove all optional extras (`gguf`, `triton`, `all`); install plain
   `piper-offload` instead of `piper-offload[gguf]`, `piper-offload[triton]`, or
   `piper-offload[all]`.
+- Breaking: Removed the experimental `piper_offload.communication` module
+  (`register_relay_backend`, `RelayOptions`, and the `piper_relay`
+  `ProcessGroup`) and background transfer yielding; use
+  `piper_kernels.collectives` for multi-GPU collectives.
 
 ## [0.11.0rc2] - 2026-12-01
 

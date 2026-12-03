@@ -1,4 +1,4 @@
-"""Tests for packed scratch staging and transfer priority."""
+"""Tests for packed scratch staging."""
 
 import pytest
 import torch
@@ -9,11 +9,6 @@ from piper_offload._host_weights import (
     _stage_packed_tensors,
     alloc_gpu_target,
     make_cpu_param,
-)
-from piper_offload._transfer_priority import (
-    _can_chunk,
-    background_transfers,
-    register_foreground_producer,
 )
 
 CUDA = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
@@ -95,12 +90,10 @@ def test_gpu_param_wraps_target_state() -> None:
 
 
 @CUDA
-def test_stage_packed_tensors_cuda_bucketing_and_background_chunking() -> None:
+def test_stage_packed_tensors_cuda_bucketing() -> None:
     nbytes = 2 * 1024 * 1024 + 512
     host = torch.randint(0, 256, (nbytes,), dtype=torch.uint8)
-    with register_foreground_producer(), background_transfers():
-        staged = _stage_packed_tensors((host,), torch.device("cuda"), non_blocking=True)
-        assert _can_chunk(staged[0], host)
-        assert staged[0].untyped_storage().nbytes() >= 3 * 1024 * 1024
-        torch.cuda.synchronize()
-        assert torch.equal(staged[0].cpu(), host)
+    staged = _stage_packed_tensors((host,), torch.device("cuda"), non_blocking=True)
+    assert staged[0].untyped_storage().nbytes() >= 3 * 1024 * 1024
+    torch.cuda.synchronize()
+    assert torch.equal(staged[0].cpu(), host)
