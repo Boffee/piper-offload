@@ -3854,11 +3854,9 @@ def test_codex1_four_thread_same_key_in_flight_event_stress(
     assert backend.registered == {}
 
 
-def test_codex2_clear_does_not_deadlock_background_bounce_and_foreground_relay(
+def test_clear_does_not_deadlock_active_bounce_and_concurrent_acquire(
     backend: FakeBackend, tmp_path: Path,
 ) -> None:
-    from piper_offload import _transfer_priority as transfer_priority
-
     manager = PinManager(
         8 * 64 * 1024,
         slab_bytes=64 * 1024,
@@ -3869,51 +3867,49 @@ def test_codex2_clear_does_not_deadlock_background_bounce_and_foreground_relay(
     )
     ring = manager._get_or_create_bounce_ring()
     assert ring is not None
-    relay_buf = _checkpoint(tmp_path, 64 * 1024, "fg_ckpt")
-    dev = torch.device("cuda", 0)
-    fg_entered = threading.Event()
-    fg_release = threading.Event()
-    bg_in_ring = threading.Event()
+    ckpt = _checkpoint(tmp_path, 64 * 1024, "concurrent_ckpt")
+    ring_entered = threading.Event()
+    ring_release = threading.Event()
+    acquire_done = threading.Event()
     errors: list[BaseException] = []
 
-    def fg_relay() -> None:
+    def concurrent_acquire() -> None:
         try:
-            with transfer_priority.foreground_transfer(dev):
-                fg_entered.set()
-                assert fg_release.wait(timeout=5)
-                with manager.acquire([relay_buf], pin=True) as lease:
-                    assert lease.registered_bytes == 64 * 1024
+            assert ring_entered.wait(timeout=5)
+            with manager.acquire([ckpt], pin=True) as lease:
+                assert lease.registered_bytes == 64 * 1024
+            acquire_done.set()
         except BaseException as exc:  # pragma: no cover
             errors.append(exc)
 
-    def bg_worker() -> None:
+    def bounce_user() -> None:
         try:
-            with transfer_priority.background_transfers(), ring.use() as ok:
+            with ring.use() as ok:
                 assert ok
-                bg_in_ring.set()
-                transfer_priority.wait_for_foreground_if_background(dev)
+                ring_entered.set()
+                assert ring_release.wait(timeout=5)
         except BaseException as exc:  # pragma: no cover
             errors.append(exc)
 
-    fg_t = threading.Thread(target=fg_relay)
-    bg_t = threading.Thread(target=bg_worker)
+    acq_t = threading.Thread(target=concurrent_acquire)
+    bg_t = threading.Thread(target=bounce_user)
     clear_t = threading.Thread(target=manager.clear)
     try:
-        fg_t.start()
-        assert fg_entered.wait(timeout=5)
         bg_t.start()
-        assert bg_in_ring.wait(timeout=5)
+        assert ring_entered.wait(timeout=5)
         clear_t.start()
         time.sleep(0.03)
-        fg_release.set()
-        fg_t.join(timeout=5)
+        acq_t.start()
+        assert acquire_done.wait(timeout=5)
+        ring_release.set()
+        acq_t.join(timeout=5)
         bg_t.join(timeout=5)
         clear_t.join(timeout=5)
-        assert not fg_t.is_alive() and not bg_t.is_alive() and not clear_t.is_alive()
+        assert not acq_t.is_alive() and not bg_t.is_alive() and not clear_t.is_alive()
         assert not errors, errors
         assert manager.stats.bounce_bytes == 0
     finally:
-        fg_release.set()
+        ring_release.set()
         manager.clear()
     assert backend.registered == {}
 

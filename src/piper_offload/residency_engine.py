@@ -19,7 +19,6 @@ from torch import nn
 from . import pin_manager as _pin_manager
 from ._bound_group import BoundGroup, GroupLoadPlan, ParameterOverride
 from ._devices import canonical_device
-from ._transfer_priority import background_transfers
 from ._working_set import WorkingSetState
 from .block_compile import BlockCompileConfig, _BlockCompileState
 from .device_transfer import DeviceTransferContext
@@ -35,9 +34,8 @@ def _stage_lookahead(
     plan: GroupLoadPlan,
     stream: torch.cuda.Stream,
 ) -> None:
-    """Run lookahead host-to-CUDA staging under background transfer priority."""
-    with background_transfers():
-        lease.stage(plan, stream, non_blocking=True)
+    """Run lookahead host-to-CUDA staging asynchronously on ``stream``."""
+    lease.stage(plan, stream, non_blocking=True)
 
 
 def _wait_for_prefetch(future: Future[None]) -> None:

@@ -200,7 +200,7 @@ execution depending on whether weights stay packed on GPU or decode into
   distributions). LoRA and dense updates apply to the transcoded active target;
   CPU activation is rejected cleanly during preflight.
 
-## Custom formats and multi-GPU relay
+## Custom formats
 
 A new quantized weight format integrates by implementing
 `piper_kernels.weights.QuantizedWeight` (its `as_storage()` / `from_storage()`
@@ -210,9 +210,3 @@ hooks) in Piper Kernels; Offload handles all subclasses automatically via
 and [_host_weights.py](../src/piper_offload/_host_weights.py). See
 [development](development.md#adding-a-quantized-weight-format) for contributing
 changes.
-
-For multi-GPU collective communication through host memory,
-[communication.py](../src/piper_offload/communication.py) documents the
-`piper_relay` `ProcessGroup` backend. Block streaming yields host transfers to
-`piper_relay` collectives via `foreground_transfer`, as
-[streaming](streaming.md#yield-to-collectives) describes.

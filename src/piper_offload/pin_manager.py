@@ -55,7 +55,6 @@ from typing import Any, Self
 import torch
 
 from . import _host_memory as host_memory
-from . import _transfer_priority as transfer_priority
 from ._host_region import _as_flat_uint8
 from ._host_registration import HostRegistrationBackend, RuntimeHostRegistration
 from ._pin_stores import (
@@ -1437,11 +1436,9 @@ class PinManager:
         if source.device.type != "cpu" or source.numel() == 0:
             destination.copy_(source, non_blocking=non_blocking)
             return
-        to_cuda = destination.device.type == "cuda"
-        if to_cuda and self._transfer_unpinned_cuda(destination, source, non_blocking=non_blocking):
-            return
-        if non_blocking and to_cuda:
-            transfer_priority.copy_host_to_device(destination, source)
+        if destination.device.type == "cuda" and self._transfer_unpinned_cuda(
+            destination, source, non_blocking=non_blocking
+        ):
             return
         destination.copy_(source, non_blocking=non_blocking)
 
@@ -1463,11 +1460,8 @@ class PinManager:
             entry = self._leased_views.get(id(source))
             if entry is not None:
                 view, _count, is_pinned = entry
-                if is_pinned:
-                    transfer_priority.copy_host_to_device(destination, view)
-                    return
-                if not self._transfer_unpinned_cuda(destination, view, non_blocking=True):
-                    transfer_priority.copy_host_to_device(destination, view)
+                if is_pinned or not self._transfer_unpinned_cuda(destination, view, non_blocking=True):
+                    destination.copy_(view, non_blocking=True)
                 return
 
         self._transfer_locked_fallback(destination, source, to_cuda=to_cuda, non_blocking=non_blocking)
@@ -1546,16 +1540,10 @@ class PinManager:
                 return
 
             if is_pinned:
-                if asynchronous:
-                    transfer_priority.copy_host_to_device(destination, view)
-                else:
-                    destination.copy_(view, non_blocking=non_blocking)
+                destination.copy_(view, non_blocking=non_blocking)
                 return
 
             if to_cuda and self._transfer_unpinned_cuda(destination, view, non_blocking=non_blocking):
-                return
-            if asynchronous:
-                transfer_priority.copy_host_to_device(destination, view)
                 return
             destination.copy_(view, non_blocking=non_blocking)
         finally:
@@ -1740,7 +1728,7 @@ class PinManager:
             if to_cuda and non_blocking:
                 stream = torch.cuda.current_stream(destination.device)
                 try:
-                    transfer_priority.copy_host_to_device(destination, staged)
+                    destination.copy_(staged, non_blocking=True)
                     ev = torch.cuda.Event()
                     ev.record(stream)
                 except BaseException:
