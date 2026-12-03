@@ -179,30 +179,6 @@ class TestBlockCompileConfig:
         finally:
             offloader.deactivate()
 
-    def test_piper_convrot_compile_options_reach_every_block(
-        self,
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        piper_kernels_mod = pytest.importorskip("piper_kernels")
-        compiler_options = piper_kernels_mod.compile_options({"max_autotune": True})
-        spy = _CompileSpy()
-        monkeypatch.setattr(torch, "compile", spy)
-
-        offloader = _make_offloader(
-            _BlockModel(),
-            block_compile=BlockCompileConfig(options=compiler_options),
-        )
-        try:
-            assert len(spy.calls) == 2
-            assert all(
-                kwargs["options"] == compiler_options
-                and kwargs["options"] is not compiler_options
-                and "mode" not in kwargs
-                for _fn, kwargs in spy.calls
-            )
-        finally:
-            offloader.deactivate()
-
 
 class TestCompiledForwardConstruction:
     def test_aliased_block_module_is_compiled_once(

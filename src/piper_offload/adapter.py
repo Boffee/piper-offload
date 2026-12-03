@@ -16,7 +16,6 @@ from types import MappingProxyType
 from typing import Literal, Self
 
 import torch
-from piper_kernels.weights import QuantizedWeight
 
 from ._host_weights import (
     HostWeight,
@@ -29,7 +28,7 @@ from ._host_weights import (
 )
 from .file_tensor import FileBackedTensor
 from .pin_manager import HostSource
-from .quantized_checkpoint_tensor import QuantizedCheckpointTensor
+from .quantized_checkpoint_tensor import QuantizedCheckpointTensor, is_quantized_weight
 
 __all__ = [
     "Adapter",
@@ -424,7 +423,7 @@ def _validate_dense_entry(
             if not rep.is_floating_point():
                 raise ValueError(f"Adapter entry {name!r} must be floating-point; got {rep.dtype}.")
             return source
-        if isinstance(rep, QuantizedWeight):
+        if is_quantized_weight(rep):
             _validate_quantized_compute_dtype(name, validate_quantized_active_dtype(rep), dtype=dtype)
             return source
         raise ValueError(f"Adapter entry {name!r} has unsupported tensor type {type(rep).__name__}.")

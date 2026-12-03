@@ -7,11 +7,8 @@ from typing import Any, cast
 import pytest
 import torch
 import torch.nn.functional as F
-from piper_kernels.weights import QuantizedWeight
+from piper_kernels.weights import ConvRotInt8Tensor, ConvRotTrellisTensor, QuantizedWeight
 from piper_kernels.weights._views import register_view_ops
-from piper_kernels.weights.convrot.int8 import ConvRotInt8Tensor
-from piper_kernels.weights.convrot.trellis import ConvRotTrellisTensor
-from piper_kernels.weights.nvfp4 import PiperNVFP4Tensor
 from torch import nn
 
 from piper_offload import (
@@ -40,6 +37,13 @@ from tests.conftest import activated_model, offloaded_units, resident_instance
 CUDA = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 
 
+def _row_offsets(widths: list[int]) -> torch.Tensor:
+    w = torch.tensor(widths, dtype=torch.int32)
+    out = torch.zeros(len(widths) + 1, dtype=torch.int32)
+    torch.cumsum(w, dim=0, out=out[1:])
+    return out
+
+
 def _make_trellis_weight(
     out_features: int = 32,
     in_features: int = 128,
@@ -49,7 +53,7 @@ def _make_trellis_weight(
     block_size: int = 16,
     group_size: int = 64,
     logical_dtype: torch.dtype = torch.bfloat16,
-    row_widths: torch.Tensor | None = None,
+    row_offsets: torch.Tensor | None = None,
     act_per_tensor_scale: torch.Tensor | None = None,
     seed: int = 0,
 ) -> ConvRotTrellisTensor:
@@ -59,9 +63,9 @@ def _make_trellis_weight(
     scale = (
         torch.rand((out_features, 1), generator=gen, dtype=torch.float32) * 0.5 + 0.25
     )
-    if row_widths is None:
+    if row_offsets is None:
         resolved_bpb = (
-            ((bpw * block_size + 31) // 32) * 4 + 4
+            ((bpw * block_size + 31) // 32) * 4
             if bytes_per_block is None
             else bytes_per_block
         )
@@ -69,7 +73,7 @@ def _make_trellis_weight(
             0, 256, (out_features, blocks_per_row, resolved_bpb), generator=gen, dtype=torch.uint8
         )
     else:
-        total_bytes = int(row_widths.sum().item()) * blocks_per_row
+        total_bytes = int((row_offsets[-1] - row_offsets[0]).item()) * blocks_per_row
         bitstreams = torch.randint(0, 256, (total_bytes,), generator=gen, dtype=torch.uint8)
     return ConvRotTrellisTensor.from_quantized(
         bitstreams,
@@ -78,9 +82,17 @@ def _make_trellis_weight(
         block_size=block_size,
         group_size=group_size,
         logical_dtype=logical_dtype,
-        row_widths=row_widths,
+        row_offsets=row_offsets,
         act_per_tensor_scale=act_per_tensor_scale,
     )
+
+
+class _TrellisLinear(nn.Linear):
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        weight = self.weight
+        if isinstance(weight.data, ConvRotTrellisTensor) and not weight.is_cuda:
+            return F.linear(x, weight.data.dequantize(), self.bias)
+        return F.linear(x, weight, self.bias)
 
 
 class _TrellisNet(nn.Module):
@@ -94,7 +106,7 @@ class _TrellisNet(nn.Module):
         super().__init__()
         self.blocks = nn.ModuleList()
         for w in weights:
-            lin = nn.Linear(in_features, out_features, bias=False, device="meta")
+            lin = _TrellisLinear(in_features, out_features, bias=False, device="meta")
             lin.weight = nn.Parameter(w, requires_grad=False)
             self.blocks.append(lin)
         self.eval().requires_grad_(False)
@@ -192,8 +204,8 @@ def _capture_quantized(weight: QuantizedWeight) -> QuantizedCheckpointTensor:
 class TestConvRotTrellisOffload:
     def test_selection_host_param_and_metadata_signatures(self) -> None:
         uniform = _make_trellis_weight(32, 128, bpw=3, group_size=64, block_size=16, seed=1)
-        var_rw = torch.tensor([8, 12, 16, 12, 8] * 6 + [12, 16], dtype=torch.uint8)
-        variable = _make_trellis_weight(32, 128, group_size=64, block_size=16, row_widths=var_rw, seed=1)
+        var_ro = _row_offsets([4, 8, 12, 8, 4] * 6 + [8, 12])
+        variable = _make_trellis_weight(32, 128, group_size=64, block_size=16, row_offsets=var_ro, seed=1)
 
         for weight, expected_slots in ((uniform, 3), (variable, 4)):
             assert not requires_activation(weight)
@@ -226,8 +238,8 @@ class TestConvRotTrellisOffload:
     @pytest.mark.parametrize("bpw", [2, 3, 4, 5, 6])
     def test_cpu_offloader_resident_and_streaming_parity(self, bpw: int) -> None:
         w0 = _make_trellis_weight(64, 64, bpw=bpw, group_size=64, seed=10 + bpw)
-        rw = torch.tensor([8, 12, 16, 12, 8] * 12 + [8, 12, 16, 12], dtype=torch.uint8)
-        w1 = _make_trellis_weight(64, 64, group_size=64, row_widths=rw, seed=20 + bpw)
+        ro = _row_offsets([4, 8, 12, 8, 4] * 12 + [4, 8, 12, 8])
+        w1 = _make_trellis_weight(64, 64, group_size=64, row_offsets=ro, seed=20 + bpw)
 
         proto = _TrellisNet(out_features=64, in_features=64, weights=[w0, w1])
         x = torch.randn(3, 64, dtype=torch.bfloat16)
@@ -250,20 +262,20 @@ class TestConvRotTrellisOffload:
             assert not shell.blocks[0].weight.is_meta
 
     def test_tied_weights_store_and_model_cache_lifecycle(self) -> None:
-        rw = torch.tensor([8, 12, 16, 12, 8] * 6 + [8, 16], dtype=torch.uint8)
-        shared = _make_trellis_weight(32, 64, group_size=64, row_widths=rw, seed=7)
+        ro = _row_offsets([4, 8, 12, 8, 4] * 6 + [4, 12])
+        shared = _make_trellis_weight(32, 64, group_size=64, row_offsets=ro, seed=7)
 
         class TiedModel(nn.Module):
             def __init__(self, w: torch.Tensor) -> None:
                 super().__init__()
-                self.a = nn.Linear(64, 32, bias=False, device="meta")
-                self.b = nn.Linear(64, 32, bias=False, device="meta")
+                self.a = _TrellisLinear(64, 32, bias=False, device="meta")
+                self.b = _TrellisLinear(64, 32, bias=False, device="meta")
                 self.a.weight = nn.Parameter(w, requires_grad=False)
                 self.b.weight = self.a.weight
                 self.eval().requires_grad_(False)
 
             def forward(self, x: torch.Tensor) -> torch.Tensor:
-                return F.linear(x, self.a.weight) + F.linear(x, self.b.weight)
+                return self.a(x) + self.b(x)
 
         proto = TiedModel(shared)
         x = torch.randn(2, 64, dtype=torch.bfloat16)
@@ -283,7 +295,7 @@ class TestConvRotTrellisOffload:
         cache = ModelCache()
         spec = ModelSpec(
             key="trellis",
-            factory=lambda: TiedModel(_make_trellis_weight(32, 64, group_size=64, row_widths=rw, seed=7)),
+            factory=lambda: TiedModel(_make_trellis_weight(32, 64, group_size=64, row_offsets=ro, seed=7)),
         )
         with cache.use(spec, device="cpu") as cached, torch.inference_mode():
             torch.testing.assert_close(cached(x), expected, rtol=0, atol=0)
@@ -295,19 +307,23 @@ class TestConvRotTrellisOffload:
         weights = [
             _make_trellis_weight(64, 64, bpw=bpw, group_size=64, seed=30 + bpw) for bpw in (2, 3, 4, 5, 6)
         ]
-        rw = torch.tensor([8, 12, 16, 12, 8] * 12 + [8, 12, 16, 12], dtype=torch.uint8)
-        weights.append(_make_trellis_weight(64, 64, group_size=64, row_widths=rw, seed=40))
+        ro = _row_offsets([4, 8, 12, 8, 4] * 12 + [4, 8, 12, 8])
+        weights.append(_make_trellis_weight(64, 64, group_size=64, row_offsets=ro, seed=40))
 
         model = _TrellisNet(out_features=64, in_features=64, weights=weights)
         x = torch.randn(2, 64, dtype=torch.bfloat16)
         with torch.inference_mode():
-            cpu_linear_refs = [F.linear(x, b.weight.data) for b in model.blocks]
-            cpu_deq_refs = [
-                F.linear(x, cast(ConvRotTrellisTensor, b.weight.data).dequantize()) for b in model.blocks
-            ]
+            int8_refs: list[torch.Tensor] = []
+            deq_refs: list[torch.Tensor] = []
             gpu_expected = x.cuda()
             for b in model.blocks:
-                gpu_expected = F.linear(gpu_expected, cast(ConvRotTrellisTensor, b.weight.data).cuda())
+                w_cpu = cast(ConvRotTrellisTensor, b.weight.data)
+                deq_refs.append(w_cpu.dequantize())
+                w_cuda = w_cpu.cuda()
+                int8_target = w_cuda.empty_active(ConvRotInt8Tensor, device="cuda")
+                w_cuda.transcode_into(int8_target)
+                int8_refs.append(F.linear(x.cuda(), int8_target).cpu())
+                gpu_expected = F.linear(gpu_expected, w_cuda)
             gpu_expected = gpu_expected.cpu()
 
         store = ModelStore.from_module(model)
@@ -324,10 +340,10 @@ class TestConvRotTrellisOffload:
                 actual = active(x.cuda()).cpu()
                 torch.testing.assert_close(actual, gpu_expected, rtol=0, atol=0)
                 if cfg is None:
-                    for b, lin_ref, deq_ref in zip(active.blocks, cpu_linear_refs, cpu_deq_refs, strict=True):
-                        gpu_out = F.linear(x.cuda(), b.weight).cpu()
-                        torch.testing.assert_close(gpu_out, lin_ref, rtol=2e-2, atol=2e-2)
-                        torch.testing.assert_close(gpu_out, deq_ref, rtol=5e-2, atol=5e-2)
+                    for b, int8_ref, deq_ref in zip(active.blocks, int8_refs, deq_refs, strict=True):
+                        gpu_w = cast(ConvRotTrellisTensor, b.weight.data)
+                        torch.testing.assert_close(gpu_w.dequantize().cpu(), deq_ref, rtol=0, atol=0)
+                        torch.testing.assert_close(F.linear(x.cuda(), b.weight).cpu(), int8_ref, rtol=0, atol=0)
             assert not shell.blocks[0].weight.is_meta
 
         cache = ModelCache()
@@ -341,24 +357,29 @@ class TestConvRotTrellisOffload:
         cache.clear()
 
     def test_parameter_value_update_cpu_and_cuda(self) -> None:
-        rw = torch.tensor([8, 12, 16, 12] * 8, dtype=torch.uint8)
-        w_new = _make_trellis_weight(32, 64, group_size=64, row_widths=rw, seed=52)
+        ro = _row_offsets([4, 8, 12, 8] * 8)
+        w_new = _make_trellis_weight(32, 64, group_size=64, row_offsets=ro, seed=52)
 
         model = nn.Module()
         model.w = nn.Parameter(torch.empty((32, 64), dtype=torch.bfloat16, device="meta"), requires_grad=False)
         model.requires_grad_(False)
         x = torch.randn(2, 64, dtype=torch.bfloat16)
         with torch.inference_mode():
-            expected_deq = F.linear(x, w_new.dequantize())
+            expected_deq = w_new.dequantize()
 
         val_adapter = Adapter.from_state_dict({"w": w_new})
         if torch.cuda.is_available():
             offloader = ModelOffloader.from_module(model)
-            expected_cuda = F.linear(x.cuda(), w_new.cuda()).cpu()
+            w_cuda = w_new.cuda()
+            int8_target = w_cuda.empty_active(ConvRotInt8Tensor, device="cuda")
+            w_cuda.transcode_into(int8_target)
+            expected_cuda = F.linear(x.cuda(), w_cuda).cpu()
+            expected_int8 = F.linear(x.cuda(), int8_target).cpu()
             with activated_model(offloader, "cuda", adapters=[val_adapter], adapter_strengths=[1.0]):
                 assert isinstance(model.w.data, ConvRotTrellisTensor) and model.w.is_cuda
+                torch.testing.assert_close(model.w.data.dequantize().cpu(), expected_deq, rtol=0, atol=0)
                 torch.testing.assert_close(F.linear(x.cuda(), model.w).cpu(), expected_cuda, rtol=0, atol=0)
-                torch.testing.assert_close(F.linear(x.cuda(), model.w).cpu(), expected_deq, rtol=2e-2, atol=2e-2)
+                torch.testing.assert_close(F.linear(x.cuda(), model.w).cpu(), expected_int8, rtol=0, atol=0)
 
     def test_preflight_rejections_preserve_sibling_weights(self) -> None:
         w = _make_trellis_weight(32, 64, bpw=4, group_size=64, seed=61)
@@ -416,10 +437,10 @@ class TestConvRotTrellisOffload:
 
     def test_non_integer_bpw_byte_accounting_and_scaled_value_rejection(self) -> None:
         w_frac = _make_trellis_weight(
-            32, 64, bytes_per_block=24, block_size=64, group_size=64, seed=105
+            32, 64, bytes_per_block=20, block_size=64, group_size=64, seed=105
         )
-        rw = torch.tensor([20, 24, 36, 52] * 8, dtype=torch.uint8)
-        w_var = _make_trellis_weight(32, 64, block_size=64, group_size=64, row_widths=rw, seed=106)
+        ro = _row_offsets([16, 20, 32, 48] * 8)
+        w_var = _make_trellis_weight(32, 64, block_size=64, group_size=64, row_offsets=ro, seed=106)
         for w in (w_frac, w_var):
             hw = _capture_quantized(w)
             expected_bytes = sum(t.nbytes for t in storage_sources(hw))
@@ -610,17 +631,47 @@ class TestCustomQuantizedWeightSubclass:
             torch.testing.assert_close(net.plain.weight, plain_before)
 
     def test_optional_slot_tensor_id_isolation_and_subclass_defense_in_depth(self) -> None:
+        class _TwoOptionalSlotsWeight(QuantizedWeight):
+            tensor_data_names = ["qdata", "scale"]
+            optional_tensor_data_names = ["slot_a", "slot_b"]
+            tensor_attribute_names = ["dtype"]
+
+            qdata: torch.Tensor
+            scale: torch.Tensor
+            slot_a: torch.Tensor | None
+            slot_b: torch.Tensor | None
+
+            @staticmethod
+            def __new__(
+                cls,
+                qdata: torch.Tensor,
+                scale: torch.Tensor,
+                dtype: torch.dtype,
+                slot_a: torch.Tensor | None = None,
+                slot_b: torch.Tensor | None = None,
+            ) -> _TwoOptionalSlotsWeight:
+                self = cast(
+                    _TwoOptionalSlotsWeight,
+                    torch.Tensor._make_wrapper_subclass(cls, tuple(qdata.shape), dtype=dtype, device=qdata.device),
+                )
+                self.qdata = qdata
+                self.scale = scale
+                self.slot_a = slot_a
+                self.slot_b = slot_b
+                return self
+
+            def _validate_storage_for_export(self) -> None:
+                pass
+
+            def dequantize(self) -> torch.Tensor:
+                return self.qdata.to(self.dtype) * self.scale.to(self.dtype)
+
         torch.manual_seed(111)
-        base = PiperNVFP4Tensor.from_hp(
-            torch.randn(16, 64, dtype=torch.bfloat16), is_swizzled_scales=False
-        )
+        qdata = torch.randint(-4, 5, (16, 64), dtype=torch.int8)
+        scale = torch.ones((16, 1), dtype=torch.float32)
         shared_scalar = torch.tensor(0.5, dtype=torch.float32)
-        w1 = PiperNVFP4Tensor(
-            base.qdata, base.scale, base.block_size, base.dtype, shared_scalar, None, False, None
-        )
-        w2 = PiperNVFP4Tensor(
-            base.qdata, base.scale, base.block_size, base.dtype, None, shared_scalar, False, None
-        )
+        w1 = _TwoOptionalSlotsWeight(qdata, scale, torch.bfloat16, slot_a=shared_scalar, slot_b=None)
+        w2 = _TwoOptionalSlotsWeight(qdata, scale, torch.bfloat16, slot_a=None, slot_b=shared_scalar)
         assert tensor_id(w1) != tensor_id(w2)
         assert target_layout(w1) != target_layout(w2)
 
@@ -633,10 +684,10 @@ class TestCustomQuantizedWeightSubclass:
         )
         offloader = store.bind(shell, config=OffloadConfig(offload_paths=("blocks",)))
         with activated_model(offloader, "cpu") as active:
-            first = cast(PiperNVFP4Tensor, active.blocks[0].weight.data)
-            second = cast(PiperNVFP4Tensor, active.blocks[1].weight.data)
-            assert first.per_tensor_scale is not None and first.act_per_tensor_scale is None
-            assert second.per_tensor_scale is None and second.act_per_tensor_scale is not None
+            first = cast(_TwoOptionalSlotsWeight, active.blocks[0].weight.data)
+            second = cast(_TwoOptionalSlotsWeight, active.blocks[1].weight.data)
+            assert first.slot_a is not None and first.slot_b is None
+            assert second.slot_a is None and second.slot_b is not None
 
         class _NoContigCheckWeight(QuantizedWeight):
             tensor_data_names = ["qdata", "scale"]
@@ -694,32 +745,14 @@ class TestCustomQuantizedWeightSubclass:
 
                 return WeightCapabilities(direct_execution=True)
 
-        class _NonUpdatableNVFP4(PiperNVFP4Tensor):
-            @property
-            def capabilities(self):
-                from piper_kernels.weights import WeightCapabilities
-
-                return WeightCapabilities(direct_execution=True)
-
         base_int8 = ConvRotInt8Tensor.from_hp(
             torch.randn(16, 64, dtype=torch.bfloat16), group_size=64
         )
         sub_int8 = _NonUpdatableInt8(
             base_int8.qdata, base_int8.scale, base_int8.group_size, base_int8.dtype
         )
-        base_nv = PiperNVFP4Tensor.from_hp(
-            torch.randn(16, 64, dtype=torch.bfloat16), is_swizzled_scales=False
-        )
-        sub_nv = _NonUpdatableNVFP4(
-            base_nv.qdata,
-            base_nv.scale,
-            base_nv.block_size,
-            base_nv.dtype,
-            is_swizzled_scales=False,
-        )
-        for sub_weight in (sub_int8, sub_nv):
-            caps = merge_capabilities(sub_weight)
-            assert not caps.addmm and not caps.add
+        caps = merge_capabilities(sub_int8)
+        assert not caps.addmm and not caps.add
 
         calls = 0
         orig_as_storage = QuantizedWeight.as_storage
@@ -734,7 +767,7 @@ class TestCustomQuantizedWeightSubclass:
 
         monkeypatch.setattr(QuantizedWeight, "as_storage", counted_as_storage)
         trellis_w = _make_trellis_weight(32, 128, bpw=3, block_size=16, group_size=64, seed=5)
-        for weight in (base_nv, trellis_w):
+        for weight in (base_int8, trellis_w):
             for op in (
                 tensor_id,
                 _capture_quantized,

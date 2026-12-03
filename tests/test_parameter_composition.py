@@ -327,7 +327,7 @@ def test_adapter_rejects_trainable_and_tied_targets() -> None:
 
 
 @CUDA
-@pytest.mark.parametrize("kind", ["piper-nvfp4", "piper-convrot-int8", "piper-convrot-nvfp4"])
+@pytest.mark.parametrize("kind", ["piper-convrot-int8"])
 @pytest.mark.parametrize("value_scale", [1.0, -0.5])
 def test_quantized_composition_encodes_once(
     kind: str,
@@ -367,17 +367,14 @@ def test_quantized_composition_encodes_once(
     ):
         actual = param_representation(model.p.weight).dequantize().cpu()
         expected = base.float() * value_scale + 0.5 * (b.float() @ a.float() + dense.float())
-        if kind == "piper-convrot-int8":
-            rtol, atol = 0.05, max(base.abs().max().item() * 0.02, 0.02)
-        else:
-            rtol, atol = 0.15, max(base.abs().max().item() * 0.2, 0.2)
+        rtol, atol = 0.05, max(base.abs().max().item() * 0.02, 0.02)
         torch.testing.assert_close(actual.float(), expected, rtol=rtol, atol=atol)
     assert calls == [None]
     torch.testing.assert_close(source.dequantize().cpu(), base)
 
 
 @CUDA
-@pytest.mark.parametrize("kind", ["piper-nvfp4", "piper-convrot-int8", "piper-convrot-nvfp4"])
+@pytest.mark.parametrize("kind", ["piper-convrot-int8"])
 @pytest.mark.usefixtures("forbid_dense_merge")
 def test_scaled_quantized_weight_with_loras_uses_one_native_merge(
     kind: str,
@@ -413,8 +410,7 @@ def test_scaled_quantized_weight_with_loras_uses_one_native_merge(
     ):
         actual = param_representation(model.p.weight).dequantize().cpu().float()
         expected = base * -0.5 + (0.25 - 0.125) * 0.25 * 0.5
-        tolerance = 0.03 if kind == "piper-convrot-int8" else 0.2
-        assert (actual - expected).abs().mean() < expected.abs().mean() * tolerance
+        assert (actual - expected).abs().mean() < expected.abs().mean() * 0.03
     assert calls == [((rows, 2), (2, cols), 1.0, -0.5)]
     torch.testing.assert_close(source.dequantize().float(), base)
 
@@ -680,7 +676,7 @@ def test_composition_failure_releases_activation_and_preserves_rounding_rng(
 
 @CUDA
 def test_scaled_quantized_lora_composition_avoids_intermediate_overflow() -> None:
-    from piper_kernels.weights.convrot.int8 import ConvRotInt8Tensor
+    from piper_kernels.weights import ConvRotInt8Tensor
 
     source = ConvRotInt8Tensor.from_hp(
         torch.full((17, 128), 40000.0, dtype=torch.float16), group_size=64

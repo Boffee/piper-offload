@@ -3,17 +3,38 @@
 from __future__ import annotations
 
 import math
+import sys
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass, field, is_dataclass
 from types import MappingProxyType
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, TypeGuard
 
 import torch
-from piper_kernels.weights import QuantizedWeight, WeightCapabilities
 
 from ._host_region import _validate_int
 from .checkpoint_tensor import narrow_range, split_ranges
 from .file_tensor import FileBackedTensor, FileRef
+
+if TYPE_CHECKING:
+    from piper_kernels.weights import QuantizedWeight, WeightCapabilities
+
+
+def _loaded_quantized_weight_cls() -> type[QuantizedWeight] | None:
+    """Return ``QuantizedWeight`` when ``piper_kernels.weights`` is already imported."""
+    mod = sys.modules.get("piper_kernels.weights")
+    return getattr(mod, "QuantizedWeight", None) if mod is not None else None
+
+
+def is_quantized_weight(value: object) -> TypeGuard[QuantizedWeight]:
+    """Return whether ``value`` is a ``piper_kernels.weights.QuantizedWeight`` instance."""
+    cls = _loaded_quantized_weight_cls()
+    return cls is not None and isinstance(value, cls)
+
+
+def is_quantized_weight_type(value: object) -> TypeGuard[type[QuantizedWeight]]:
+    """Return whether ``value`` is a ``piper_kernels.weights.QuantizedWeight`` subclass."""
+    cls = _loaded_quantized_weight_cls()
+    return cls is not None and isinstance(value, type) and issubclass(value, cls)
 
 
 def weight_capabilities(weight: QuantizedWeight) -> WeightCapabilities:
@@ -21,6 +42,8 @@ def weight_capabilities(weight: QuantizedWeight) -> WeightCapabilities:
     try:
         return weight.capabilities
     except NotImplementedError:
+        from piper_kernels.weights import WeightCapabilities  # noqa: PLC0415
+
         return WeightCapabilities(direct_execution=True)
 
 
@@ -32,7 +55,7 @@ def apply_row_slice_plan(
 ) -> tuple[dict[str, FileBackedTensor | torch.Tensor], dict[str, Any]]:
     """Slice contiguous logical rows ``[start, end)`` via ``probe.row_slice_plan()``.
 
-    Reads only ``cpu_validated_slots`` (such as variable-row ``row_widths``) when
+    Reads only ``cpu_validated_slots`` (such as variable-row ``row_offsets``) when
     file-backed, validates returned spans against slot bounds, and returns
     ``(sliced_storage, plan.metadata)``.
     """
@@ -192,7 +215,7 @@ def active_pool_layout(active_probe: torch.Tensor) -> tuple[str, tuple[object, .
             "regular",
             (tuple(active_probe.shape), active_probe.dtype, active_probe.layout),
         )
-    if isinstance(active_probe, QuantizedWeight):
+    if is_quantized_weight(active_probe):
         return ("quantized", direct_quantized_layout_signature(active_probe))
     raise TypeError(
         f"Unsupported active target type {type(active_probe).__name__!r}; "
@@ -202,7 +225,7 @@ def active_pool_layout(active_probe: torch.Tensor) -> tuple[str, tuple[object, .
 
 def active_probe_bytes(active_probe: torch.Tensor) -> int:
     """Return unique GPU storage bytes required by an active probe."""
-    if isinstance(active_probe, QuantizedWeight):
+    if is_quantized_weight(active_probe):
         tensors, _ = active_probe.as_storage()
         return sum(t.numel() * t.element_size() for t in tensors.values())
     return active_probe.numel() * active_probe.element_size()
@@ -286,7 +309,7 @@ def _resolve_active_type(
                 "QuantizedCheckpointTensor.active_type must be a torch.Tensor subclass or None, "
                 f"got {requested!r}."
             )
-        if requested is QuantizedWeight:
+        if requested is _loaded_quantized_weight_cls():
             raise ValueError(
                 "QuantizedCheckpointTensor.active_type must be a concrete torch.Tensor or QuantizedWeight "
                 "subclass, not QuantizedWeight itself."
@@ -340,12 +363,12 @@ class QuantizedCheckpointTensor:
         *,
         active_type: type[torch.Tensor] | None = None,
     ) -> None:
-        if not isinstance(wrapper_type, type) or not issubclass(wrapper_type, QuantizedWeight):
+        if not is_quantized_weight_type(wrapper_type):
             raise TypeError(
                 "QuantizedCheckpointTensor.wrapper_type must be a QuantizedWeight subclass, "
                 f"got {wrapper_type!r}."
             )
-        if wrapper_type is QuantizedWeight:
+        if wrapper_type is _loaded_quantized_weight_cls():
             raise ValueError(
                 "QuantizedCheckpointTensor.wrapper_type must be a concrete QuantizedWeight subclass, "
                 "not QuantizedWeight itself."
@@ -402,7 +425,7 @@ class QuantizedCheckpointTensor:
         gpu_target_bytes = active_probe_bytes(active_probe)
         active_capabilities = (
             weight_capabilities(active_probe)
-            if isinstance(active_probe, QuantizedWeight)
+            if is_quantized_weight(active_probe)
             else None
         )
 
@@ -466,10 +489,10 @@ class QuantizedCheckpointTensor:
     def narrow(self, dim: Literal[0], start: int, length: int) -> QuantizedCheckpointTensor:
         """Return a logical dim-0 slice ``[start, start + length)`` via ``wrapper_type.row_slice_plan()``.
 
-        Contiguous formats (including GGUF, ConvRot INT8, uniform Trellis, and
-        128-row-aligned swizzled NVFP4) advance file offsets without reading
-        weight payloads. Variable-row formats read only their small
-        ``cpu_validated_slots`` (such as ``row_widths``) when file-backed.
+        Contiguous formats (including GGUF, ConvRot INT8, and uniform Trellis)
+        advance file offsets without reading weight payloads. Variable-row
+        formats read only their small ``cpu_validated_slots`` (such as
+        ``row_offsets``) when file-backed.
         """
         s, e = narrow_range(self.shape, dim, start, length)
         new_storage, new_meta = apply_row_slice_plan(self._meta_probe(), self.storage, s, e)

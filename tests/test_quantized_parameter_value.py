@@ -26,27 +26,15 @@ def _to_dense(tensor: torch.Tensor) -> torch.Tensor:
 
 CUDA = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 
-_QUANT_KINDS = (
-    "piper-nvfp4",
-    "piper-convrot-int8",
-    "piper-convrot-nvfp4",
-)
+_QUANT_KINDS = ("piper-convrot-int8",)
 
 
 def _make_quantized(kind: str) -> torch.Tensor:
     """Build one physical representation supported by dense merge."""
-    if kind == "piper-nvfp4":
-        from tests.test_piper_nvfp4_adapter import _make_piper_nvfp4
-
-        return _make_piper_nvfp4()[0]
     if kind == "piper-convrot-int8":
         from tests.test_piper_convrot_int8_adapter import _make_convrot
 
         return _make_convrot()
-    if kind == "piper-convrot-nvfp4":
-        from tests.test_piper_convrot_nvfp4_adapter import _make_convrot_nvfp4
-
-        return _make_convrot_nvfp4()[0]
     raise AssertionError(f"unknown quant kind {kind!r}")
 
 
@@ -103,9 +91,10 @@ def test_quantized_adapter_entry_dtype_cannot_be_recast() -> None:
         Adapter.from_state_dict({"weight": source}, dtype=torch.float16)
 
 
-@pytest.mark.parametrize("kind", ["piper-nvfp4", "piper-convrot-int8", "piper-convrot-nvfp4"])
-@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=CUDA)])
-def test_scaled_native_dense_merge_preserves_storage_calibration_and_seed(kind, device):
+@CUDA
+@pytest.mark.parametrize("kind", ["piper-convrot-int8"])
+def test_scaled_native_dense_merge_preserves_storage_calibration_and_seed(kind):
+    device = "cuda"
     source = _make_quantized(kind).to(device)
     source.act_per_tensor_scale = torch.tensor(0.75, device=device)
     before = _to_dense(source).float()
@@ -116,21 +105,16 @@ def test_scaled_native_dense_merge_preserves_storage_calibration_and_seed(kind, 
     for _ in range(2):
         target = source.clone()
         names = ["qdata", "scale", "act_per_tensor_scale"]
-        if hasattr(target, "per_tensor_scale") and target.per_tensor_scale is not None:
-            names.append("per_tensor_scale")
         pointers = [getattr(target, name).data_ptr() for name in names]
         rng = torch.get_rng_state()
-        cuda_rng = torch.cuda.get_rng_state() if device == "cuda" else None
+        cuda_rng = torch.cuda.get_rng_state()
         merge_dense_(target, update, 0.25, beta=-0.5, rounding_seed=2**64 - 1)
         assert torch.equal(torch.get_rng_state(), rng)
-        if cuda_rng is not None:
-            assert torch.equal(torch.cuda.get_rng_state(), cuda_rng)
+        assert torch.equal(torch.cuda.get_rng_state(), cuda_rng)
         assert pointers == [getattr(target, name).data_ptr() for name in names]
         torch.testing.assert_close(target.act_per_tensor_scale, source.act_per_tensor_scale)
         actual = _to_dense(target).float()
-        # NVFP4's coarse code grid allows larger error than INT8.
-        tolerance = 0.03 if kind == "piper-convrot-int8" else 0.2
-        assert (actual - expected).abs().mean() < expected.abs().mean() * tolerance
+        assert (actual - expected).abs().mean() < expected.abs().mean() * 0.03
         encodings.append([getattr(target, name).clone() for name in names])
     for first, replay in zip(*encodings, strict=True):
         assert torch.equal(first.reshape(-1).view(torch.uint8), replay.reshape(-1).view(torch.uint8))

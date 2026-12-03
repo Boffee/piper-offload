@@ -4,6 +4,8 @@ import pytest
 import torch
 from torch import nn
 
+from piper_kernels.weights import QuantizedWeight, WeightCapabilities
+
 from piper_offload import (
     BlockCompileConfig,
     LazyStateDict,
@@ -17,16 +19,59 @@ from tests.conftest import activated_model, offloaded_units, residency_engine
 from tests.test_checkpoint import _write
 
 
+class _CpuQuantizedWeight(QuantizedWeight):
+    """Minimal CPU-executable QuantizedWeight for exercising CPU block compilation."""
+
+    tensor_data_names = ["qdata", "scale"]
+    tensor_attribute_names = ["dtype"]
+
+    qdata: torch.Tensor
+    scale: torch.Tensor
+
+    @staticmethod
+    def __new__(cls, qdata: torch.Tensor, scale: torch.Tensor, dtype: torch.dtype):
+        self = torch.Tensor._make_wrapper_subclass(
+            cls, tuple(qdata.shape), dtype=dtype, device=qdata.device
+        )
+        self.qdata = qdata
+        self.scale = scale
+        return self
+
+    @classmethod
+    def from_hp(cls, weight: torch.Tensor) -> _CpuQuantizedWeight:
+        scale = weight.detach().abs().amax(dim=-1, keepdim=True).clamp(min=1e-8) / 127.0
+        qdata = torch.round(weight.detach() / scale).clamp(-127, 127).to(torch.int8)
+        return cls(qdata.contiguous(), scale.to(torch.float32).contiguous(), weight.dtype)
+
+    @property
+    def capabilities(self) -> WeightCapabilities:
+        return WeightCapabilities(direct_execution=True)
+
+    def _validate_storage_for_export(self) -> None:
+        pass
+
+    def dequantize(self) -> torch.Tensor:
+        return self.qdata.to(self.dtype) * self.scale.to(self.dtype)
+
+    @classmethod
+    def __torch_function__(cls, func, types, args=(), kwargs=None):
+        if func is torch.nn.functional.linear:
+            kwargs = kwargs or {}
+            inp, weight = args[0], args[1]
+            bias = args[2] if len(args) > 2 else kwargs.get("bias")
+            return torch.nn.functional.linear(inp, weight.dequantize(), bias)
+        return super().__torch_function__(func, types, args, kwargs)
+
+
 @pytest.mark.parametrize("vram_budget_bytes", [None, 1024 * 1024 * 1024])
 def test_cpu_compilation_preserves_quantized_checkpoint_storage(
     tmp_path, monkeypatch, vram_budget_bytes
 ):
-    int8 = pytest.importorskip("piper_kernels.weights.convrot.int8")
     torch.manual_seed(2081)
     ref = _BlockModel(width=64)
     storage = {}
     for index, block in enumerate(ref.blocks):
-        weight = int8.ConvRotInt8Tensor.from_hp(block.proj.weight, group_size=16)
+        weight = _CpuQuantizedWeight.from_hp(block.proj.weight)
         block.proj.weight = nn.Parameter(weight, requires_grad=False)
         storage[f"{index}.qdata"] = weight.qdata
         storage[f"{index}.scale"] = weight.scale
@@ -41,13 +86,12 @@ def test_cpu_compilation_preserves_quantized_checkpoint_storage(
     state_dict = LazyStateDict.open(path)
     entries = {
         f"blocks.{index}.proj.weight": QuantizedCheckpointTensor(
-            int8.ConvRotInt8Tensor,
+            _CpuQuantizedWeight,
             storage={
                 "qdata": state_dict[f"{index}.qdata"],
                 "scale": state_dict[f"{index}.scale"],
             },
             metadata={
-                "group_size": 16,
                 "dtype": torch.float32,
             },
         )

@@ -6,9 +6,7 @@ import pytest
 import torch
 from torch import nn
 
-from piper_kernels.weights.convrot.int8 import ConvRotInt8Tensor
-from piper_kernels.weights.convrot.trellis import ConvRotTrellisTensor
-from piper_kernels.weights.gguf import GgufTensor
+from piper_kernels.weights import ConvRotInt8Tensor, ConvRotTrellisTensor, GgufTensor
 
 import piper_offload._bound_group as bound_group_mod
 from piper_offload import (
@@ -730,19 +728,21 @@ def _make_trellis_weight(seed: int = 0, *, variable_rows: bool = False) -> ConvR
     codes = torch.randint(0x20, 0x80, (rows, blocks), dtype=torch.uint8, generator=generator)
     scale = torch.rand(rows, 1, generator=generator) * 1e-3 + 1e-4
     if not variable_rows:
-        bitstreams = torch.randint(0, 256, (rows, blocks, 148), dtype=torch.uint8, generator=generator)
+        bitstreams = torch.randint(0, 256, (rows, blocks, 144), dtype=torch.uint8, generator=generator)
         return ConvRotTrellisTensor.from_quantized(
             bitstreams, codes, scale, block_size=256, group_size=256
         )
-    row_widths = torch.tensor([132] * 32 + [164] * 32, dtype=torch.uint8)
-    bitstreams = torch.randint(0, 256, (32 * (132 + 164),), dtype=torch.uint8, generator=generator)
+    widths = torch.tensor([128] * 32 + [160] * 32, dtype=torch.int32)
+    row_offsets = torch.zeros(rows + 1, dtype=torch.int32)
+    torch.cumsum(widths, dim=0, out=row_offsets[1:])
+    bitstreams = torch.randint(0, 256, (int(row_offsets[-1].item()) * blocks,), dtype=torch.uint8, generator=generator)
     return ConvRotTrellisTensor.from_quantized(
         bitstreams,
         codes,
         scale,
         block_size=256,
         group_size=256,
-        row_widths=row_widths,
+        row_offsets=row_offsets,
     )
 
 
@@ -886,11 +886,11 @@ class TestQuantizedMetaPlaceholderBind:
             assert torch.equal(bound.block_scales, trellis.block_scales)
             assert torch.equal(bound.scale, trellis.scale)
             if variable_rows:
-                assert bound.row_widths is not None
-                assert trellis.row_widths is not None
-                assert torch.equal(bound.row_widths, trellis.row_widths)
+                assert bound.row_offsets is not None
+                assert trellis.row_offsets is not None
+                assert torch.equal(bound.row_offsets, trellis.row_offsets)
             else:
-                assert bound.row_widths is None
+                assert bound.row_offsets is None
 
     def test_meta_host_param_accepts_bind_target_checks_stride_offset_dtype_and_layout(self) -> None:
         base = torch.empty(12, dtype=torch.bfloat16, device="meta")
@@ -944,12 +944,12 @@ class TestQuantizedMetaPlaceholderBind:
             meta_trellis_mod = nn.Module()
             meta_trellis_mod.weight = nn.Parameter(
                 ConvRotTrellisTensor.from_quantized(
-                    torch.empty(32 * (132 + 164) if variable_rows else (64, 1, 148), dtype=torch.uint8, device="meta"),
+                    torch.empty(32 * (128 + 160) if variable_rows else (64, 1, 144), dtype=torch.uint8, device="meta"),
                     torch.empty((64, 1), dtype=torch.uint8, device="meta"),
                     torch.empty((64, 1), dtype=torch.float32, device="meta"),
                     block_size=256,
                     group_size=256,
-                    row_widths=torch.empty((64,), dtype=torch.uint8, device="meta") if variable_rows else None,
+                    row_offsets=torch.empty((65,), dtype=torch.int32, device="meta") if variable_rows else None,
                 ),
                 requires_grad=False,
             )
@@ -985,7 +985,7 @@ class TestQuantizedMetaPlaceholderBind:
         return proto, weights, make_meta_skeleton
 
     def test_binds_convrot_model_store_onto_meta_skeleton(self) -> None:
-        convrot_mod = pytest.importorskip("piper_kernels.weights.convrot.int8")
+        convrot_mod = pytest.importorskip("piper_kernels.weights")
         convrot_cls = convrot_mod.ConvRotInt8Tensor
         proto, weights, make_meta_skeleton = self._build_convrot_and_meta_nets(convrot_cls)
         (_, head_q, head_s), (_, b0_q, b0_s), (_, b1_q, b1_s) = weights
@@ -1020,7 +1020,7 @@ class TestQuantizedMetaPlaceholderBind:
     def test_convrot_meta_bound_offloader_forward_parity(self) -> None:
         if not torch.cuda.is_available():
             pytest.skip("CUDA/HIP device required")
-        convrot_mod = pytest.importorskip("piper_kernels.weights.convrot.int8")
+        convrot_mod = pytest.importorskip("piper_kernels.weights")
         proto, _, make_meta_skeleton = self._build_convrot_and_meta_nets(convrot_mod.ConvRotInt8Tensor)
 
         model_store = ModelStore.from_module(proto)

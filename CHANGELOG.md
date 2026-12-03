@@ -7,10 +7,21 @@ All notable changes to Piper Offload are documented here. Versions follow the po
 
 ### Changed
 
-- Breaking: Require `piper-kernels[triton]>=0.9.0rc2,<0.10` as a core dependency
-  and remove all optional extras (`gguf`, `triton`, `all`); install plain
-  `piper-offload` instead of `piper-offload[gguf]`, `piper-offload[triton]`, or
-  `piper-offload[all]`.
+- Breaking: Require `piper-kernels>=0.9.0rc3,<0.10` as a core dependency,
+  remove all optional extras (`gguf`, `triton`, `all`), and drop removed NVFP4
+  format support; install plain `piper-offload` instead of
+  `piper-offload[gguf]`, `piper-offload[triton]`, or `piper-offload[all]`.
+  Callers using Piper Kernels weights must import `ConvRotInt8Tensor`,
+  `ConvRotTrellisTensor`, `GgufTensor`, and `QuantizedWeight` from
+  `piper_kernels.weights` (and GGUF types from `piper_kernels.weights.gguf`),
+  supply cumulative `int32 [out + 1]` `"row_offsets"` and guard-free 4-byte
+  aligned bitstreams for variable-row `ConvRotTrellisTensor` checkpoints
+  (replacing `uint8 [out]` `"row_widths"`), and run built-in ConvRot INT8 and
+  Trellis linear execution and in-place merges on a supported GPU (CPU retains
+  capture/offload, row slicing, `dequantize()`, and quantized `F.embedding`;
+  importing `piper_kernels` or opening GGUF checkpoints requires Triton 3.9+,
+  while plain PyTorch tensors, safetensors, and `MpsWeights` remain
+  Triton-free).
 - Breaking: Removed the experimental `piper_offload.communication` module
   (`register_relay_backend`, `RelayOptions`, and the `piper_relay`
   `ProcessGroup`) and background transfer yielding; use

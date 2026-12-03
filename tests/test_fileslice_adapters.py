@@ -11,8 +11,7 @@ from typing import Any, cast
 import pytest
 import torch
 import torch.nn.functional as F
-from piper_kernels.weights.convrot.int8 import ConvRotInt8Tensor
-from piper_kernels.weights.convrot.trellis import ConvRotTrellisTensor
+from piper_kernels.weights import ConvRotInt8Tensor, ConvRotTrellisTensor
 from torch import nn
 
 import piper_offload._pin_stores as pin_stores_module
@@ -47,7 +46,7 @@ def _supports_triton_trellis() -> bool:
     if not torch.cuda.is_available():
         return False
     try:
-        from piper_kernels.trellis import TrellisLayout
+        from piper_kernels.weights.trellis import TrellisLayout
 
         TrellisLayout(64, 128)
     except (ImportError, ValueError):
@@ -88,8 +87,10 @@ def _make_trellis_param(rows: int = 32, cols: int = 64, *, seed: int = 13) -> Co
     gen = torch.Generator().manual_seed(seed)
     block_size, group_size = 64, 64
     blocks = cols // block_size
-    rw = torch.tensor([20 if idx % 2 == 0 else 28 for idx in range(rows)], dtype=torch.uint8)
-    bitstreams = torch.randint(0, 256, (int(rw.sum().item()) * blocks,), dtype=torch.uint8, generator=gen)
+    rw = torch.tensor([16 if idx % 2 == 0 else 24 for idx in range(rows)], dtype=torch.int32)
+    ro = torch.zeros(rows + 1, dtype=torch.int32)
+    torch.cumsum(rw, dim=0, out=ro[1:])
+    bitstreams = torch.randint(0, 256, (int(ro[-1].item()) * blocks,), dtype=torch.uint8, generator=gen)
     codes = torch.randint(0x20, 0x80, (rows, blocks), dtype=torch.uint8, generator=gen)
     scale = torch.rand(rows, 1, generator=gen) * 1e-3 + 1e-4
     return ConvRotTrellisTensor.from_quantized(
@@ -98,7 +99,7 @@ def _make_trellis_param(rows: int = 32, cols: int = 64, *, seed: int = 13) -> Co
         scale,
         block_size=block_size,
         group_size=group_size,
-        row_widths=rw,
+        row_offsets=ro,
     )
 
 
@@ -173,8 +174,8 @@ def _build_disk_fixture(tmp_path: Path) -> _AdapterDiskFixture:
         "bad_bool": torch.tensor(True),
         "bad_inf": torch.tensor(float("inf"), dtype=torch.float32),
     }
-    assert opt_trellis.row_widths is not None
-    adapter_raw["opt_tr.rw"] = opt_trellis.row_widths
+    assert opt_trellis.row_offsets is not None
+    adapter_raw["opt_tr.ro"] = opt_trellis.row_offsets
     for slot_name, tensor in cr_tensors.items():
         adapter_raw[f"opt_cr.{slot_name}"] = tensor
 
@@ -224,7 +225,7 @@ def _trellis_entry_from_state_dict(fix: _AdapterDiskFixture) -> QuantizedCheckpo
             "bitstreams": cast(FileBackedTensor, am["opt_tr.bits"]),
             "block_scales": cast(FileBackedTensor, am["opt_tr.bscales"]),
             "scale": cast(FileBackedTensor, am["opt_tr.scale"]),
-            "row_widths": cast(FileBackedTensor, am["opt_tr.rw"]),
+            "row_offsets": cast(FileBackedTensor, am["opt_tr.ro"]),
         },
         metadata={
             "block_size": fix.opt_trellis.block_size,
@@ -741,7 +742,7 @@ def test_file_adapter_preflight_rejects_float8_and_direct_trellis_without_reads(
             "bitstreams": cast(FileBackedTensor, am["opt_tr.bits"]),
             "block_scales": cast(FileBackedTensor, am["opt_tr.bscales"]),
             "scale": cast(FileBackedTensor, am["opt_tr.scale"]),
-            "row_widths": cast(FileBackedTensor, am["opt_tr.rw"]),
+            "row_offsets": cast(FileBackedTensor, am["opt_tr.ro"]),
         },
         {
             "block_size": fix.opt_trellis.block_size,

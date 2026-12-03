@@ -39,9 +39,9 @@ def _supports_trellis_moe_cuda() -> bool:
     if not torch.cuda.is_available():
         return False
     try:
-        from piper_kernels.moe import MoEWeights, moe_ffn, prepare_moe_input
+        from piper_kernels.ops import MoEWeights, moe_ffn, prepare_input
 
-        _ = (MoEWeights, moe_ffn, prepare_moe_input)
+        _ = (MoEWeights, moe_ffn, prepare_input)
     except ImportError:
         return False
     return True
@@ -49,7 +49,7 @@ def _supports_trellis_moe_cuda() -> bool:
 
 TRELLIS_MOE_CUDA = pytest.mark.skipif(
     not _supports_trellis_moe_cuda(),
-    reason="CUDA and piper_kernels.moe required",
+    reason="CUDA and piper_kernels.ops MoE kernels required",
 )
 
 
@@ -131,30 +131,32 @@ def _build_synthetic_trellis_experts(
         blocks_per_row = in_f // block_size
         half = out_f // 2
         rwidths = torch.cat([
-            torch.full((half,), rw_lo, dtype=torch.uint8),
-            torch.full((out_f - half,), rw_hi, dtype=torch.uint8),
-        ]).contiguous()
+            torch.full((half,), rw_lo, dtype=torch.int32),
+            torch.full((out_f - half,), rw_hi, dtype=torch.int32),
+        ])
+        roffsets = torch.zeros(out_f + 1, dtype=torch.int32)
+        torch.cumsum(rwidths, dim=0, out=roffsets[1:])
         qdata = torch.randint(
-            0, 256, (int(rwidths.sum().item()) * blocks_per_row,), generator=gen, dtype=torch.uint8
+            0, 256, (int(roffsets[-1].item()) * blocks_per_row,), generator=gen, dtype=torch.uint8
         )
         bscales = torch.randint(0x20, 0x80, (out_f, blocks_per_row), generator=gen, dtype=torch.uint8)
-        scale = (torch.rand((out_f,), generator=gen, dtype=torch.float32) * 0.5 + 0.25).contiguous()
-        return qdata, bscales, scale, rwidths
+        scale = (torch.rand((out_f,), generator=gen, dtype=torch.float32) * 5e-3 + 2.5e-3).contiguous()
+        return qdata, bscales, scale, roffsets
 
     up_out = 2 * intermediate_size
     expert_dicts: list[dict[str, torch.Tensor]] = []
-    for idx, (rw_lo, rw_hi) in enumerate(((8, 12), (12, 16), (8, 12), (12, 16))):
-        uq, ubs, us, urw = _make_matrix(up_out, hidden_size, rw_lo, rw_hi, idx)
-        dq, dbs, ds, drw = _make_matrix(hidden_size, intermediate_size, rw_lo, rw_hi, idx + 16)
+    for idx, (rw_lo, rw_hi) in enumerate(((4, 8), (8, 12), (4, 8), (8, 12))):
+        uq, ubs, us, uro = _make_matrix(up_out, hidden_size, rw_lo, rw_hi, idx)
+        dq, dbs, ds, dro = _make_matrix(hidden_size, intermediate_size, rw_lo, rw_hi, idx + 16)
         expert_dicts.append({
-            "up_gate_qdata": uq,
+            "gate_up_qdata": uq,
             "down_qdata": dq,
-            "up_gate_block_scales": ubs,
+            "gate_up_block_scales": ubs,
             "down_block_scales": dbs,
-            "up_gate_scale": us,
+            "gate_up_scale": us,
             "down_scale": ds,
-            "up_gate_row_widths": urw,
-            "down_row_widths": drw,
+            "gate_up_row_offsets": uro,
+            "down_row_offsets": dro,
         })
     return expert_dicts
 
@@ -889,7 +891,7 @@ def test_cuda_zero_sync_all_resident_fast_path() -> None:
 
 @TRELLIS_MOE_CUDA
 def test_cuda_variable_byte_trellis_moe_ffn_end_to_end() -> None:
-    from piper_kernels.moe import MoEWeights, moe_ffn, prepare_moe_input
+    from piper_kernels.ops import MoEWeights, moe_ffn, prepare_input
 
     torch.manual_seed(42)
     device = torch.device("cuda")
@@ -897,9 +899,9 @@ def test_cuda_variable_byte_trellis_moe_ffn_end_to_end() -> None:
     expert_dicts = _build_synthetic_trellis_experts(
         hidden_size=hidden_size, intermediate_size=intermediate_size, block_size=block_size
     )
-    max_up_bytes = max(d["up_gate_qdata"].nbytes for d in expert_dicts)
+    max_up_bytes = max(d["gate_up_qdata"].nbytes for d in expert_dicts)
     max_down_bytes = max(d["down_qdata"].nbytes for d in expert_dicts)
-    assert expert_dicts[0]["up_gate_qdata"].nbytes < max_up_bytes
+    assert expert_dicts[0]["gate_up_qdata"].nbytes < max_up_bytes
     assert expert_dicts[0]["down_qdata"].nbytes < max_down_bytes
 
     def _pad_stack(key: str, max_bytes: int) -> torch.Tensor:
@@ -910,17 +912,17 @@ def test_cuda_variable_byte_trellis_moe_ffn_end_to_end() -> None:
         return buf
 
     full_weights = MoEWeights.from_quantized(
-        up_gate_qdata=_pad_stack("up_gate_qdata", max_up_bytes),
-        up_gate_scale=torch.stack([d["up_gate_scale"] for d in expert_dicts]).to(device),
+        gate_up_qdata=_pad_stack("gate_up_qdata", max_up_bytes),
+        gate_up_scale=torch.stack([d["gate_up_scale"] for d in expert_dicts]).to(device),
         down_qdata=_pad_stack("down_qdata", max_down_bytes),
         down_scale=torch.stack([d["down_scale"] for d in expert_dicts]).to(device),
         logical_dtype=torch.bfloat16,
         group_size=group_size,
-        up_gate_block_scales=torch.stack([d["up_gate_block_scales"] for d in expert_dicts]).to(device),
+        gate_up_block_scales=torch.stack([d["gate_up_block_scales"] for d in expert_dicts]).to(device),
         down_block_scales=torch.stack([d["down_block_scales"] for d in expert_dicts]).to(device),
-        up_gate_row_widths=torch.stack([d["up_gate_row_widths"] for d in expert_dicts]).to(device),
-        down_row_widths=torch.stack([d["down_row_widths"] for d in expert_dicts]).to(device),
-        up_gate_block_size=block_size,
+        gate_up_row_offsets=torch.stack([d["gate_up_row_offsets"] for d in expert_dicts]).to(device),
+        down_row_offsets=torch.stack([d["down_row_offsets"] for d in expert_dicts]).to(device),
+        gate_up_block_size=block_size,
         down_block_size=block_size,
     )
 
@@ -930,14 +932,14 @@ def test_cuda_variable_byte_trellis_moe_ffn_end_to_end() -> None:
     expected = moe_ffn(x, full_weights, topk_ids, topk_weights)
 
     schema = SlotSchema({
-        "up_gate_qdata": max_up_bytes,
+        "gate_up_qdata": max_up_bytes,
         "down_qdata": max_down_bytes,
-        "up_gate_block_scales": (torch.uint8, tuple(expert_dicts[0]["up_gate_block_scales"].shape)),
+        "gate_up_block_scales": (torch.uint8, tuple(expert_dicts[0]["gate_up_block_scales"].shape)),
         "down_block_scales": (torch.uint8, tuple(expert_dicts[0]["down_block_scales"].shape)),
-        "up_gate_scale": (torch.float32, tuple(expert_dicts[0]["up_gate_scale"].shape)),
+        "gate_up_scale": (torch.float32, tuple(expert_dicts[0]["gate_up_scale"].shape)),
         "down_scale": (torch.float32, tuple(expert_dicts[0]["down_scale"].shape)),
-        "up_gate_row_widths": (torch.uint8, tuple(expert_dicts[0]["up_gate_row_widths"].shape)),
-        "down_row_widths": (torch.uint8, tuple(expert_dicts[0]["down_row_widths"].shape)),
+        "gate_up_row_offsets": (torch.int32, tuple(expert_dicts[0]["gate_up_row_offsets"].shape)),
+        "down_row_offsets": (torch.int32, tuple(expert_dicts[0]["down_row_offsets"].shape)),
     })
     pin_mgr = PinManager(max_pinned_bytes=64 * 1024 * 1024, max_private_bytes=0)
     try:
@@ -952,21 +954,21 @@ def test_cuda_variable_byte_trellis_moe_ffn_end_to_end() -> None:
                 for wave in waves:
                     wave_log.append((wave.index, wave.is_hit_wave, wave.expert_ids))
                     slot_weights = MoEWeights.from_quantized(
-                        up_gate_qdata=wave.views["up_gate_qdata"],
-                        up_gate_scale=wave.views["up_gate_scale"],
+                        gate_up_qdata=wave.views["gate_up_qdata"],
+                        gate_up_scale=wave.views["gate_up_scale"],
                         down_qdata=wave.views["down_qdata"],
                         down_scale=wave.views["down_scale"],
                         logical_dtype=torch.bfloat16,
                         group_size=group_size,
-                        up_gate_block_scales=wave.views["up_gate_block_scales"],
+                        gate_up_block_scales=wave.views["gate_up_block_scales"],
                         down_block_scales=wave.views["down_block_scales"],
-                        up_gate_row_widths=wave.views["up_gate_row_widths"],
-                        down_row_widths=wave.views["down_row_widths"],
-                        up_gate_block_size=block_size,
+                        gate_up_row_offsets=wave.views["gate_up_row_offsets"],
+                        down_row_offsets=wave.views["down_row_offsets"],
+                        gate_up_block_size=block_size,
                         down_block_size=block_size,
                     )
                     if prepared is None:
-                        prepared = prepare_moe_input(x, slot_weights)
+                        prepared = prepare_input(x, slot_weights)
                     moe_ffn(
                         x, slot_weights, topk_ids, topk_weights,
                         expert_to_slot=wave.expert_to_slot, out=streamed_out,
@@ -977,7 +979,7 @@ def test_cuda_variable_byte_trellis_moe_ffn_end_to_end() -> None:
         assert wave_log == [(0, True, (0, 1)), (1, False, (2, 3))]
         torch.testing.assert_close(streamed_out, expected, rtol=3e-2, atol=3e-2)
         wave_split_out = torch.empty_like(x)
-        prep = prepare_moe_input(x, full_weights)
+        prep = prepare_input(x, full_weights)
         moe_ffn(
             x, full_weights, topk_ids, topk_weights,
             expert_to_slot=torch.tensor([0, 1, -1, -1], dtype=torch.int32, device=device),

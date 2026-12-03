@@ -16,10 +16,9 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 
 import torch
-from piper_kernels.weights import QuantizedWeight
 from torch import nn
 
 from .file_tensor import FileBackedTensor
@@ -28,9 +27,13 @@ from .quantized_checkpoint_tensor import (
     QuantizedCheckpointTensor,
     active_pool_layout,
     direct_quantized_layout_signature,
+    is_quantized_weight,
     metadata_key,
     weight_capabilities,
 )
+
+if TYPE_CHECKING:
+    from piper_kernels.weights import QuantizedWeight
 
 
 @dataclass(frozen=True, slots=True)
@@ -189,7 +192,7 @@ def _active_probe_for_weight(t: QuantizedWeight) -> torch.Tensor:
 
 def tensor_id(t: torch.Tensor) -> tuple[object, ...]:
     """Hashable identity key distinguishing tied weights from independent ones."""
-    if isinstance(t, QuantizedWeight):
+    if is_quantized_weight(t):
         tensors, metadata = _validate_quantized_weight(t)
         default_active = t.default_active_type
         active_type: type[torch.Tensor] = type(t) if default_active is None else default_active
@@ -241,7 +244,7 @@ def requires_activation(tensor: StateDictValue) -> bool:
     if isinstance(tensor, FileBackedTensor):
         return False
     rep = param_representation(tensor)
-    if isinstance(rep, QuantizedWeight):
+    if is_quantized_weight(rep):
         default_active = rep.default_active_type
         return (
             default_active is not None
@@ -280,7 +283,7 @@ def _capture_quantized_weight(t: QuantizedWeight) -> QuantizedCheckpointTensor:
 
 def _capture_live_tensor(t: torch.Tensor) -> HostWeight:
     rep = param_representation(t)
-    if isinstance(rep, QuantizedWeight):
+    if is_quantized_weight(rep):
         return _capture_quantized_weight(rep)
     if type(rep) is torch.Tensor:
         return capture_host_tensor(rep)
@@ -392,7 +395,7 @@ def logical_shape(weight: HostWeight) -> tuple[int, ...]:
     if isinstance(weight, (FileBackedTensor, QuantizedCheckpointTensor, ZeroWeight)):
         return weight.shape
     rep = param_representation(weight)
-    if isinstance(rep, QuantizedWeight) or type(rep) is torch.Tensor:
+    if is_quantized_weight(rep) or type(rep) is torch.Tensor:
         return tuple(rep.shape)
     raise NotImplementedError(f"Unsupported tensor type {type(rep).__name__!r}.")
 
@@ -402,7 +405,7 @@ def compute_dtype(weight: HostWeight) -> torch.dtype:
     if isinstance(weight, (FileBackedTensor, QuantizedCheckpointTensor, ZeroWeight)):
         return weight.dtype
     rep = param_representation(weight)
-    if isinstance(rep, QuantizedWeight):
+    if is_quantized_weight(rep):
         _validate_quantized_weight(rep)
         return _active_probe_for_weight(rep).dtype
     if type(rep) is torch.Tensor:
@@ -431,7 +434,7 @@ def target_layout(weight: HostWeight) -> tuple[object, ...]:
     if isinstance(weight, QuantizedCheckpointTensor):
         return weight._target_layout
     rep = param_representation(weight)
-    if isinstance(rep, QuantizedWeight):
+    if is_quantized_weight(rep):
         _validate_quantized_weight(rep)
         return active_pool_layout(_active_probe_for_weight(rep))
     if type(rep) is torch.Tensor:
@@ -600,7 +603,7 @@ def _alloc_gpu_tensor(
         target = weight._meta_probe().empty_active(weight.active_type, device=device)
         if type(target) is torch.Tensor:
             return target, None
-        tensors, _ = cast(QuantizedWeight, target).as_storage()
+        tensors, _ = cast("QuantizedWeight", target).as_storage()
         return target, tuple(tensors.values())
     slot_map: dict[str, torch.Tensor] = {}
     for name in weight._storage_names:
@@ -752,10 +755,10 @@ def merge_capabilities(target: HostWeight) -> MergeCapabilities:
             format_name=target.active_type.__name__,
         )
     rep = param_representation(target)
-    if isinstance(rep, QuantizedWeight):
+    if is_quantized_weight(rep):
         _validate_quantized_weight(rep)
         rep = _active_probe_for_weight(rep)
-        if isinstance(rep, QuantizedWeight):
+        if is_quantized_weight(rep):
             caps = weight_capabilities(rep)
             return MergeCapabilities(
                 addmm=caps.addmm_update,
@@ -779,7 +782,7 @@ def merge_lora_(
 ) -> None:
     """Write ``beta * target + alpha * (b @ a)`` in place."""
     rep = param_representation(target)
-    if isinstance(rep, QuantizedWeight):
+    if is_quantized_weight(rep):
         if not weight_capabilities(rep).addmm_update:
             raise ValueError(f"{type(rep).__name__} does not support in-place LoRA weight updates.")
         cast(Any, rep).addmm_(b, a, beta=beta, alpha=alpha, rounding_seed=rounding_seed)
@@ -804,7 +807,7 @@ def merge_dense_(
 ) -> None:
     """Write ``beta * target + alpha * update`` in place."""
     rep = param_representation(target)
-    if isinstance(rep, QuantizedWeight):
+    if is_quantized_weight(rep):
         if not weight_capabilities(rep).add_update:
             raise ValueError(f"{type(rep).__name__} does not support in-place dense weight updates.")
         cast(Any, rep).add_(update, alpha=alpha, beta=beta, rounding_seed=rounding_seed)

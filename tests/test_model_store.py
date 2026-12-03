@@ -291,7 +291,7 @@ class TestModelStoreCaptureAndBind:
             offloader.deactivate()
 
     def test_bind_quantized_store_onto_meta_skeleton(self) -> None:
-        convrot_mod = pytest.importorskip("piper_kernels.weights.convrot.int8")
+        convrot_mod = pytest.importorskip("piper_kernels.weights")
         convrot_cls = convrot_mod.ConvRotInt8Tensor
 
         proto = nn.Module()

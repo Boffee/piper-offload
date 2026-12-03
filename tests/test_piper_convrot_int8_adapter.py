@@ -45,7 +45,7 @@ CUDA = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 
 
 def _convrot_cls() -> type:
-    module = pytest.importorskip("piper_kernels.weights.convrot.int8")
+    module = pytest.importorskip("piper_kernels.weights")
     return module.ConvRotInt8Tensor
 
 
@@ -112,10 +112,7 @@ def test_package_import_does_not_require_torchao_or_numpy() -> None:
         "import piper_offload\n"
         "from piper_offload import QuantizedCheckpointTensor\n"
         "from piper_offload._host_weights import capture_host_param\n"
-        "from piper_kernels.weights.convrot.int8 import ConvRotInt8Tensor\n"
-        "from piper_kernels.weights.convrot.nvfp4 import ConvRotNVFP4Tensor\n"
-        "from piper_kernels.weights.convrot.trellis import ConvRotTrellisTensor\n"
-        "from piper_kernels.weights.nvfp4 import PiperNVFP4Tensor\n"
+        "from piper_kernels.weights import ConvRotInt8Tensor, ConvRotTrellisTensor, GgufTensor\n"
         "captured = capture_host_param(torch.nn.Parameter(torch.zeros(1), requires_grad=False))\n"
         "assert not isinstance(captured, QuantizedCheckpointTensor)\n"
     )
@@ -291,9 +288,10 @@ class TestPiperConvRotInt8Adapter:
         assert params["first"] is params["second"]
         assert module.first is module.second
 
+    @CUDA
     @pytest.mark.parametrize("beta", [1.0, -0.5, 0.0])
-    @pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=CUDA)])
-    def test_lora_transform_uses_piper_addmm_in_place(self, beta: float, device: str) -> None:
+    def test_lora_transform_uses_piper_addmm_in_place(self, beta: float) -> None:
+        device = "cuda"
         convrot_cls = _convrot_cls()
         rows, cols, rank = 8, 64, 4
         convrot = convrot_cls.from_hp(
@@ -328,6 +326,7 @@ class TestPiperConvRotInt8Adapter:
         assert torch.equal(param.data.qdata, expected.qdata)
         assert torch.equal(param.data.scale, expected.scale)
 
+    @CUDA
     @pytest.mark.parametrize("with_lora", [False, True])
     def test_parameter_delta_uses_piper_add_in_place(
         self,
@@ -336,15 +335,15 @@ class TestPiperConvRotInt8Adapter:
         convrot_cls = _convrot_cls()
         rows, cols, rank = 8, 64, 4
         convrot = convrot_cls.from_hp(
-            torch.randn(rows, cols, dtype=torch.bfloat16),
+            torch.randn(rows, cols, dtype=torch.bfloat16, device="cuda"),
             group_size=64,
         )
         param = nn.Parameter(convrot, requires_grad=False)
         dense = torch.randn(rows, cols)
         strength = -0.25
         state_dict: dict[str, torch.Tensor] = {"lin.weight": dense}
-        expected_update = torch.zeros(rows, cols, dtype=convrot.dtype)
-        expected_update.add_(dense.to(convrot.dtype), alpha=strength)
+        expected_update = torch.zeros(rows, cols, dtype=convrot.dtype, device="cuda")
+        expected_update.add_(dense.to(device="cuda", dtype=convrot.dtype), alpha=strength)
         if with_lora:
             a = torch.randn(rank, cols)
             b = torch.randn(rows, rank)
@@ -354,9 +353,9 @@ class TestPiperConvRotInt8Adapter:
                     "lin.lora_B.weight": b,
                 }
             )
-            scaled_a = a.to(convrot.dtype)
+            scaled_a = a.to(device="cuda", dtype=convrot.dtype)
             scaled_a.mul_(strength)
-            expected_update.addmm_(b.to(convrot.dtype), scaled_a)
+            expected_update.addmm_(b.to(device="cuda", dtype=convrot.dtype), scaled_a)
         expected = convrot.clone()
         expected.add_(expected_update)
         qdata_ptr = convrot.qdata.data_ptr()
@@ -390,7 +389,6 @@ class TestPiperConvRotInt8Adapter:
         )
         update = torch.randn(8, 64, dtype=torch.bfloat16)
         calls: list[tuple[float, float, int | None]] = []
-        original_add = convrot_cls.add_
 
         def recording_add(
             target: torch.Tensor,
@@ -400,14 +398,9 @@ class TestPiperConvRotInt8Adapter:
             beta: float = 1,
             rounding_seed: int | None = None,
         ) -> torch.Tensor:
+            del other
             calls.append((alpha, beta, rounding_seed))
-            return original_add(
-                target,
-                other,
-                alpha=alpha,
-                beta=beta,
-                rounding_seed=rounding_seed,
-            )
+            return target
 
         monkeypatch.setattr(convrot_cls, "add_", recording_add)
 
@@ -428,11 +421,11 @@ class TestPiperConvRotInt8Adapter:
         convrot_cls = _convrot_cls()
         source = _make_convrot()
         seeds: list[int | None] = []
-        original_add = convrot_cls.add_
 
         def recording_add(target, other, *, alpha=1, beta=1, rounding_seed=None):
+            del other, alpha, beta
             seeds.append(rounding_seed)
-            return original_add(target, other, alpha=alpha, beta=beta, rounding_seed=rounding_seed)
+            return target
 
         monkeypatch.setattr(convrot_cls, "add_", recording_add)
         adapter = Adapter.from_state_dict({"weight": source})
@@ -450,7 +443,6 @@ class TestPiperConvRotInt8Adapter:
     ) -> None:
         convrot_cls = _convrot_cls()
         rounding_seeds: list[int | None] = []
-        original_addmm = convrot_cls.addmm_
 
         def recording_addmm(
             target: torch.Tensor,
@@ -461,15 +453,9 @@ class TestPiperConvRotInt8Adapter:
             alpha: float = 1,
             rounding_seed: int | None = None,
         ) -> torch.Tensor:
+            del mat1, mat2, beta, alpha
             rounding_seeds.append(rounding_seed)
-            return original_addmm(
-                target,
-                mat1,
-                mat2,
-                beta=beta,
-                alpha=alpha,
-                rounding_seed=rounding_seed,
-            )
+            return target
 
         monkeypatch.setattr(convrot_cls, "addmm_", recording_addmm)
         weight = convrot_cls.from_hp(torch.zeros(8, 64, dtype=torch.bfloat16), group_size=64)
@@ -487,6 +473,7 @@ class TestPiperConvRotInt8Adapter:
         ovr.update.apply_parameter(param)
         assert rounding_seeds == [derive_seed("lin.weight", 0)]
 
+    @CUDA
     def test_stochastic_merge_replays(self) -> None:
         convrot_cls = _convrot_cls()
         generator = torch.Generator().manual_seed(123)
@@ -502,7 +489,9 @@ class TestPiperConvRotInt8Adapter:
         }
 
         def run() -> tuple[torch.Tensor, torch.Tensor]:
-            param = nn.Parameter(convrot_cls.from_hp(weight.clone(), group_size=64), requires_grad=False)
+            param = nn.Parameter(
+                convrot_cls.from_hp(weight.to("cuda"), group_size=64), requires_grad=False
+            )
             host = capture_host_param(param, repoint_plain=False)
             lora = Adapter.from_state_dict(
                 state_dict={key: value.clone() for key, value in state_dict.items()}
@@ -947,11 +936,10 @@ class TestPiperConvRotInt8Adapter:
         assert resident is not None
         hp1 = resident.weight_by_name["fc1.weight"].host
 
-        x = torch.randn(2, cols, dtype=torch.bfloat16)
         with torch.inference_mode():
             with activated_model(offloader, "cpu") as model:
                 assert not model.fc1.weight.is_inference()
-                assert torch.isfinite(model.fc1(x)).all()
+                assert torch.isfinite(model.fc1.weight.dequantize()).all()
             assert not shell.fc1.weight.is_inference()
             mat = materialize_cpu_param(hp1)
             assert not mat.is_inference()

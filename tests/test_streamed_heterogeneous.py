@@ -146,7 +146,7 @@ def test_cuda_morphing_pool_handles_repeated_iterations() -> None:
 
 def _convrot_int8_quantizer():
     """Return a callable that replaces a Linear's weight with ``ConvRotInt8Tensor``."""
-    convrot_mod = pytest.importorskip("piper_kernels.weights.convrot.int8")
+    convrot_mod = pytest.importorskip("piper_kernels.weights")
 
     def quantize(linear: nn.Linear) -> None:
         linear.weight = nn.Parameter(

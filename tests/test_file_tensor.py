@@ -699,8 +699,7 @@ class TestReadFileSliceBuffered:
 
 class TestCheckpointTensorProtocol:
     def test_uniform_protocol_across_torch_file_and_quantized_tensors(self, tmp_path: Path) -> None:
-        from piper_kernels.weights.convrot.int8 import ConvRotInt8Tensor
-        from piper_kernels.weights.convrot.trellis import ConvRotTrellisTensor
+        from piper_kernels.weights import ConvRotInt8Tensor, ConvRotTrellisTensor
 
         def inspect_and_partition(value: CheckpointTensor) -> tuple[tuple[int, ...], int, int, int, tuple[int, ...]]:
             first, second = value.split((2, 4), dim=0)
@@ -717,7 +716,7 @@ class TestCheckpointTensorProtocol:
         ref, offset, _ = _write_tensor_bytes(tmp_path / "dense.bin", dense)
         ft = FileBackedTensor(ref, offset, torch.bfloat16, (6, 256))
 
-        bitstreams = torch.randint(0, 256, (6, 1, 148), dtype=torch.uint8)
+        bitstreams = torch.randint(0, 256, (6, 1, 144), dtype=torch.uint8)
         block_scales = torch.randint(0x20, 0x80, (6, 1), dtype=torch.uint8)
         scale = torch.full((6, 1), 0.25, dtype=torch.float32)
         qt = QuantizedCheckpointTensor(
@@ -755,24 +754,59 @@ class TestCheckpointTensorProtocol:
             dataclasses.replace(qt, shape=(2, 256))
 
     def test_quantized_active_type_roundtrips_for_non_transcoded_storage(self) -> None:
-        from piper_kernels.weights.nvfp4 import PiperNVFP4Tensor
+        from piper_kernels.weights import QuantizedWeight, RowSlicePlan, SlotSpan, WeightCapabilities
 
-        base = PiperNVFP4Tensor.from_hp(
-            torch.randn(16, 64, dtype=torch.bfloat16), is_swizzled_scales=False
+        class _NonDirectWeight(QuantizedWeight):
+            tensor_data_names = ["qdata", "scale"]
+            tensor_attribute_names = ["dtype"]
+
+            qdata: torch.Tensor
+            scale: torch.Tensor
+
+            @staticmethod
+            def __new__(cls, qdata: torch.Tensor, scale: torch.Tensor, dtype: torch.dtype):
+                self = torch.Tensor._make_wrapper_subclass(
+                    cls, tuple(qdata.shape), dtype=dtype, device=qdata.device
+                )
+                self.qdata = qdata
+                self.scale = scale
+                return self
+
+            @property
+            def capabilities(self) -> WeightCapabilities:
+                return WeightCapabilities(direct_execution=False)
+
+            def _validate_storage_for_export(self) -> None:
+                pass
+
+            def row_slice_plan(self, start: int, end: int, *, cpu_slots: object = None) -> RowSlicePlan:
+                del cpu_slots
+                return RowSlicePlan(
+                    slots={
+                        "qdata": SlotSpan(offset=start * self.shape[1], shape=(end - start, self.shape[1])),
+                        "scale": SlotSpan(offset=start, shape=(end - start, 1)),
+                    },
+                    metadata={"dtype": self.dtype},
+                )
+
+            def dequantize(self) -> torch.Tensor:
+                return self.qdata.to(self.dtype) * self.scale.to(self.dtype)
+
+        weight = _NonDirectWeight(
+            torch.randint(-4, 5, (16, 64), dtype=torch.int8),
+            torch.ones((16, 1), dtype=torch.float32),
+            torch.bfloat16,
         )
-        uncalibrated = PiperNVFP4Tensor(
-            base.qdata, base.scale, base.block_size, base.dtype, None, None, False, None
-        )
-        tensors, metadata = uncalibrated.as_storage()
-        entry = QuantizedCheckpointTensor(PiperNVFP4Tensor, tensors, metadata)
-        assert entry.active_type is PiperNVFP4Tensor
+        tensors, metadata = weight.as_storage()
+        entry = QuantizedCheckpointTensor(_NonDirectWeight, tensors, metadata)
+        assert entry.active_type is _NonDirectWeight
 
         rebuilt = QuantizedCheckpointTensor(
-            PiperNVFP4Tensor, entry.storage, entry.metadata, active_type=entry.active_type
+            _NonDirectWeight, entry.storage, entry.metadata, active_type=entry.active_type
         )
         assert rebuilt == entry
         narrowed = entry.narrow(0, 4, 8)
         assert narrowed.shape == (8, 64)
-        assert narrowed.active_type is PiperNVFP4Tensor
+        assert narrowed.active_type is _NonDirectWeight
 
 

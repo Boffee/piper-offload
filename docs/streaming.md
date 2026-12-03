@@ -138,9 +138,9 @@ import torch
 from piper_offload import ExpertSlabPool, SlotSchema
 
 schema = SlotSchema({
-    "up_gate": max_up_bytes,                      # variable-size uint8[max_slots, max_up_bytes]
+    "gate_up": max_up_bytes,                      # variable-size uint8[max_slots, max_up_bytes]
     "down": max_down_bytes,                       # variable-size uint8[max_slots, max_down_bytes]
-    "up_gate_scale": (torch.float32, (up_out,)),  # exact native-dtype [max_slots, up_out]
+    "gate_up_scale": (torch.float32, (up_out,)),  # exact native-dtype [max_slots, up_out]
 })
 with ExpertSlabPool(schema, max_slots=64, device="cuda", transfer_context=transfer_context) as pool:
     pool.register_group("layer0", experts)  # frozen CPU plain tensors or FileBackedTensors

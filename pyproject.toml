@@ -16,7 +16,7 @@ classifiers = [
 ]
 dependencies = [
     "torch>=2.15,<2.16",
-    "piper-kernels[triton]>=0.9.0rc2,<0.10",
+    "piper-kernels>=0.9.0rc3,<0.10",
 ]
 
 [project.urls]

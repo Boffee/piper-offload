@@ -1,5 +1,5 @@
 version = 1
-revision = 5
+revision = 3
 requires-python = ">=3.14"
 resolution-markers = [
     "sys_platform == 'linux'",
@@ -373,20 +373,16 @@ wheels = [
 
 [[package]]
 name = "piper-kernels"
-version = "0.9.0rc2"
+version = "0.9.0rc3"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "torch", version = "2.15.0", source = { registry = "https://pypi.org/simple" }, marker = "sys_platform != 'linux' and sys_platform != 'win32'" },
     { name = "torch", version = "2.15.0+cu132", source = { registry = "https://download.pytorch.org/whl/cu132" }, marker = "sys_platform == 'linux' or sys_platform == 'win32'" },
-]
-sdist = { url = "https://files.pythonhosted.org/packages/bd/8c/d46267b4280824b43c632fd2e9319cc7afa0e67bb8240a491a22ab26feb8/piper_kernels-0.9.0rc2.tar.gz", hash = "sha256:a4fc39257dec3c088a5de43b6172eeed0767d30b46b7cbca81aa1e714f4ed9b1", size = 696489, upload-time = "2026-11-30T04:15:43.116Z" }
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/f0/00/26317e8e324d340be3799a701bb87748ace97d1fd7d8cf80c27315ecf8bf/piper_kernels-0.9.0rc2-py3-none-any.whl", hash = "sha256:0265907cc9bff8cac35a52d1c362ec46730143afbc51c9d5137ca14a46b7b9b8", size = 853534, upload-time = "2026-11-30T04:15:41.773Z" },
-]
-
-[package.optional-dependencies]
-triton = [
     { name = "triton-windows", marker = "sys_platform == 'win32'" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/22/88/1950807e4be2ec22662c2fcbe8b485130dd24b1576939443d5d5d1f7a1de/piper_kernels-0.9.0rc3.tar.gz", hash = "sha256:a8ddd7d68f216bd4c32ce2db5ce80e6d95e70a76ab7edc1ea55fd210287fa0df", size = 649679, upload-time = "2026-12-03T12:12:10.437Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/38/24/597b202f4629995358fbb1516b41bd70d24d84c20a20348172c47b22282d/piper_kernels-0.9.0rc3-py3-none-any.whl", hash = "sha256:5d45a4f86136c320718d81133af5b67ad9263061f89fdf8c1a5b4710b69fb4e2", size = 779794, upload-time = "2026-12-03T12:12:08.72Z" },
 ]
 
 [[package]]
@@ -394,7 +390,7 @@ name = "piper-offload"
 version = "0.11.0rc2"
 source = { editable = "." }
 dependencies = [
-    { name = "piper-kernels", extra = ["triton"] },
+    { name = "piper-kernels" },
     { name = "torch", version = "2.15.0", source = { registry = "https://pypi.org/simple" }, marker = "sys_platform != 'linux' and sys_platform != 'win32'" },
     { name = "torch", version = "2.15.0+cu132", source = { registry = "https://download.pytorch.org/whl/cu132" }, marker = "sys_platform == 'linux' or sys_platform == 'win32'" },
 ]
@@ -410,7 +406,7 @@ dev = [
 
 [package.metadata]
 requires-dist = [
-    { name = "piper-kernels", extras = ["triton"], specifier = ">=0.9.0rc2,<0.10" },
+    { name = "piper-kernels", specifier = ">=0.9.0rc3,<0.10" },
     { name = "torch", marker = "sys_platform != 'linux' and sys_platform != 'win32'", specifier = ">=2.15,<2.16" },
     { name = "torch", marker = "sys_platform == 'linux' or sys_platform == 'win32'", specifier = ">=2.15,<2.16", index = "https://download.pytorch.org/whl/cu132" },
 ]

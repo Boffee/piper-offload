@@ -750,7 +750,7 @@ class TestParameterDelta:
         monkeypatch: pytest.MonkeyPatch,
         with_lora: bool,
     ) -> None:
-        convrot_mod = pytest.importorskip("piper_kernels.weights.convrot.int8")
+        convrot_mod = pytest.importorskip("piper_kernels.weights")
 
         torch.manual_seed(11)
         weight = torch.randn(4, 16, dtype=torch.bfloat16)
@@ -837,7 +837,7 @@ class TestParameterDelta:
 
     @CUDA
     def test_dense_bias_delta_merges_separately_from_quantized_weight(self) -> None:
-        convrot_mod = pytest.importorskip("piper_kernels.weights.convrot.int8")
+        convrot_mod = pytest.importorskip("piper_kernels.weights")
 
         rows, cols, rank = 4, 16, 2
         weight = convrot_mod.ConvRotInt8Tensor.from_hp(
@@ -888,7 +888,7 @@ class TestParameterDelta:
         self,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        convrot_mod = pytest.importorskip("piper_kernels.weights.convrot.int8")
+        convrot_mod = pytest.importorskip("piper_kernels.weights")
 
         rows, cols = 4, 16
         weight = convrot_mod.ConvRotInt8Tensor.from_hp(
@@ -1251,7 +1251,7 @@ class TestActivationLoraValidation:
 
     @CUDA
     def test_accepts_convrot_int8_target(self) -> None:
-        convrot_mod = pytest.importorskip("piper_kernels.weights.convrot.int8")
+        convrot_mod = pytest.importorskip("piper_kernels.weights")
 
         m = _make_bf16_model()
         weight = convrot_mod.ConvRotInt8Tensor.from_hp(

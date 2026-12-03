@@ -13,9 +13,7 @@ import pytest
 import torch
 from torch import nn
 
-from piper_kernels.weights.convrot.int8 import ConvRotInt8Tensor
-from piper_kernels.weights.convrot.trellis import ConvRotTrellisTensor
-from piper_kernels.weights.gguf import GgufTensor
+from piper_kernels.weights import ConvRotInt8Tensor, ConvRotTrellisTensor, GgufTensor
 
 from piper_offload import (
     Adapter,
@@ -634,7 +632,7 @@ class TestAutoOffloadPaths:
         assert auto_offload_paths(m, min_unit_bytes=16 * 1024) == ("big",)
 
         try:
-            convrot_mod = pytest.importorskip("piper_kernels.weights.convrot.int8")
+            convrot_mod = pytest.importorskip("piper_kernels.weights")
         except pytest.skip.Exception:
             return
         qm = nn.Module()
