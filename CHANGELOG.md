@@ -5,6 +5,13 @@ All notable changes to Piper Offload are documented here. Versions follow the po
 
 ## [Unreleased]
 
+### Added
+
+- `LazyStateDict.open(..., allow_external_symlinks: bool = True)` option to
+  reject checkpoint or shard symlinks resolving outside the checkpoint's
+  parent directory before opening (the default `True` preserves HuggingFace
+  Hub snapshot symlinks).
+
 ### Changed
 
 - Breaking: Require `piper-kernels>=0.9.0rc3,<0.10` as a core dependency,
@@ -26,6 +33,21 @@ All notable changes to Piper Offload are documented here. Versions follow the po
   (`register_relay_backend`, `RelayOptions`, and the `piper_relay`
   `ProcessGroup`) and background transfer yielding; use
   `piper_kernels.collectives` for multi-GPU collectives.
+
+### Fixed
+
+- Bounded JSON nesting depth (and handled `RecursionError`) in
+  `LazyStateDict.open()` so deeply nested `.safetensors` headers and
+  `.safetensors.index.json` files raise `CheckpointError` instead of
+  `RecursionError`, and omitted raw header-length bytes from invalid
+  safetensors header-length errors.
+- Restricted sharded index `weight_map` entries in `LazyStateDict.open()` to
+  relative `.safetensors` filenames so non-safetensors files are rejected
+  before opening.
+- Rolled back failed auto-registrations in `ResourceCache.lease(spec)` (and
+  `ModelCache.use()`) when initial store construction raises so transient
+  failures do not pin a stale spec under `spec.key`; explicit
+  `ResourceCache.register()` entries remain preserved on build failure.
 
 ## [0.11.0rc2] - 2026-12-01
 

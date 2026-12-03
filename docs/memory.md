@@ -116,8 +116,13 @@ Factory-produced tensors must not be mutated afterwards. Models must be frozen
 **Piper never writes into a file mapping.**
 
 [`LazyStateDict`](../src/piper_offload/checkpoint.py) parses single
-`.safetensors`, sharded `*.safetensors.index.json`, and `.gguf` headers without
+`.safetensors`, sharded `*.safetensors.index.json` (restricting `weight_map`
+entries to relative `.safetensors` paths), and `.gguf` headers without
 creating memory mappings and closes all OS file descriptors before returning.
+Pass `allow_external_symlinks=False` to `LazyStateDict.open()` for
+self-contained checkpoint directories to reject symlinks resolving outside the
+checkpoint's directory before opening (the default `True` allows HuggingFace
+Hub snapshot symlinks to `../../blobs/<digest>`).
 Backing checkpoint files must remain unchanged while live `FileBackedTensor` or
 `QuantizedCheckpointTensor` descriptors exist; reads verify file identity and metadata before
 allocating host buffers or starting transfers.

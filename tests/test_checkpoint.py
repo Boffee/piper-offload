@@ -513,9 +513,9 @@ def test_state_dict_sharded_index_authoritative_weight_map_and_metadata(
     open_counts: dict[Path, int] = {}
     orig_read = checkpoint_module._read_safetensors_file
 
-    def tracked_read(path: Path, *, missing_error: str | None = None):
+    def tracked_read(path: Path, **kwargs):
         open_counts[path] = open_counts.get(path, 0) + 1
-        return orig_read(path, missing_error=missing_error)
+        return orig_read(path, **kwargs)
 
     monkeypatch.setattr(checkpoint_module, "_read_safetensors_file", tracked_read)
 
@@ -650,8 +650,12 @@ def test_state_dict_sharded_rejects_path_traversal_absolute_and_bad_targets(
     with pytest.raises(CheckpointError, match="does not exist"):
         LazyStateDict.open(idx)
 
-    # Subdirectory referenced as a shard.
+    # Subdirectory referenced as a shard (non-.safetensors rejected upfront; .safetensors dir fails open).
     _write_index(idx, {"a": "sub"})
+    with pytest.raises(CheckpointError, match=r"\.safetensors"):
+        LazyStateDict.open(idx)
+    (model_dir / "sub.safetensors").mkdir()
+    _write_index(idx, {"a": "sub.safetensors"})
     with pytest.raises(CheckpointError, match="does not exist"):
         LazyStateDict.open(idx)
 
@@ -744,3 +748,271 @@ def test_state_dict_rejects_posix_fifo_without_blocking(tmp_path: Path) -> None:
     _write_index(idx, {"w": "linked_fifo.safetensors"})
     with pytest.raises(CheckpointError, match="not a regular file"):
         LazyStateDict.open(idx)
+
+
+def test_state_dict_rejects_deeply_nested_json_and_does_not_leak_header_bytes(tmp_path: Path) -> None:
+    ckpt = tmp_path / "deep.safetensors"
+    idx = tmp_path / "deep.safetensors.index.json"
+
+    for payload in (
+        b'{"w": ' + b"[" * 50_000 + b"]" * 50_000 + b"}",
+        b'{"a":' * 70 + b"1" + b"}" * 70,
+        b'{"w": ' + b"[" * 70 + b"]" * 70 + b"}",
+        b"{" * 200,
+        b'{"w": "' + b"a" * 50,
+        b'{"w": "' + b'\\"' * 50_000 + b"\\",
+        b'{"w": "' + b"a" * 50 + b'\\\n"}',
+    ):
+        ckpt.write_bytes(struct.pack("<Q", len(payload)) + payload)
+        with pytest.raises(CheckpointError):
+            LazyStateDict.open(ckpt)
+        idx.write_bytes(payload)
+        with pytest.raises(CheckpointError):
+            LazyStateDict.open(idx)
+
+    # Brackets inside JSON string literals must not trigger nesting limits.
+    valid_ckpt = tmp_path / "quoted_brackets.safetensors"
+    _write(valid_ckpt, {"w": torch.ones(2)}, {"note": "[" * 200 + '"{[\\"' + "]" * 200})
+    loaded = LazyStateDict.open(valid_ckpt)
+    assert loaded.metadata() == {"note": "[" * 200 + '"{[\\"' + "]" * 200}
+
+    # Sharded index metadata at exact depth 64 succeeds; depth 65 is rejected.
+    shard = tmp_path / "shard.safetensors"
+    _write(shard, {"w": torch.ones(2)})
+    depth_64 = (
+        b'{"weight_map": {"w": "shard.safetensors"}, "metadata": '
+        + b"[" * 63
+        + b"1"
+        + b"]" * 63
+        + b"}"
+    )
+    depth_65 = (
+        b'{"weight_map": {"w": "shard.safetensors"}, "metadata": '
+        + b"[" * 64
+        + b"1"
+        + b"]" * 64
+        + b"}"
+    )
+    idx.write_bytes(depth_64)
+    assert list(LazyStateDict.open(idx)) == ["w"]
+    idx.write_bytes(depth_65)
+    with pytest.raises(CheckpointError, match="nesting depth"):
+        LazyStateDict.open(idx)
+
+    # Invalid safetensors header length must not echo the first 8 raw bytes in CheckpointError.
+    secret = b"SECRET!!"
+    leaked_int = str(struct.unpack("<Q", secret)[0])
+    non_st = tmp_path / "not_safetensors.safetensors"
+    non_st.write_bytes(secret + b"0" * 16)
+    with pytest.raises(CheckpointError, match="exceeds the file") as exc_info:
+        LazyStateDict.open(non_st)
+    assert leaked_int not in str(exc_info.value)
+
+
+def test_state_dict_sharded_rejects_non_safetensors_shard_names(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    model_dir = tmp_path / "model"
+    model_dir.mkdir()
+    sub_dir = model_dir / "shards"
+    sub_dir.mkdir()
+    real_shard = sub_dir / "real.safetensors"
+    _write(real_shard, {"a": torch.ones(2)})
+    (model_dir / "escape.bin").write_bytes(b"SECRET!!" + b"0" * 16)
+    idx = model_dir / "model.safetensors.index.json"
+
+    opened: list[Path] = []
+    orig_read = checkpoint_module._read_safetensors_file
+
+    def tracked_read(path: Path, **kwargs):
+        opened.append(path)
+        return orig_read(path, **kwargs)
+
+    monkeypatch.setattr(checkpoint_module, "_read_safetensors_file", tracked_read)
+
+    for bad_name in (
+        "escape.bin",
+        "config.json",
+        ".safetensors",
+        "shards/.safetensors",
+        "shards/real.safetensors/",
+        "shards/real.safetensors\\",
+        "shards/real.safetensors/.",
+        "shards/real.safetensors\\.",
+    ):
+        _write_index(idx, {"a": bad_name})
+        with pytest.raises(CheckpointError, match=r"\.safetensors|invalid shard path"):
+            LazyStateDict.open(idx)
+    assert opened == []
+
+    with pytest.raises(TypeError, match="allow_external_symlinks"):
+        LazyStateDict.open(real_shard, allow_external_symlinks="no")  # type: ignore[arg-type]
+
+
+def test_state_dict_allow_external_symlinks_false_portable_paths(tmp_path: Path) -> None:
+    model_dir = tmp_path / "model"
+    sub_dir = model_dir / "shards"
+    sub_dir.mkdir(parents=True)
+    single_st = model_dir / "single.safetensors"
+    shard_st = sub_dir / "shard.safetensors"
+    _write(single_st, {"a": torch.ones(2)})
+    _write(shard_st, {"b": torch.ones(2)})
+    idx = model_dir / "model.safetensors.index.json"
+    _write_index(idx, {"b": "shards/shard.safetensors"})
+    gguf_fixture = Path(__file__).with_name("fixtures") / "gguf" / "weights.gguf"
+    gguf_copy = model_dir / "weights.gguf"
+    gguf_copy.write_bytes(gguf_fixture.read_bytes())
+
+    assert list(LazyStateDict.open(single_st, allow_external_symlinks=False)) == ["a"]
+    assert list(LazyStateDict.open(idx, allow_external_symlinks=False)) == ["b"]
+    assert "weight" in LazyStateDict.open(gguf_copy, allow_external_symlinks=False)
+
+    with pytest.raises(FileNotFoundError):
+        LazyStateDict.open(model_dir / "missing.safetensors", allow_external_symlinks=False)
+    _write_index(idx, {"b": "missing_shard.safetensors"})
+    with pytest.raises(CheckpointError, match="does not exist"):
+        LazyStateDict.open(idx, allow_external_symlinks=False)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX symlinks required")
+def test_state_dict_allow_external_symlinks_false_enforces_directory_containment(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    model_dir = tmp_path / "model"
+    sub_dir = model_dir / "shards"
+    outside_dir = tmp_path / "outside"
+    sub_dir.mkdir(parents=True)
+    outside_dir.mkdir()
+
+    real_shard = sub_dir / "real.safetensors"
+    _write(real_shard, {"a": torch.ones(2)})
+    outside_shard = outside_dir / "outside.safetensors"
+    _write(outside_shard, {"a": torch.ones(2)})
+    outside_gguf = outside_dir / "outside.gguf"
+    outside_gguf.write_bytes(b"GGUF\x03\x00\x00\x00" + b"\x00" * 16)
+    idx = model_dir / "model.safetensors.index.json"
+
+    opened: list[Path] = []
+    orig_read = checkpoint_module._read_safetensors_file
+
+    def tracked_read(path: Path, **kwargs):
+        opened.append(path)
+        return orig_read(path, **kwargs)
+
+    monkeypatch.setattr(checkpoint_module, "_read_safetensors_file", tracked_read)
+
+    # Internal symlink inside model_dir is allowed with allow_external_symlinks=False.
+    internal_link = model_dir / "internal.safetensors"
+    internal_link.symlink_to(Path("shards/real.safetensors"))
+    _write_index(idx, {"a": "internal.safetensors"})
+    strict_sd = LazyStateDict.open(idx, allow_external_symlinks=False)
+    assert list(strict_sd) == ["a"]
+    assert strict_sd["a"].file_ref.path == real_shard.resolve()
+    assert list(LazyStateDict.open(internal_link, allow_external_symlinks=False)) == ["a"]
+
+    # Direct contained open rejects an unexpanded symlink with CheckpointError (symlink-swap defense).
+    with pytest.raises(CheckpointError, match="allow_external_symlinks=False"):
+        checkpoint_module._open_regular_file(internal_link, allowed_dir=model_dir.resolve())
+
+    # External file/directory symlinks, broken external symlinks, and symlink loops fail before opening shards.
+    opened.clear()
+    ext_file_link = model_dir / "ext_file.safetensors"
+    ext_file_link.symlink_to(outside_shard)
+    (model_dir / "ext_sub").symlink_to(outside_dir)
+    (model_dir / "broken_ext.safetensors").symlink_to(outside_dir / "missing.safetensors")
+    loop_a = model_dir / "loop_a.safetensors"
+    loop_b = model_dir / "loop_b.safetensors"
+    loop_a.symlink_to(loop_b)
+    loop_b.symlink_to(loop_a)
+
+    for shard_name in (
+        "ext_file.safetensors",
+        "ext_sub/outside.safetensors",
+        "broken_ext.safetensors",
+        "loop_a.safetensors",
+    ):
+        _write_index(idx, {"a": shard_name})
+        with pytest.raises(CheckpointError):
+            LazyStateDict.open(idx, allow_external_symlinks=False)
+    assert opened == []
+
+    # Default allow_external_symlinks=True still permits external symlinked shards (e.g. HF Hub blobs).
+    _write_index(idx, {"a": "ext_file.safetensors"})
+    assert list(LazyStateDict.open(idx)) == ["a"]
+
+    # Index, single safetensors, or GGUF symlinked outside its directory is rejected when False.
+    outside_idx = outside_dir / "external.safetensors.index.json"
+    _write_index(outside_idx, {"a": "internal.safetensors"})
+    linked_idx = model_dir / "linked.safetensors.index.json"
+    linked_idx.symlink_to(outside_idx)
+    linked_gguf = model_dir / "linked.gguf"
+    linked_gguf.symlink_to(outside_gguf)
+    for external_entry in (linked_idx, ext_file_link, linked_gguf):
+        with pytest.raises(CheckpointError):
+            LazyStateDict.open(external_entry, allow_external_symlinks=False)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX symlinks required")
+def test_state_dict_allow_external_symlinks_false_blocks_ancestor_dir_swap_before_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    model_dir = tmp_path / "model"
+    sub_dir = model_dir / "sub"
+    outside_dir = tmp_path / "outside"
+    sub_dir.mkdir(parents=True)
+    outside_dir.mkdir()
+
+    # Valid internal index & shard inside model_dir/sub.
+    _write(sub_dir / "shard.safetensors", {"a": torch.ones(2)})
+    _write_index(sub_dir / "index.json", {"a": "sub/shard.safetensors"})
+    linked_idx = model_dir / "model.safetensors.index.json"
+    linked_idx.symlink_to(Path("sub/index.json"))
+    linked_st = model_dir / "linked.safetensors"
+    linked_st.symlink_to(Path("sub/shard.safetensors"))
+    plain_idx = model_dir / "plain.safetensors.index.json"
+    _write_index(plain_idx, {"a": "sub/shard.safetensors"})
+
+    # External directory holds crafted index with duplicate key and invalid safetensors.
+    (outside_dir / "index.json").write_bytes(
+        b'{"weight_map": {"LEAKED_SECRET_KEY": "a.safetensors", "LEAKED_SECRET_KEY": "b.safetensors"}}'
+    )
+    (outside_dir / "shard.safetensors").write_bytes(b"{" + b"x" * 32)
+
+    orig_resolve = checkpoint_module._resolve_contained_path
+    backup = tmp_path / "sub_backup"
+
+    def restore_sub() -> None:
+        if sub_dir.is_symlink():
+            sub_dir.unlink()
+            backup.rename(sub_dir)
+
+    def make_swapper(trigger: str):
+        def swap_after_resolve(path: Path, allowed_dir: Path, *, label: str) -> Path:
+            resolved = orig_resolve(path, allowed_dir, label=label)
+            if trigger in label and sub_dir.exists() and not sub_dir.is_symlink():
+                sub_dir.rename(backup)
+                sub_dir.symlink_to(outside_dir)
+            return resolved
+
+        return swap_after_resolve
+
+    for target_path, trigger in (
+        (linked_idx, "sharded index"),
+        (linked_st, "checkpoint"),
+        (plain_idx, "shard path"),
+    ):
+        restore_sub()
+        with monkeypatch.context() as patch:
+            patch.setattr(checkpoint_module, "_resolve_contained_path", make_swapper(trigger))
+            with pytest.raises(CheckpointError) as exc_info:
+                LazyStateDict.open(target_path, allow_external_symlinks=False)
+        assert "LEAKED_SECRET_KEY" not in str(exc_info.value)
+
+    # Non-POSIX fallback post-open check also rejects an already-swapped ancestor directory.
+    with pytest.raises(CheckpointError, match="resolves outside"):
+        checkpoint_module._open_fallback_regular_file(
+            sub_dir / "index.json",
+            missing_error=None,
+            not_regular_error=None,
+            allowed_dir=model_dir.resolve(),
+        )

@@ -1314,7 +1314,7 @@ class TestResourceCacheIntegration:
         cache.clear()
 
     def test_model_spec_rejects_trainable_factory_model(self) -> None:
-        from piper_offload import ModelCache, ModelSpec
+        from piper_offload import ModelCache, ModelSpec, ResourceNotRegisteredError
 
         cache = ModelCache()
         spec = ModelSpec(
@@ -1327,7 +1327,8 @@ class TestResourceCacheIntegration:
             with cache.use(spec, device="cpu"):
                 pass
 
-        assert not cache.info("trainable").cached
+        with pytest.raises(ResourceNotRegisteredError):
+            cache.info("trainable")
         cache.clear()
 
 
