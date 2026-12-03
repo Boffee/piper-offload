@@ -186,7 +186,6 @@ class LazyStateDict(Mapping[str, FileBackedTensor | QuantizedCheckpointTensor]):
         )
         ref, raw_entries, metadata = _read_safetensors_file(
             open_path,
-            no_follow=not allow_external_symlinks,
             allowed_dir=allowed_dir,
         )
         entries = {
@@ -207,15 +206,16 @@ class LazyStateDict(Mapping[str, FileBackedTensor | QuantizedCheckpointTensor]):
     @classmethod
     def _open_sharded_index(cls, raw_path: Path, *, allow_external_symlinks: bool) -> Self:
         index_dir = raw_path.parent.resolve()
+        allowed_dir = None if allow_external_symlinks else index_dir
         open_index_path = (
             raw_path
-            if allow_external_symlinks
-            else _resolve_contained_path(raw_path, index_dir, label=f"sharded index {raw_path}")
+            if allowed_dir is None
+            else _resolve_contained_path(raw_path, allowed_dir, label=f"sharded index {raw_path}")
         )
         with _open_regular_file(
             open_index_path,
             not_regular_error=f"sharded index {raw_path} is not a regular file",
-            no_follow=not allow_external_symlinks,
+            allowed_dir=allowed_dir,
         ) as file:
             size = file.seek(0, io.SEEK_END)
             if size > _HEADER_LIMIT:
@@ -247,8 +247,7 @@ class LazyStateDict(Mapping[str, FileBackedTensor | QuantizedCheckpointTensor]):
             ref, raw_entries, shard_meta = _read_safetensors_file(
                 shard_path,
                 missing_error=f"shard {display_name!r} referenced by {raw_path} does not exist",
-                no_follow=not allow_external_symlinks,
-                allowed_dir=None if allow_external_symlinks else index_dir,
+                allowed_dir=allowed_dir,
             )
             for tensor_name in expected_keys:
                 raw_entry = raw_entries.get(tensor_name)
@@ -274,7 +273,7 @@ class LazyStateDict(Mapping[str, FileBackedTensor | QuantizedCheckpointTensor]):
             if allowed_dir is None
             else _resolve_contained_path(raw_path, allowed_dir, label=f"checkpoint {raw_path}")
         )
-        with _open_regular_file(open_path, no_follow=not allow_external_symlinks) as file:
+        with _open_regular_file(open_path, allowed_dir=allowed_dir) as file:
             fd = file.fileno()
             ref = FileRef.from_fd(open_path, fd)
             if allowed_dir is not None and (ref.path == allowed_dir or not ref.path.is_relative_to(allowed_dir)):
@@ -671,28 +670,103 @@ def _gguf_entry(
     return entry
 
 
+def _posix_open_step(
+    target: Path | str,
+    flags: int,
+    *,
+    dir_fd: int | None,
+    missing_error: str | None,
+    symlink_error: str | None,
+) -> int:
+    try:
+        return os.open(target, flags) if dir_fd is None else os.open(target, flags, dir_fd=dir_fd)
+    except (FileNotFoundError, IsADirectoryError) as error:
+        if missing_error is not None:
+            raise CheckpointError(missing_error) from error
+        raise
+    except OSError as error:
+        if symlink_error is not None and error.errno in (
+            errno.ELOOP,
+            errno.ENOTDIR,
+            getattr(errno, "EMLINK", errno.ELOOP),
+        ):
+            raise CheckpointError(symlink_error) from None
+        raise
+
+
+def _open_posix_contained_fd(
+    path: Path,
+    allowed_dir: Path,
+    *,
+    nonblock: int,
+    cloexec: int,
+    missing_error: str | None,
+) -> int:
+    """Open ``path`` strictly inside ``allowed_dir`` via ``dir_fd`` without following symlinks."""
+    try:
+        rel_parts = path.relative_to(allowed_dir).parts
+    except ValueError:
+        raise CheckpointError(f"checkpoint path {path} resolves outside {allowed_dir}") from None
+    if not rel_parts:
+        raise CheckpointError(f"checkpoint path {path} resolves outside {allowed_dir}")
+
+    o_directory = cast(int, getattr(os, "O_DIRECTORY", 0))
+    o_nofollow = cast(int, getattr(os, "O_NOFOLLOW", 0))
+    symlink_error = f"checkpoint path {path} cannot follow symlinks when allow_external_symlinks=False"
+    dir_fd = _posix_open_step(
+        allowed_dir,
+        os.O_RDONLY | o_directory | cloexec,
+        dir_fd=None,
+        missing_error=missing_error,
+        symlink_error=None,
+    )
+    try:
+        for segment in rel_parts[:-1]:
+            next_fd = _posix_open_step(
+                segment,
+                os.O_RDONLY | o_directory | o_nofollow | cloexec,
+                dir_fd=dir_fd,
+                missing_error=missing_error,
+                symlink_error=symlink_error,
+            )
+            os.close(dir_fd)
+            dir_fd = next_fd
+        return _posix_open_step(
+            rel_parts[-1],
+            os.O_RDONLY | nonblock | o_nofollow | cloexec,
+            dir_fd=dir_fd,
+            missing_error=missing_error,
+            symlink_error=symlink_error,
+        )
+    finally:
+        os.close(dir_fd)
+
+
 def _open_posix_regular_file(
     path: Path,
     nonblock: int,
     *,
     missing_error: str | None,
     not_regular_error: str | None,
-    no_follow: bool,
+    allowed_dir: Path | None,
 ) -> io.BufferedReader:
     cloexec = cast(int, getattr(os, "O_CLOEXEC", 0))
-    nofollow = cast(int, getattr(os, "O_NOFOLLOW", 0)) if no_follow else 0
-    try:
-        fd = os.open(path, os.O_RDONLY | nonblock | cloexec | nofollow)
-    except (FileNotFoundError, IsADirectoryError) as error:
-        if missing_error is not None:
-            raise CheckpointError(missing_error) from error
-        raise
-    except OSError as error:
-        if no_follow and error.errno == errno.ELOOP:
-            raise CheckpointError(
-                f"checkpoint path {path} cannot follow symlinks when allow_external_symlinks=False"
-            ) from None
-        raise
+    if allowed_dir is not None:
+        fd = _open_posix_contained_fd(
+            path,
+            allowed_dir,
+            nonblock=nonblock,
+            cloexec=cloexec,
+            missing_error=missing_error,
+        )
+    else:
+        fd = _posix_open_step(
+            path,
+            os.O_RDONLY | nonblock | cloexec,
+            dir_fd=None,
+            missing_error=missing_error,
+            symlink_error=None,
+        )
     try:
         st = os.fstat(fd)
         if missing_error is not None and stat.S_ISDIR(st.st_mode):
@@ -706,22 +780,13 @@ def _open_posix_regular_file(
         raise
 
 
-def _open_regular_file(
+def _open_fallback_regular_file(
     path: Path,
     *,
-    missing_error: str | None = None,
-    not_regular_error: str | None = None,
-    no_follow: bool = False,
+    missing_error: str | None,
+    not_regular_error: str | None,
+    allowed_dir: Path | None,
 ) -> io.BufferedReader:
-    nonblock = cast(int | None, getattr(os, "O_NONBLOCK", None))
-    if nonblock is not None:
-        return _open_posix_regular_file(
-            path,
-            nonblock,
-            missing_error=missing_error,
-            not_regular_error=not_regular_error,
-            no_follow=no_follow,
-        )
     if missing_error is not None and path.is_dir():
         raise CheckpointError(missing_error)
     try:
@@ -731,8 +796,19 @@ def _open_regular_file(
             raise CheckpointError(missing_error) from error
         raise
     try:
-        if not stat.S_ISREG(os.fstat(file.fileno()).st_mode):
+        st = os.fstat(file.fileno())
+        if not stat.S_ISREG(st.st_mode):
             raise CheckpointError(not_regular_error or f"checkpoint {path} is not a regular file")
+        if allowed_dir is not None:
+            resolved = _resolve_contained_path(path, allowed_dir, label=f"checkpoint path {path}")
+            try:
+                st_after = resolved.stat()
+            except OSError as error:
+                raise CheckpointError(
+                    f"checkpoint path {path} changed during open: {error}"
+                ) from None
+            if st_after.st_dev != st.st_dev or st_after.st_ino != st.st_ino:
+                raise CheckpointError(f"checkpoint path {path} changed during open")
         return file
     except BaseException:
         with contextlib.suppress(OSError):
@@ -740,14 +816,42 @@ def _open_regular_file(
         raise
 
 
+def _open_regular_file(
+    path: Path,
+    *,
+    missing_error: str | None = None,
+    not_regular_error: str | None = None,
+    allowed_dir: Path | None = None,
+) -> io.BufferedReader:
+    nonblock = cast(int | None, getattr(os, "O_NONBLOCK", None))
+    supports_contained_posix = (
+        os.open in os.supports_dir_fd
+        and bool(getattr(os, "O_DIRECTORY", 0))
+        and bool(getattr(os, "O_NOFOLLOW", 0))
+    )
+    if nonblock is not None and (allowed_dir is None or supports_contained_posix):
+        return _open_posix_regular_file(
+            path,
+            nonblock,
+            missing_error=missing_error,
+            not_regular_error=not_regular_error,
+            allowed_dir=allowed_dir,
+        )
+    return _open_fallback_regular_file(
+        path,
+        missing_error=missing_error,
+        not_regular_error=not_regular_error,
+        allowed_dir=allowed_dir,
+    )
+
+
 def _read_safetensors_file(
     path: Path,
     *,
     missing_error: str | None = None,
-    no_follow: bool = False,
     allowed_dir: Path | None = None,
 ) -> tuple[FileRef, dict[str, _TensorLayout], dict[str, str] | None]:
-    with _open_regular_file(path, missing_error=missing_error, no_follow=no_follow) as file:
+    with _open_regular_file(path, missing_error=missing_error, allowed_dir=allowed_dir) as file:
         fd = file.fileno()
         ref = FileRef.from_fd(path, fd)
         if allowed_dir is not None and (ref.path == allowed_dir or not ref.path.is_relative_to(allowed_dir)):
