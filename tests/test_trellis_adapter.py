@@ -3,8 +3,7 @@
 import pytest
 import torch
 import torch.nn.functional as F
-from piper_kernels.weights.convrot.int8 import ConvRotInt8Tensor
-from piper_kernels.weights.convrot.trellis import ConvRotTrellisTensor
+from piper_kernels.weights import ConvRotInt8Tensor, ConvRotTrellisTensor
 from torch import nn
 
 from piper_offload import (
@@ -39,14 +38,14 @@ def _trellis_entry(
     seed: int,
     *,
     blocks: int = 1,
-    num_bytes: int = 148,
+    num_bytes: int = 144,
     act_scale: float | None = None,
     block_size: int = BLOCK_SIZE,
     group_size: int = GROUP_SIZE,
     rows: int = ROWS,
     active_type: type[torch.Tensor] | None = ConvRotInt8Tensor,
 ) -> QuantizedCheckpointTensor:
-    """Build a uniform ConvRotTrellisTensor QuantizedCheckpointTensor (Trellis v3)."""
+    """Build a uniform ConvRotTrellisTensor QuantizedCheckpointTensor (Trellis v4)."""
     generator = torch.Generator().manual_seed(seed)
     bitstreams = torch.randint(
         0, 256, (rows, blocks, num_bytes), dtype=torch.uint8, generator=generator
@@ -79,14 +78,16 @@ def _variable_row_entry(
     group_size: int = GROUP_SIZE,
     active_type: type[torch.Tensor] | None = ConvRotInt8Tensor,
 ) -> QuantizedCheckpointTensor:
-    """Build a variable-row ConvRotTrellisTensor QuantizedCheckpointTensor (Trellis v3)."""
+    """Build a variable-row ConvRotTrellisTensor QuantizedCheckpointTensor (Trellis v4)."""
     generator = torch.Generator().manual_seed(seed)
     resolved_widths = (
-        [132] * (ROWS // 2) + [164] * (ROWS - ROWS // 2) if widths is None else widths
+        [128] * (ROWS // 2) + [160] * (ROWS - ROWS // 2) if widths is None else widths
     )
-    row_widths = torch.tensor(resolved_widths, dtype=torch.uint8)
+    widths_t = torch.tensor(resolved_widths, dtype=torch.int32)
     rows = len(resolved_widths)
-    total_bytes = int(row_widths.sum(dtype=torch.int64).item()) * blocks + extra_bytes
+    row_offsets = torch.zeros(rows + 1, dtype=torch.int32)
+    torch.cumsum(widths_t, dim=0, out=row_offsets[1:])
+    total_bytes = int(row_offsets[-1].item()) * blocks + extra_bytes
     bitstreams = torch.randint(0, 256, (total_bytes,), dtype=torch.uint8, generator=generator)
     codes = torch.randint(0x20, 0x80, (rows, blocks), dtype=torch.uint8, generator=generator)
     scale = torch.rand(rows, 1, generator=generator) * 1e-3 + 1e-4
@@ -94,7 +95,7 @@ def _variable_row_entry(
         "bitstreams": bitstreams,
         "block_scales": codes,
         "scale": scale,
-        "row_widths": row_widths,
+        "row_offsets": row_offsets,
     }
     if act_scale is not None:
         storage["act_per_tensor_scale"] = torch.tensor(act_scale, dtype=torch.float32)
@@ -128,7 +129,7 @@ class TestTrellisTranscodeSource:
         assert entry.active_type is ConvRotInt8Tensor
         assert not hasattr(entry, "logical_shape")
         assert not hasattr(entry, "resolved_active_type")
-        assert entry.nbytes == ROWS * 2 * 148 + ROWS * 2 + ROWS * 4 + 4
+        assert entry.nbytes == ROWS * 2 * 144 + ROWS * 2 + ROWS * 4 + 4
 
         host = capture_host_value(entry)
         assert logical_shape(host) == (ROWS, 2 * BLOCK_SIZE)
@@ -163,9 +164,9 @@ class TestTrellisTranscodeSource:
         )
 
     def test_transcoded_target_layout_matches_across_rates_block_sizes_and_variable_rows(self) -> None:
-        uniform = capture_host_value(_trellis_entry(5, num_bytes=148))
-        other_rate = capture_host_value(_trellis_entry(5, num_bytes=116))
-        other_block_size = capture_host_value(_trellis_entry(5, blocks=2, block_size=128, num_bytes=76))
+        uniform = capture_host_value(_trellis_entry(5, num_bytes=144))
+        other_rate = capture_host_value(_trellis_entry(5, num_bytes=112))
+        other_block_size = capture_host_value(_trellis_entry(5, blocks=2, block_size=128, num_bytes=72))
         variable = capture_host_value(_variable_row_entry(5))
         other_group_size = capture_host_value(_trellis_entry(5, group_size=64))
         with_act_scale = capture_host_value(_trellis_entry(5, act_scale=0.1))
@@ -176,8 +177,12 @@ class TestTrellisTranscodeSource:
         assert target_layout(uniform) != target_layout(other_group_size)
         assert target_layout(uniform) != target_layout(with_act_scale)
 
-    def test_narrow_uniform_and_variable_row_preserves_active_type_and_act_scale(self) -> None:
-        uniform = _trellis_entry(6, blocks=2, num_bytes=148, act_scale=0.2)
+    def test_narrow_uniform_and_variable_row_preserves_active_type_and_act_scale(
+        self, tmp_path
+    ) -> None:
+        from piper_offload import LazyStateDict
+
+        uniform = _trellis_entry(6, blocks=2, num_bytes=144, act_scale=0.2)
         u_slice = uniform.narrow(0, 16, 32)
         assert u_slice.shape == (32, 2 * BLOCK_SIZE)
         assert u_slice.active_type is ConvRotInt8Tensor
@@ -189,25 +194,56 @@ class TestTrellisTranscodeSource:
         assert float(u_loaded.act_per_tensor_scale) == pytest.approx(0.2)
 
         variable = _variable_row_entry(7, blocks=2, act_scale=0.3)
+        full_deq = variable.read_cpu(max_bytes=None).dequantize()
         _, v_slice, _ = variable.split((16, 32, ROWS - 48))
         assert v_slice.shape == (32, 2 * BLOCK_SIZE)
         assert v_slice.active_type is ConvRotInt8Tensor
         v_loaded = v_slice.read_cpu(max_bytes=None)
         assert isinstance(v_loaded, ConvRotTrellisTensor)
-        assert v_loaded.row_widths is not None
-        assert v_loaded.row_widths.shape == (32,)
-        assert torch.equal(v_loaded.row_widths, torch.tensor([132] * 16 + [164] * 16, dtype=torch.uint8))
+        assert v_loaded.row_offsets is not None
+        assert v_loaded.row_offsets.shape == (33,)
+        assert int(v_loaded.row_offsets[0].item()) > 0
+        assert torch.equal(
+            v_loaded.row_offsets[1:] - v_loaded.row_offsets[:-1],
+            torch.tensor([128] * 16 + [160] * 16, dtype=torch.int32),
+        )
+        torch.testing.assert_close(v_loaded.dequantize(), full_deq[16:48], rtol=0, atol=0)
 
-    def test_upfront_rejects_corrupt_ram_row_widths(self) -> None:
-        bad_widths = torch.tensor([60] + [132] * (ROWS - 1), dtype=torch.uint8)
+        # Chained narrow on an already-sliced variable-row entry with non-zero base row_offsets[0].
+        chained = v_slice.narrow(0, 8, 16).read_cpu(max_bytes=None)
+        assert isinstance(chained, ConvRotTrellisTensor)
+        torch.testing.assert_close(chained.dequantize(), full_deq[24:40], rtol=0, atol=0)
+
+        # File-backed variable-row split + chained narrow preserves exact decoded values.
+        st_path = tmp_path / "var_slice.safetensors"
+        _write_safetensors(
+            st_path,
+            {k: v for k, v in variable.storage.items() if isinstance(v, torch.Tensor)},
+        )
+        st = LazyStateDict.open(st_path)
+        file_var = QuantizedCheckpointTensor(
+            ConvRotTrellisTensor,
+            storage={k: st[k] for k in variable.storage},
+            metadata=dict(variable.metadata),
+            active_type=ConvRotInt8Tensor,
+        )
+        _, file_mid, _ = file_var.split((16, 32, ROWS - 48))
+        file_chained = file_mid.narrow(0, 8, 16).read_cpu(max_bytes=None)
+        assert isinstance(file_chained, ConvRotTrellisTensor)
+        torch.testing.assert_close(file_chained.dequantize(), full_deq[24:40], rtol=0, atol=0)
+
+    def test_upfront_rejects_corrupt_ram_row_offsets(self) -> None:
+        bad_widths = torch.tensor([60] + [128] * (ROWS - 1), dtype=torch.int32)
+        bad_offsets = torch.zeros(ROWS + 1, dtype=torch.int32)
+        torch.cumsum(bad_widths, dim=0, out=bad_offsets[1:])
         with pytest.raises(ValueError, match="variable-row widths"):
             QuantizedCheckpointTensor(
                 ConvRotTrellisTensor,
                 storage={
-                    "bitstreams": torch.zeros(ROWS * 132, dtype=torch.uint8),
+                    "bitstreams": torch.zeros(ROWS * 128, dtype=torch.uint8),
                     "block_scales": torch.full((ROWS, 1), 0x40, dtype=torch.uint8),
                     "scale": torch.ones((ROWS, 1), dtype=torch.float32),
-                    "row_widths": bad_widths,
+                    "row_offsets": bad_offsets,
                 },
                 metadata={"block_size": BLOCK_SIZE, "group_size": GROUP_SIZE, "dtype": torch.bfloat16},
                 active_type=ConvRotInt8Tensor,
@@ -237,7 +273,7 @@ class TestTrellisTranscodeSource:
             offloader.activate("cuda", adapters=[adapter])
 
     def test_model_store_bind_accepts_differing_rates_and_rejects_target_mismatches(self) -> None:
-        base = _trellis_entry(18, num_bytes=148)
+        base = _trellis_entry(18, num_bytes=144)
         store = ModelStore.from_state_dict({"weight": base})
 
         # Plain meta skeleton and matching ConvRotInt8Tensor shell bind cleanly.
@@ -294,8 +330,8 @@ class TestTrellisActivation:
 
     @CUDA
     def test_refill_reuses_the_target_and_carries_the_activation_scale(self) -> None:
-        first = _trellis_entry(8, num_bytes=148, act_scale=0.05)
-        second = _trellis_entry(9, num_bytes=116, act_scale=0.25)
+        first = _trellis_entry(8, num_bytes=144, act_scale=0.05)
+        second = _trellis_entry(9, num_bytes=112, act_scale=0.25)
         backing = capture_host_value(first)
         target = alloc_gpu_target(backing, torch.device("cuda"))
         assert not hasattr(target, "staging")
@@ -314,8 +350,8 @@ class TestTrellisActivation:
 
     @CUDA
     def test_refill_reuses_target_across_different_block_sizes(self) -> None:
-        first = _trellis_entry(30, blocks=1, block_size=256, num_bytes=148)
-        second = _trellis_entry(31, blocks=2, block_size=128, num_bytes=76)
+        first = _trellis_entry(30, blocks=1, block_size=256, num_bytes=144)
+        second = _trellis_entry(31, blocks=2, block_size=128, num_bytes=72)
         backing = capture_host_value(first)
         target = alloc_gpu_target(backing, torch.device("cuda"))
         actual = param_representation(target.param)
@@ -373,15 +409,15 @@ class TestTrellisActivation:
 
         resting = param_representation(model.weight)
         assert isinstance(resting, ConvRotTrellisTensor)
-        assert resting.row_widths is not None
+        assert resting.row_offsets is not None
 
     @CUDA
     def test_variable_row_refill_reuses_target_across_different_row_distributions(self) -> None:
         first = _variable_row_entry(
-            12, blocks=2, widths=[132] * 32 + [164] * 32, act_scale=0.05
+            12, blocks=2, widths=[128] * 32 + [160] * 32, act_scale=0.05
         )
         second = _variable_row_entry(
-            13, blocks=2, widths=[116] * 32 + [148] * 32, act_scale=0.25
+            13, blocks=2, widths=[112] * 32 + [144] * 32, act_scale=0.25
         )
         backing = capture_host_value(first)
         target = alloc_gpu_target(backing, torch.device("cuda"))
@@ -401,8 +437,8 @@ class TestTrellisActivation:
 
     @CUDA
     def test_variable_row_two_bit_activation_and_refill_decode_into_convrot_int8(self) -> None:
-        first = _variable_row_entry(22, blocks=2, widths=[68] * 32 + [132] * 32)
-        second = _variable_row_entry(23, blocks=2, widths=[100] * 32 + [68] * 32)
+        first = _variable_row_entry(22, blocks=2, widths=[64] * 32 + [128] * 32)
+        second = _variable_row_entry(23, blocks=2, widths=[96] * 32 + [64] * 32)
         backing = capture_host_value(first)
         target = alloc_gpu_target(backing, torch.device("cuda"))
         actual = param_representation(target.param)
@@ -436,9 +472,9 @@ class TestTrellisActivation:
                 return out
 
         entries = (
-            _variable_row_entry(14, widths=[132] * 32 + [164] * 32),
-            _variable_row_entry(15, widths=[116] * 32 + [148] * 32),
-            _trellis_entry(16, num_bytes=148),
+            _variable_row_entry(14, widths=[128] * 32 + [160] * 32),
+            _variable_row_entry(15, widths=[112] * 32 + [144] * 32),
+            _trellis_entry(16, num_bytes=144),
         )
         model = _BlockModel(len(entries))
         store = ModelStore.from_state_dict(
@@ -517,9 +553,9 @@ class TestTrellisActivation:
                 return out
 
         entries = (
-            _trellis_entry(24, num_bytes=116),
-            _trellis_entry(25, num_bytes=148),
-            _trellis_entry(26, num_bytes=180),
+            _trellis_entry(24, num_bytes=112),
+            _trellis_entry(25, num_bytes=144),
+            _trellis_entry(26, num_bytes=176),
         )
         model = _BlockModel(len(entries))
         store = ModelStore.from_state_dict(
@@ -582,7 +618,7 @@ class TestTrellisActivation:
 
     @CUDA
     def test_resident_activation_retains_no_permanent_staging_vram(self) -> None:
-        entries = [_trellis_entry(100 + idx, rows=512, blocks=2, num_bytes=148) for idx in range(8)]
+        entries = [_trellis_entry(100 + idx, rows=512, blocks=2, num_bytes=144) for idx in range(8)]
         layers = [nn.Linear(512, 512, bias=False, device="meta").requires_grad_(False) for _ in entries]
         model = nn.Sequential(*layers)
         store = ModelStore.from_state_dict({f"{idx}.weight": entry for idx, entry in enumerate(entries)})
@@ -607,18 +643,20 @@ class TestTrellisActivation:
             offloader.deactivate()
 
     @CUDA
-    def test_file_backed_corrupt_row_widths_rejected_before_staging(self, tmp_path) -> None:
+    def test_file_backed_corrupt_row_offsets_rejected_before_staging(self, tmp_path) -> None:
         from piper_offload import LazyStateDict
 
-        bad_widths = torch.tensor([60] + [132] * (ROWS - 1), dtype=torch.uint8)
+        bad_widths = torch.tensor([60] + [128] * (ROWS - 1), dtype=torch.int32)
+        bad_offsets = torch.zeros(ROWS + 1, dtype=torch.int32)
+        torch.cumsum(bad_widths, dim=0, out=bad_offsets[1:])
         st_path = tmp_path / "corrupt_trellis.safetensors"
         _write_safetensors(
             st_path,
             {
-                "bitstreams": torch.zeros(ROWS * 132, dtype=torch.uint8),
+                "bitstreams": torch.zeros(ROWS * 128, dtype=torch.uint8),
                 "block_scales": torch.full((ROWS, 1), 0x40, dtype=torch.uint8),
                 "scale": torch.ones((ROWS, 1), dtype=torch.float32),
-                "row_widths": bad_widths,
+                "row_offsets": bad_offsets,
             },
         )
         state_dict = LazyStateDict.open(st_path)
@@ -628,7 +666,7 @@ class TestTrellisActivation:
                 "bitstreams": state_dict["bitstreams"],
                 "block_scales": state_dict["block_scales"],
                 "scale": state_dict["scale"],
-                "row_widths": state_dict["row_widths"],
+                "row_offsets": state_dict["row_offsets"],
             },
             metadata={"block_size": BLOCK_SIZE, "group_size": GROUP_SIZE, "dtype": torch.bfloat16},
             active_type=ConvRotInt8Tensor,
@@ -649,7 +687,7 @@ class TestTrellisActivation:
         from piper_offload import FileBackedTensor, LazyStateDict, host_pin_manager, requires_activation
         from piper_offload._host_weights import storage_sources
 
-        entry = _variable_row_entry(14, blocks=2, widths=[132] * 32 + [164] * 32)
+        entry = _variable_row_entry(14, blocks=2, widths=[128] * 32 + [160] * 32)
         expected = _decode(entry)
         st_path = tmp_path / "valid_var_trellis.safetensors"
         _write_safetensors(

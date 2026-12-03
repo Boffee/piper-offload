@@ -11,9 +11,8 @@ from pathlib import Path
 
 import pytest
 import torch
-from piper_kernels.gguf import GGUFQuantizationType
-from piper_kernels.weights.convrot.int8 import ConvRotInt8Tensor
-from piper_kernels.weights.gguf import GgufTensor
+from piper_kernels.weights import ConvRotInt8Tensor, GgufTensor
+from piper_kernels.weights.gguf import GGUFQuantizationType
 from torch import nn
 
 import piper_offload.file_tensor as file_tensor_module

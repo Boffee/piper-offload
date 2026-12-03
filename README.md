@@ -11,15 +11,17 @@ provides direct control over one model's lifecycle.
 
 ## Installation
 
-Requires Python 3.14 or newer and PyTorch 2.15.
+Requires Python 3.14 or newer and PyTorch 2.15 (plus Triton 3.9 for
+`piper-kernels` quantized weight formats and GGUF checkpoints).
 
 ```bash
 pip install piper-offload
 ```
 
-The base install includes `piper-kernels[triton]` and supports all documented
-checkpoint and weight formats without optional extras. See
-[supported formats](https://github.com/Boffee/piper-offload/blob/main/docs/formats.md)
+The base install includes `piper-kernels` and supports all documented
+checkpoint and weight formats without optional extras; plain PyTorch
+tensors, safetensors checkpoints, and `MpsWeights` do not require Triton.
+See [supported formats](https://github.com/Boffee/piper-offload/blob/main/docs/formats.md)
 for platform and backend requirements.
 
 ## Quick start

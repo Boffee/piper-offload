@@ -113,8 +113,8 @@ jobs:
       - name: Verify Windows Triton selection
         run: >-
           uv run --no-sync python -c "from importlib.metadata import requires, version; import triton;
-          assert any(r.startswith('piper-kernels[triton]') for r in requires('piper-offload') or ());
-          assert any(r.startswith('triton-windows') for r in requires('piper-kernels') or ());
+          assert any(r.startswith('piper-kernels') and '[' not in r.split(';')[0] for r in requires('piper-offload') or ());
+          assert any(r.startswith('triton-windows') and 'extra' not in r for r in requires('piper-kernels') or ());
           assert version('triton-windows').startswith('3.9.');
           assert triton.__version__.startswith('3.9.')"
 

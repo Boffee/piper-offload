@@ -255,7 +255,7 @@ def test_broadcast_dense_delta_materializes_meta_target(source_shape):
 
 @pytest.mark.parametrize("kind", ["lora", "dense", "mixed"])
 def test_quantized_broadcast_requires_explicit_capability(kind):
-    convrot_mod = pytest.importorskip("piper_kernels.weights.convrot.int8")
+    convrot_mod = pytest.importorskip("piper_kernels.weights")
 
     weight = convrot_mod.ConvRotInt8Tensor.from_hp(
         torch.randn(4, 16, dtype=torch.bfloat16),

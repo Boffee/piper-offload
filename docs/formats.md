@@ -8,33 +8,34 @@ and optional `meta` weights, [streaming](streaming.md) for execution modes, and 
 
 ## Choose a supported representation
 
-`piper-kernels[triton]>=0.9.0rc2,<0.10` is a core dependency, so all
-`piper_kernels.weights.QuantizedWeight` weight classes (`PiperNVFP4Tensor`,
-`ConvRotInt8Tensor`, `ConvRotNVFP4Tensor`, `ConvRotTrellisTensor`, `GgufTensor`,
-and future subclasses) are supported out of the box without optional extras.
-The supported dependency ranges are maintained in [pyproject.toml](../pyproject.toml).
-Native execution still requires the format's compatible hardware and PyTorch stack.
+`piper-kernels>=0.9.0rc3,<0.10` is a core dependency, so all
+`piper_kernels.weights.QuantizedWeight` weight classes (`ConvRotInt8Tensor`,
+`ConvRotTrellisTensor`, `GgufTensor`, and future subclasses) are supported out
+of the box without optional extras. The supported dependency ranges are
+maintained in [pyproject.toml](../pyproject.toml). Native execution still
+requires the format's compatible hardware and PyTorch stack.
 
 On Linux, install the CUDA or ROCm PyTorch build, which supplies its matching
-`triton` or `triton-rocm` package. On 64-bit Windows, `piper-kernels[triton]`
-installs the matching `triton-windows` package alongside PyTorch 2.15. Piper
-Kernels owns execution, transcoding, and merge kernels for its `QuantizedWeight`
-classes; GGUF and trellis transcoding to ConvRot INT8 require Triton (with no
-fallback), whereas direct `ConvRotTrellisTensor` execution uses Triton for fast
-GPU execution and falls back to Piper Kernels' portable reference otherwise.
-Windows GPU execution requires Windows 10 or 11, a supported GPU with a current
-driver, and the Visual C++ Redistributable for Visual Studio 2015–2022. For
-NVIDIA, `triton-windows` bundles the CUDA toolchain and TinyCC, so no separate
-CUDA toolkit or Visual Studio installation is required for eager GPU execution;
-for AMD, use TheRock's Windows ROCm PyTorch build and its matching GPU device
+`triton` or `pytorch-triton-rocm` package. On 64-bit Windows, `piper-kernels`
+installs the matching `triton-windows` package alongside PyTorch 2.15.
+Importing `piper_kernels` quantized weights or opening GGUF checkpoints
+requires Triton 3.9+, while importing `piper_offload` for plain PyTorch
+tensors, safetensors checkpoints, and `MpsWeights` does not require Triton.
+Piper Kernels owns GPU execution, transcoding, and merge kernels for its
+`QuantizedWeight` classes via Triton 3.9+ (host storage capture, row slicing,
+`dequantize()`, quantized `F.embedding`, and checkpoint descriptors work on CPU
+without initializing CUDA). Windows GPU
+execution requires Windows 10 or 11, a supported GPU with a current driver, and
+the Visual C++ Redistributable for Visual Studio 2015–2022. For NVIDIA,
+`triton-windows` bundles the CUDA toolchain and TinyCC, so no separate CUDA
+toolkit or Visual Studio installation is required for eager GPU execution; for
+AMD, use TheRock's Windows ROCm PyTorch build and its matching GPU device
 packages.
 
 | Weight representation | LoRA merge | Dense / mixed merge |
 |---|---|---|
 | Plain floating point, excluding plain float8 | Native | Native |
-| Piper NVFP4 | Yes, 2-D contiguous matrices | Yes, 2-D contiguous matrices |
 | Piper ConvRot INT8 | Yes, 2-D matrices only | Yes, 2-D matrices only |
-| Piper ConvRot NVFP4 | Yes, 2-D layout restrictions | Yes, 2-D layout restrictions |
 | Piper ConvRot Trellis (`ConvRotTrellisTensor`) | No (direct) / Activation only (`active_type=ConvRotInt8Tensor`) | No (direct) / Activation only (`active_type=ConvRotInt8Tensor`) |
 | Packed GGUF (`GgufTensor` → `ConvRotInt8Tensor`) | Activation only | Activation only |
 | Other Piper `QuantizedWeight` subclasses | Declared by `QuantizedWeight.capabilities` | Declared by `QuantizedWeight.capabilities` |
@@ -58,14 +59,13 @@ for configuration and reproducibility.
 All `piper_kernels.weights.QuantizedWeight` subclasses require contiguous,
 untransposed storage; transposed `QuantizedWeight` tensors reject both offload
 capture and additive merges with `NotImplementedError` (from `as_storage()`).
-`PiperNVFP4Tensor`, `ConvRotInt8Tensor`, and `ConvRotNVFP4Tensor` support
-in-place LoRA (`addmm_`) and dense (`add_`) merges on contiguous 2-D matrices;
-3-D `(E, M, K)` MoE `PiperNVFP4Tensor` weights and 5-D Conv3D
-`ConvRotInt8Tensor` weights (`[out, in, 3, 3, 3]`) move for inference without
-additive merges. `ConvRotTrellisTensor` weights and arbitrary custom
-`QuantizedWeight` subclasses also move for inference (and can populate `meta`
-parameters unmodified at `strength == 1.0`) while rejecting additive merges
-cleanly during preflight without mutating weights.
+`ConvRotInt8Tensor` supports in-place LoRA (`addmm_`) and dense (`add_`) merges
+on contiguous 2-D GPU matrices; 5-D Conv3D `ConvRotInt8Tensor` weights
+(`[out, in, 3, 3, 3]`) move for inference without additive merges.
+`ConvRotTrellisTensor` weights and arbitrary custom `QuantizedWeight` subclasses
+also move for inference (and can populate `meta` parameters unmodified at
+`strength == 1.0`) while rejecting additive merges cleanly during preflight
+without mutating weights.
 
 Quantized adapter weights targeting
 [optional meta parameters](adapters.md#populate-optional-meta-parameters)
@@ -82,22 +82,15 @@ belong to the
 handles every `piper_kernels.weights.QuantizedWeight` subclass uniformly via the
 `as_storage()` / `from_storage(tensors, metadata)` storage contract:
 
-- **Piper NVFP4 (`PiperNVFP4Tensor`).** Preserves packed elements, block scales,
-  block layout, 128x4 swizzle configuration, `high_first` packing order, optional
-  global `per_tensor_scale` (scalar or per-expert `(E, 1, 1)`), and optional
-  `act_per_tensor_scale` metadata across 2-D linear and 3-D `(E, M, K)` MoE
-  weights, with 2-D `addmm_` / `add_` updates.
 - **Piper ConvRot INT8 (`ConvRotInt8Tensor`).** Retains rotation groups and
   optional static `act_per_tensor_scale` across 2-D matrices (merge-capable) and
   5-D Conv3D `[out, in, 3, 3, 3]` weights (inference-only).
-- **Piper ConvRot NVFP4 (`ConvRotNVFP4Tensor`).** Preserves ConvRot rotation
-  groups and NVFP4 packing/swizzle/scale metadata on 2-D matrices, with 2-D
-  `addmm_` / `add_` updates.
 - **Piper ConvRot Trellis (`ConvRotTrellisTensor`).** Moves packed 2–6 bpw
   matrices—both uniform `[out, blocks, bytes_per_block]` and variable-row
-  1-D `bitstreams` with `row_widths` and optional `act_per_tensor_scale`—directly
-  across CPU and GPU for inference, or transcodes on GPU activation to
-  `ConvRotInt8Tensor` when wrapped in `QuantizedCheckpointTensor(..., active_type=ConvRotInt8Tensor)`.
+  1-D `bitstreams` with `row_offsets` and optional `act_per_tensor_scale`—directly
+  between host and GPU for GPU inference (and CPU `F.embedding` /
+  `dequantize()`), or transcodes on GPU activation to `ConvRotInt8Tensor` when
+  wrapped in `QuantizedCheckpointTensor(..., active_type=ConvRotInt8Tensor)`.
 - **Packed GGUF (`GgufTensor`).** Keeps packed GGUF bytes on host or disk and
   transcodes on GPU activation to `ConvRotInt8Tensor` via `QuantizedWeight`'s
   `default_active_type` / `empty_active()` / `transcode_into()` contract.
@@ -114,7 +107,7 @@ handles every `piper_kernels.weights.QuantizedWeight` subclass uniformly via the
   canonical `.shape` and resolved `.active_type` attributes match runtime metadata,
   `narrow(0, start, length)` / `split(sizes, dim=0)` slice contiguous rows in
   metadata via `QuantizedWeight.row_slice_plan()`, and any `cpu_validated_slots`
-  (such as variable-row trellis `row_widths`) are validated before GPU transcoding
+  (such as variable-row trellis `row_offsets`) are validated before GPU transcoding
   or CPU extraction.
 
 Use the `CheckpointTensor` protocol in converters that need a weight's logical
@@ -124,9 +117,8 @@ and `split(sizes, dim=0)`. For example,
 `q = weight.narrow(0, 0, q_rows)` work identically with a dense PyTorch tensor or
 either checkpoint descriptor. For `split()`, sizes must cover all rows.
 For packed weights, the format's row layout determines which boundaries are
-valid. Swizzled NVFP4, for example, requires 128-row alignment at interior cuts.
-A narrow or split preserves the packed representation and may read small layout
-fields such as Trellis row widths.
+valid. A narrow or split preserves the packed representation and may read small
+layout fields such as Trellis `row_offsets`.
 
 ## Load a GGUF checkpoint
 
@@ -147,7 +139,7 @@ print(weight.shape, weight.nbytes)
 ```
 
 For a quantized weight, `state_dict[name]` returns a `QuantizedCheckpointTensor` backed by
-`piper_kernels.weights.gguf.GgufTensor` whose `shape` describes the logical
+`piper_kernels.weights.GgufTensor` whose `shape` describes the logical
 weight, `nbytes` measures its packed checkpoint storage, and `storage["packed"]`
 is the handle-free `FileBackedTensor` of packed bytes.
 Plain F32, F16, and BF16 entries return `FileBackedTensor` descriptors. Pass entries
@@ -171,7 +163,7 @@ weights of the same active layout. The logical input width must be divisible by
 
 Direct conversion supports F32, F16, BF16, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0,
 Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, IQ4_NL, and IQ4_XS via the core
-`piper-kernels[triton]` dependency (Linux PyTorch supplies its matching Triton;
+`piper-kernels` dependency (Linux PyTorch supplies its matching Triton;
 Windows installs `triton-windows`). LoRA and dense updates apply during CUDA
 activation to the active ConvRot target.
 
@@ -185,15 +177,14 @@ execution depending on whether weights stay packed on GPU or decode into
 - **Direct `ConvRotTrellisTensor` weights (default).** Assign
   `ConvRotTrellisTensor` parameters directly or wrap their `FileBackedTensor` slots in
   `QuantizedCheckpointTensor(ConvRotTrellisTensor, storage, metadata)` (uniform 2–6 bpw or
-  variable-row `row_widths`, with optional FP32 scalar `act_per_tensor_scale`).
-  Offload keeps host and device storage packed and supports CPU and CUDA
-  execution without activation-time decoding (running via Piper Kernels' Triton
-  kernels on GPU when Triton is installed, or its portable reference otherwise).
+  variable-row `row_offsets`, with optional FP32 scalar `act_per_tensor_scale`).
+  Offload keeps host and device storage packed for GPU execution via Piper
+  Kernels' Triton kernels without activation-time decoding.
 - **Transcoded `ConvRotTrellisTensor` → `ConvRotInt8Tensor` weights.** Pass
   `active_type=ConvRotInt8Tensor` to
   `QuantizedCheckpointTensor(ConvRotTrellisTensor, storage, metadata, active_type=ConvRotInt8Tensor)`
   when loading through `ModelStore.from_state_dict()` or `Adapter.from_state_dict()`.
-  Each CUDA refill validates `row_widths` (when present), stages the packed
+  Each CUDA refill validates `row_offsets` (when present), stages the packed
   tensors into transient stream-ordered scratch, and transcodes via Triton into
   a reusable `ConvRotInt8Tensor` target (preserving `act_per_tensor_scale` and
   sharing VRAM pool slots across bitrates, block sizes, and row-width

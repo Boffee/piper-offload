@@ -6,14 +6,17 @@ from collections import Counter
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from enum import Enum
-from typing import Any, Final
+from typing import TYPE_CHECKING, Any, Final
 
 import torch
-from piper_kernels.weights import QuantizedWeight
 from torch import nn
 
 from ._host_weights import buffer_tensor_id, param_representation, param_tensor_id
 from .block_compile import BlockCompileConfig
+from .quantized_checkpoint_tensor import is_quantized_weight
+
+if TYPE_CHECKING:
+    from piper_kernels.weights import QuantizedWeight
 
 
 class _UseConfigBudget(Enum):
@@ -176,7 +179,7 @@ def _estimate_tensor_bytes(tensor: torch.Tensor) -> int:
         if type(rep) is torch.Tensor:
             _record_leaf(rep)
             return
-        if isinstance(rep, QuantizedWeight):
+        if is_quantized_weight(rep):
             parts = _quantized_storage_parts(rep)
             if parts is not None:
                 for part in parts:

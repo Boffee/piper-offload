@@ -8,7 +8,10 @@ synchronous inspection reads go directly through ``entry.read_cpu(max_bytes=...)
 (or ``FileBackedTensor.read_bytes(max_bytes=...)`` for raw bytes).
 """
 
+from __future__ import annotations
+
 import contextlib
+import functools
 import io
 import json
 import os
@@ -17,14 +20,35 @@ import struct
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath, PureWindowsPath
-from typing import Any, NoReturn, Self, TypeGuard, cast
+from typing import TYPE_CHECKING, Any, NoReturn, Self, TypeGuard, cast
 
 import torch
-from piper_kernels.gguf import GGUF_QUANT_SIZES, GGUFQuantizationType
-from piper_kernels.weights.gguf import GgufTensor
 
 from .file_tensor import FileBackedTensor, FileRef
 from .quantized_checkpoint_tensor import QuantizedCheckpointTensor
+
+if TYPE_CHECKING:
+    from piper_kernels.weights import GgufTensor
+    from piper_kernels.weights.gguf import GGUFQuantizationType
+
+
+@functools.cache
+def _gguf_support() -> tuple[
+    type[GgufTensor],
+    Mapping[GGUFQuantizationType, tuple[int, int]],
+    type[GGUFQuantizationType],
+    dict[int, str],
+]:
+    """Lazily import Piper Kernels GGUF types so non-GGUF workflows stay Triton-free."""
+    from piper_kernels.weights import GgufTensor  # noqa: PLC0415
+    from piper_kernels.weights.gguf import GGUF_QUANT_SIZES, GGUFQuantizationType  # noqa: PLC0415
+
+    plain_tags: dict[int, str] = {
+        GGUFQuantizationType.F32: "F32",
+        GGUFQuantizationType.F16: "F16",
+        GGUFQuantizationType.BF16: "BF16",
+    }
+    return GgufTensor, GGUF_QUANT_SIZES, GGUFQuantizationType, plain_tags
 
 _DTYPES: dict[str, torch.dtype] = {
     "BF16": torch.bfloat16,
@@ -94,7 +118,7 @@ class LazyStateDict(Mapping[str, FileBackedTensor | QuantizedCheckpointTensor]):
     - ``.gguf`` files parse v2/v3 headers through buffered file reads (never
       ``mmap.mmap``), skip tokenizer metadata, emit :class:`FileBackedTensor` for
       plain floats (``F32``, ``F16``, ``BF16``) and :class:`QuantizedCheckpointTensor`
-      (wrapping :class:`~piper_kernels.weights.gguf.GgufTensor`) for supported
+      (wrapping :class:`~piper_kernels.weights.GgufTensor`) for supported
       2-D quantized matrices, and defer unsupported encodings or otherwise valid packed shapes
       with the wrong rank or zero columns until lookup.
 
@@ -206,6 +230,7 @@ class LazyStateDict(Mapping[str, FileBackedTensor | QuantizedCheckpointTensor]):
             raw_entries = _read_gguf_header(file, ref.size)
             ref.verify_fd(fd)
 
+        gguf_tensor_cls, _, gguf_quant_type_cls, _ = _gguf_support()
         entries: dict[str, _StoredValue] = {}
         for name, raw in sorted(raw_entries.items()):
             if isinstance(raw, _UnsupportedGgufTensor):
@@ -219,10 +244,10 @@ class LazyStateDict(Mapping[str, FileBackedTensor | QuantizedCheckpointTensor]):
                     shape=raw.packed_shape,
                 )
                 entries[name] = QuantizedCheckpointTensor(
-                    GgufTensor,
+                    gguf_tensor_cls,
                     storage={"packed": packed},
                     metadata={
-                        "quant_type": GGUFQuantizationType(raw.quant_type),
+                        "quant_type": gguf_quant_type_cls(raw.quant_type),
                         "dtype": torch.bfloat16,
                     },
                     logical_shape=(raw.shape[0], raw.shape[1]),
@@ -308,11 +333,6 @@ _GGUF_U64 = struct.Struct("<Q")
 _GGUF_TYPE_AND_COUNT = struct.Struct("<IQ")  # an array's element type and count; a tensor's encoding and offset
 _GGUF_UINT32, _GGUF_STRING, _GGUF_ARRAY = 4, 8, 9
 _GGUF_SCALAR_BYTES = {0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1, 10: 8, 11: 8, 12: 8}
-_GGUF_PLAIN_TAGS: dict[int, str] = {
-    GGUFQuantizationType.F32: "F32",
-    GGUFQuantizationType.F16: "F16",
-    GGUFQuantizationType.BF16: "BF16",
-}
 _GGUF_READ_CHUNK_BYTES = 64 * 1024
 _GGUF_MAX_NESTING_DEPTH = 64
 _GGUF_MAX_DIMS = 4
@@ -564,16 +584,17 @@ def _skip_gguf_value(reader: _GgufReader, value_type: int, depth: int = 0) -> No
 def _gguf_entry(
     name: str, shape: tuple[int, ...], quant_type: int, offset: int, size: int,
 ) -> _TensorLayout | _UnsupportedGgufTensor:
-    if quant_type in _GGUF_PLAIN_TAGS:
-        tag = _GGUF_PLAIN_TAGS[quant_type]
+    _, gguf_quant_sizes, gguf_quant_type_cls, plain_tags = _gguf_support()
+    if quant_type in plain_tags:
+        tag = plain_tags[quant_type]
         dtype = _DTYPES[tag]
         try:
             meta = torch.empty(shape, dtype=dtype, device="meta")
         except (RuntimeError, TypeError, OverflowError) as error:
             raise CheckpointError(f"GGUF tensor {name!r} has a shape PyTorch cannot represent: {error}") from None
         entry = _TensorLayout(dtype, tag, shape, offset, meta.numel() * meta.element_size())
-    elif quant_type in GGUF_QUANT_SIZES:
-        block_size, type_size = GGUF_QUANT_SIZES[GGUFQuantizationType(quant_type)]
+    elif quant_type in gguf_quant_sizes:
+        block_size, type_size = gguf_quant_sizes[gguf_quant_type_cls(quant_type)]
         if not shape or shape[-1] % block_size:
             raise CheckpointError(f"GGUF tensor {name!r} has rows that are not whole {block_size}-value blocks")
         packed_shape = (*shape[:-1], shape[-1] // block_size * type_size)

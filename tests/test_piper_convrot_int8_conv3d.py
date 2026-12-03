@@ -21,7 +21,7 @@ CUDA = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 
 
 def _convrot_cls():
-    return pytest.importorskip("piper_kernels.weights.convrot.int8").ConvRotInt8Tensor
+    return pytest.importorskip("piper_kernels.weights").ConvRotInt8Tensor
 
 
 class TestConv3dWeight:
@@ -60,7 +60,7 @@ class TestConv3dWeight:
 
     @CUDA
     def test_offloaded_weight_preserves_scale_and_convolution_execution(self):
-        from piper_kernels.conv3d.convrot.int8 import ConvRotInt8Conv3d
+        from piper_kernels.ops import conv3d
 
         source = self._weight()
         host = capture_host_param(nn.Parameter(source, requires_grad=False))
@@ -69,10 +69,12 @@ class TestConv3dWeight:
         gpu = target.param
         assert gpu.act_per_tensor_scale.is_cuda
         torch.testing.assert_close(gpu.act_per_tensor_scale.cpu(), source.act_per_tensor_scale)
-        layer = ConvRotInt8Conv3d(gpu, padding="reflect")
         activation = torch.randn(1, 64, 2, 4, 4, device="cuda", dtype=torch.float16)
-        expected = ConvRotInt8Conv3d(source.to(device="cuda"), padding="reflect")(activation)
-        torch.testing.assert_close(layer(activation), expected, atol=0, rtol=0)
+        actual = conv3d(activation, gpu, padding=(1, 1, 1), spatial_padding_mode="reflect")
+        expected = conv3d(
+            activation, source.to(device="cuda"), padding=(1, 1, 1), spatial_padding_mode="reflect"
+        )
+        torch.testing.assert_close(actual, expected, atol=0, rtol=0)
 
     @pytest.mark.parametrize("storage", ["qdata", "scale"])
     @pytest.mark.parametrize("operation", ["validate", "reconstruct"])

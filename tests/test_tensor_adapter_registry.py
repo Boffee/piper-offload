@@ -6,7 +6,7 @@ from typing import cast
 
 import pytest
 import torch
-from piper_kernels.weights.gguf import GgufTensor
+from piper_kernels.weights import GgufTensor
 
 import piper_offload
 from piper_offload._host_weights import (
@@ -28,7 +28,13 @@ def test_package_import_does_not_require_triton() -> None:
         "'No module named triton', name='triton')\n"
         "    return real_import(name, globals, locals, fromlist, level)\n"
         "builtins.__import__ = import_without_triton\n"
+        "import torch\n"
         "import piper_offload\n"
+        "assert hasattr(piper_offload, 'MpsWeights')\n"
+        "model = torch.nn.Linear(4, 4, bias=False).eval().requires_grad_(False)\n"
+        "offloader = piper_offload.ModelOffloader.from_module(model)\n"
+        "offloader.activate('cpu')\n"
+        "offloader.deactivate()\n"
     )
     completed = subprocess.run(
         [sys.executable, "-c", script],
@@ -36,7 +42,6 @@ def test_package_import_does_not_require_triton() -> None:
         capture_output=True,
         text=True,
     )
-
     assert completed.returncode == 0, completed.stderr
 
 
