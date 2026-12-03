@@ -357,7 +357,7 @@ class TestLeaseMany:
                 pass
         assert cache.info("dependency").cached
         assert cache.info("dependency").lease_count == 0
-        assert not cache.info("owner").cached
+        assert not _is_registered(cache, "owner")
 
     def test_partial_failure_releases_earlier_leases(self) -> None:
         cache = ResourceCache(100)
@@ -523,7 +523,7 @@ class TestEviction:
             with cache.lease(_spec("b", 50)):
                 pass
         assert cache.info("a").cached
-        assert not cache.info("b").cached
+        assert not _is_registered(cache, "b")
         assert cache.used_cache_bytes == 50
 
     def test_resource_larger_than_budget_rejected(self) -> None:
@@ -541,9 +541,146 @@ class TestEviction:
 
 
 class TestFailuresAndAccounting:
+    def test_auto_registered_factory_failure_rolls_back_and_allows_retry_with_new_spec(self) -> None:
+        cache = ResourceCache(100)
+        failing = _spec("content:abc", 50, raises=FileNotFoundError("location 1 gone"))
+        with pytest.raises(FileNotFoundError, match="location 1 gone"):
+            with cache.lease(failing):
+                pass
+        assert not _is_registered(cache, "content:abc")
+        assert cache.used_cache_bytes == 0
+
+        healthy = _spec("content:abc", 50)
+        with cache.lease(healthy) as store:
+            assert isinstance(store, FakeStore)
+            assert cache.info("content:abc").lease_count == 1
+        assert cache.info("content:abc").cached
+        assert cache.used_cache_bytes == 50
+
+    def test_auto_registered_factory_failure_rollback_preserves_reentrant_replacement(self) -> None:
+        cache = ResourceCache(100)
+        replacement = _spec("reentrant", 30)
+
+        def reentrant_failing() -> FakeStore:
+            cache.register(replacement, replace=True)
+            raise RuntimeError("boom after replace")
+
+        bad = FakeSpec(key="reentrant", estimated_cache_bytes=50, factory=reentrant_failing)
+        with pytest.raises(RuntimeError, match="boom after replace"):
+            with cache.lease(bad):
+                pass
+        assert _is_registered(cache, "reentrant")
+        with cache.lease("reentrant") as store:
+            assert store.cache_bytes == 30
+
+    def test_reentrant_lease_success_inside_failing_build_preserves_cached_store(self) -> None:
+        cache = ResourceCache(100)
+        attempts = 0
+
+        def build() -> FakeStore:
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                with cache.lease("nested") as inner:
+                    assert inner.cache_bytes == 40
+                raise RuntimeError("outer failed after inner succeeded")
+            return FakeStore(40)
+
+        spec = FakeSpec(key="nested", estimated_cache_bytes=40, factory=build)
+        with pytest.raises(RuntimeError, match="outer failed after inner succeeded"):
+            with cache.lease(spec):
+                pass
+        assert cache.info("nested").cached
+        assert cache.info("nested").lease_count == 0
+        assert cache.used_cache_bytes == 40
+
+    def test_evicted_auto_registered_entry_preserves_registration_on_rebuild_failure(self) -> None:
+        cache = ResourceCache(100)
+        should_fail = False
+
+        def flaky() -> FakeStore:
+            if should_fail:
+                raise RuntimeError("transient rebuild failure")
+            return FakeStore(50)
+
+        spec = FakeSpec(key="flaky", estimated_cache_bytes=50, factory=flaky)
+        with cache.lease(spec):
+            pass
+        cache.evict("flaky")
+        assert _is_registered(cache, "flaky") and not cache.info("flaky").cached
+
+        should_fail = True
+        with pytest.raises(RuntimeError, match="transient rebuild failure"):
+            with cache.lease("flaky"):
+                pass
+        assert _is_registered(cache, "flaky") and not cache.info("flaky").cached
+
+    def test_concurrent_failed_auto_registration_allows_peer_retry(self) -> None:
+        cache = ResourceCache(100)
+        started = threading.Event()
+        release = threading.Event()
+
+        def slow_fail() -> FakeStore:
+            started.set()
+            release.wait(timeout=2)
+            raise FileNotFoundError("location 1 gone")
+
+        bad = FakeSpec(key="shared", estimated_cache_bytes=50, factory=slow_fail)
+        good = _spec("shared", 50)
+        errors: queue.Queue[BaseException] = queue.Queue()
+        results: queue.Queue[FakeStore] = queue.Queue()
+
+        def worker_a() -> None:
+            try:
+                with cache.lease(bad):
+                    pass
+            except BaseException as exc:
+                errors.put(exc)
+
+        def worker_b() -> None:
+            started.wait(timeout=2)
+            release.set()
+            with cache.lease(good) as store:
+                results.put(store)
+
+        ta = threading.Thread(target=worker_a)
+        tb = threading.Thread(target=worker_b)
+        ta.start()
+        tb.start()
+        ta.join(timeout=2)
+        tb.join(timeout=2)
+        assert not ta.is_alive() and not tb.is_alive()
+        assert isinstance(errors.get_nowait(), FileNotFoundError)
+        assert results.get_nowait().cache_bytes == 50
+        assert cache.info("shared").cached
+
+    def test_model_cache_use_rolls_back_failed_auto_registration_for_retry(self) -> None:
+        import torch
+        from piper_offload import ModelSpec
+
+        cache = ModelCache()
+
+        def missing_factory() -> torch.nn.Module:
+            raise FileNotFoundError("shard vanished")
+
+        bad_spec = ModelSpec(key="sha256:model", factory=missing_factory)
+        with pytest.raises(FileNotFoundError, match="shard vanished"):
+            with cache.use(bad_spec, device="cpu"):
+                pass
+        assert not _is_registered(cache, "sha256:model")
+
+        good_spec = ModelSpec(
+            key="sha256:model",
+            factory=lambda: torch.nn.Linear(4, 4, bias=False).eval().requires_grad_(False),
+        )
+        with cache.use(good_spec, device="cpu") as model:
+            assert isinstance(model, torch.nn.Linear)
+        cache.clear()
+
     def test_factory_failure_preserves_registration(self) -> None:
         cache = ResourceCache(100)
         spec = _spec("bad", 50, raises=RuntimeError("boom"))
+        cache.register(spec)
         with pytest.raises(RuntimeError, match="boom"):
             with cache.lease(spec):
                 pass
@@ -560,13 +697,14 @@ class TestFailuresAndAccounting:
             with cache.lease(bad):
                 pass
         assert not cache.info("warm").cached
-        assert not cache.info("bad").cached
+        assert not _is_registered(cache, "bad")
 
     def test_negative_actual_size_rejected(self) -> None:
         cache = ResourceCache(100)
         with pytest.raises(CacheError, match="cache_bytes"):
             with cache.lease(_spec("bad", -1, estimated_cache_bytes=10)):
                 pass
+        assert not _is_registered(cache, "bad")
         assert cache.used_cache_bytes == 0
 
     def test_actual_smaller_than_estimate_uses_actual(self) -> None:
@@ -589,7 +727,7 @@ class TestFailuresAndAccounting:
         with pytest.raises(ResourceTooLargeError):
             with cache.lease(_spec("big", 125, estimated_cache_bytes=25)):
                 pass
-        assert not cache.info("big").cached
+        assert not _is_registered(cache, "big")
         assert cache.used_cache_bytes == 0
 
 

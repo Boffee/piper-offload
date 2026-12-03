@@ -11,10 +11,12 @@ synchronous inspection reads go directly through ``entry.read_cpu(max_bytes=...)
 from __future__ import annotations
 
 import contextlib
+import errno
 import functools
 import io
 import json
 import os
+import re
 import stat
 import struct
 from collections.abc import Iterator, Mapping
@@ -72,6 +74,9 @@ _DTYPES: dict[str, torch.dtype] = {
     "U8": torch.uint8,
 }
 _HEADER_LIMIT = 100_000_000  # safetensors' own cap on the header
+_JSON_MAX_NESTING_DEPTH = 64
+# Possessive, non-failing string arm consumes valid or unterminated JSON strings in one O(N) pass.
+_JSON_NON_BRACKET_RE = re.compile(r'"(?:[^"\\]++|\\.?)*+"?|[^{}\[\]"]++', re.DOTALL)
 
 
 class CheckpointError(ValueError):
@@ -144,19 +149,46 @@ class LazyStateDict(Mapping[str, FileBackedTensor | QuantizedCheckpointTensor]):
         }
 
     @classmethod
-    def open(cls, path: str | Path) -> Self:
-        """Open ``path``, validate its header(s), close all file handles, and return a lazy state dict."""
+    def open(
+        cls,
+        path: str | Path,
+        *,
+        allow_external_symlinks: bool = True,
+    ) -> Self:
+        """Open ``path``, validate its header(s), close all file handles, and return a lazy state dict.
+
+        When ``allow_external_symlinks=False``, checkpoint files and sharded
+        index shard paths must resolve within the checkpoint's parent
+        directory; symlinks resolving outside that directory raise
+        :class:`CheckpointError` before opening. Defaults to ``True`` so
+        HuggingFace Hub snapshot symlinks to ``../../blobs/<digest>`` work out
+        of the box.
+        """
+        if not isinstance(allow_external_symlinks, bool):
+            raise TypeError(
+                f"allow_external_symlinks must be a bool, got {type(allow_external_symlinks).__name__}."
+            )
         raw_path = Path(path)
         suffix = raw_path.suffix.lower()
         if suffix == ".json":
-            return cls._open_sharded_index(raw_path)
+            return cls._open_sharded_index(raw_path, allow_external_symlinks=allow_external_symlinks)
         if suffix == ".gguf":
-            return cls._open_gguf(raw_path)
-        return cls._open_safetensors(raw_path)
+            return cls._open_gguf(raw_path, allow_external_symlinks=allow_external_symlinks)
+        return cls._open_safetensors(raw_path, allow_external_symlinks=allow_external_symlinks)
 
     @classmethod
-    def _open_safetensors(cls, raw_path: Path) -> Self:
-        ref, raw_entries, metadata = _read_safetensors_file(raw_path)
+    def _open_safetensors(cls, raw_path: Path, *, allow_external_symlinks: bool) -> Self:
+        allowed_dir = None if allow_external_symlinks else raw_path.parent.resolve()
+        open_path = (
+            raw_path
+            if allowed_dir is None
+            else _resolve_contained_path(raw_path, allowed_dir, label=f"checkpoint {raw_path}")
+        )
+        ref, raw_entries, metadata = _read_safetensors_file(
+            open_path,
+            no_follow=not allow_external_symlinks,
+            allowed_dir=allowed_dir,
+        )
         entries = {
             name: FileBackedTensor(
                 file_ref=ref,
@@ -173,11 +205,17 @@ class LazyStateDict(Mapping[str, FileBackedTensor | QuantizedCheckpointTensor]):
         )
 
     @classmethod
-    def _open_sharded_index(cls, raw_path: Path) -> Self:
+    def _open_sharded_index(cls, raw_path: Path, *, allow_external_symlinks: bool) -> Self:
         index_dir = raw_path.parent.resolve()
+        open_index_path = (
+            raw_path
+            if allow_external_symlinks
+            else _resolve_contained_path(raw_path, index_dir, label=f"sharded index {raw_path}")
+        )
         with _open_regular_file(
-            raw_path,
+            open_index_path,
             not_regular_error=f"sharded index {raw_path} is not a regular file",
+            no_follow=not allow_external_symlinks,
         ) as file:
             size = file.seek(0, io.SEEK_END)
             if size > _HEADER_LIMIT:
@@ -193,7 +231,11 @@ class LazyStateDict(Mapping[str, FileBackedTensor | QuantizedCheckpointTensor]):
         shard_to_keys: dict[Path, list[str]] = {}
         shard_display: dict[Path, str] = {}
         for tensor_name, shard_name in weight_map.items():
-            shard_path = _resolve_shard_path(index_dir, shard_name)
+            shard_path = _resolve_shard_path(
+                index_dir,
+                shard_name,
+                allow_external_symlinks=allow_external_symlinks,
+            )
             shard_to_keys.setdefault(shard_path, []).append(tensor_name)
             shard_display.setdefault(shard_path, shard_name)
 
@@ -205,6 +247,8 @@ class LazyStateDict(Mapping[str, FileBackedTensor | QuantizedCheckpointTensor]):
             ref, raw_entries, shard_meta = _read_safetensors_file(
                 shard_path,
                 missing_error=f"shard {display_name!r} referenced by {raw_path} does not exist",
+                no_follow=not allow_external_symlinks,
+                allowed_dir=None if allow_external_symlinks else index_dir,
             )
             for tensor_name in expected_keys:
                 raw_entry = raw_entries.get(tensor_name)
@@ -223,10 +267,18 @@ class LazyStateDict(Mapping[str, FileBackedTensor | QuantizedCheckpointTensor]):
         return cls(path=raw_path, entries=dict(sorted(built_entries.items())), shard_metadata=shard_metadata)
 
     @classmethod
-    def _open_gguf(cls, raw_path: Path) -> Self:
-        with _open_regular_file(raw_path) as file:
+    def _open_gguf(cls, raw_path: Path, *, allow_external_symlinks: bool) -> Self:
+        allowed_dir = None if allow_external_symlinks else raw_path.parent.resolve()
+        open_path = (
+            raw_path
+            if allowed_dir is None
+            else _resolve_contained_path(raw_path, allowed_dir, label=f"checkpoint {raw_path}")
+        )
+        with _open_regular_file(open_path, no_follow=not allow_external_symlinks) as file:
             fd = file.fileno()
-            ref = FileRef.from_fd(raw_path, fd)
+            ref = FileRef.from_fd(open_path, fd)
+            if allowed_dir is not None and (ref.path == allowed_dir or not ref.path.is_relative_to(allowed_dir)):
+                raise CheckpointError(f"checkpoint {raw_path} resolves outside {allowed_dir}")
             raw_entries = _read_gguf_header(file, ref.size)
             ref.verify_fd(fd)
 
@@ -619,34 +671,59 @@ def _gguf_entry(
     return entry
 
 
+def _open_posix_regular_file(
+    path: Path,
+    nonblock: int,
+    *,
+    missing_error: str | None,
+    not_regular_error: str | None,
+    no_follow: bool,
+) -> io.BufferedReader:
+    cloexec = cast(int, getattr(os, "O_CLOEXEC", 0))
+    nofollow = cast(int, getattr(os, "O_NOFOLLOW", 0)) if no_follow else 0
+    try:
+        fd = os.open(path, os.O_RDONLY | nonblock | cloexec | nofollow)
+    except (FileNotFoundError, IsADirectoryError) as error:
+        if missing_error is not None:
+            raise CheckpointError(missing_error) from error
+        raise
+    except OSError as error:
+        if no_follow and error.errno == errno.ELOOP:
+            raise CheckpointError(
+                f"checkpoint path {path} cannot follow symlinks when allow_external_symlinks=False"
+            ) from None
+        raise
+    try:
+        st = os.fstat(fd)
+        if missing_error is not None and stat.S_ISDIR(st.st_mode):
+            raise CheckpointError(missing_error)
+        if not stat.S_ISREG(st.st_mode):
+            raise CheckpointError(not_regular_error or f"checkpoint {path} is not a regular file")
+        return cast(io.BufferedReader, os.fdopen(fd, "rb"))
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.close(fd)
+        raise
+
+
 def _open_regular_file(
     path: Path,
     *,
     missing_error: str | None = None,
     not_regular_error: str | None = None,
+    no_follow: bool = False,
 ) -> io.BufferedReader:
-    if missing_error is not None and path.is_dir():
-        raise CheckpointError(missing_error)
     nonblock = cast(int | None, getattr(os, "O_NONBLOCK", None))
     if nonblock is not None:
-        cloexec = cast(int, getattr(os, "O_CLOEXEC", 0))
-        try:
-            fd = os.open(path, os.O_RDONLY | nonblock | cloexec)
-        except (FileNotFoundError, IsADirectoryError) as error:
-            if missing_error is not None:
-                raise CheckpointError(missing_error) from error
-            raise
-        try:
-            st = os.fstat(fd)
-            if missing_error is not None and stat.S_ISDIR(st.st_mode):
-                raise CheckpointError(missing_error)
-            if not stat.S_ISREG(st.st_mode):
-                raise CheckpointError(not_regular_error or f"checkpoint {path} is not a regular file")
-            return cast(io.BufferedReader, os.fdopen(fd, "rb"))
-        except BaseException:
-            with contextlib.suppress(OSError):
-                os.close(fd)
-            raise
+        return _open_posix_regular_file(
+            path,
+            nonblock,
+            missing_error=missing_error,
+            not_regular_error=not_regular_error,
+            no_follow=no_follow,
+        )
+    if missing_error is not None and path.is_dir():
+        raise CheckpointError(missing_error)
     try:
         file = path.open("rb")
     except (FileNotFoundError, IsADirectoryError) as error:
@@ -667,26 +744,58 @@ def _read_safetensors_file(
     path: Path,
     *,
     missing_error: str | None = None,
+    no_follow: bool = False,
+    allowed_dir: Path | None = None,
 ) -> tuple[FileRef, dict[str, _TensorLayout], dict[str, str] | None]:
-    with _open_regular_file(path, missing_error=missing_error) as file:
+    with _open_regular_file(path, missing_error=missing_error, no_follow=no_follow) as file:
         fd = file.fileno()
         ref = FileRef.from_fd(path, fd)
+        if allowed_dir is not None and (ref.path == allowed_dir or not ref.path.is_relative_to(allowed_dir)):
+            raise CheckpointError(f"checkpoint path {path} resolves outside {allowed_dir}")
         raw_entries, metadata = _read_header(file, ref.size)
         ref.verify_fd(fd)
     return ref, raw_entries, metadata
 
 
-def _parse_sharded_index(raw_json: bytes) -> dict[str, str]:
+def _validate_json_nesting_depth(text: str, *, label: str) -> None:
+    """Reject JSON whose container nesting depth exceeds ``_JSON_MAX_NESTING_DEPTH``."""
+    brackets = _JSON_NON_BRACKET_RE.sub("", text)
+    depth = 0
+    for ch in brackets:
+        if ch in "{[":
+            depth += 1
+            if depth > _JSON_MAX_NESTING_DEPTH:
+                raise CheckpointError(
+                    f"{label} exceeds maximum JSON nesting depth of {_JSON_MAX_NESTING_DEPTH}"
+                )
+        else:
+            depth -= 1
+            if depth < 0:
+                raise CheckpointError(f"{label} is not valid JSON: unbalanced brackets")
+    if depth != 0:
+        raise CheckpointError(f"{label} is not valid JSON: unbalanced brackets")
+
+
+def _load_json_bytes(raw: bytes, *, label: str) -> object:
     try:
-        payload = json.loads(
-            raw_json.decode("utf-8"),
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as error:
+        raise CheckpointError(f"{label} is not valid JSON: {error}") from None
+    _validate_json_nesting_depth(text, label=label)
+    try:
+        return json.loads(
+            text,
             object_pairs_hook=_reject_duplicates,
             parse_constant=_reject_constant,
         )
-    except (UnicodeDecodeError, ValueError) as error:
+    except (ValueError, RecursionError) as error:
         if isinstance(error, CheckpointError):
             raise
-        raise CheckpointError(f"sharded index is not valid JSON: {error}") from None
+        raise CheckpointError(f"{label} is not valid JSON: {error}") from None
+
+
+def _parse_sharded_index(raw_json: bytes) -> dict[str, str]:
+    payload = _load_json_bytes(raw_json, label="sharded index")
     if not isinstance(payload, dict):
         raise CheckpointError("sharded index must be a JSON object")
     weight_map = payload.get("weight_map")
@@ -702,8 +811,25 @@ def _parse_sharded_index(raw_json: bytes) -> dict[str, str]:
     return validated
 
 
-def _resolve_shard_path(index_dir: Path, shard_name: str) -> Path:
-    if not shard_name or "\x00" in shard_name:
+def _resolve_contained_path(path: Path, allowed_dir: Path, *, label: str) -> Path:
+    """Resolve ``path`` and require that it stays strictly inside ``allowed_dir``."""
+    try:
+        resolved = Path(os.path.realpath(path, strict=os.path.ALLOW_MISSING))
+    except (OSError, RuntimeError) as error:
+        raise CheckpointError(f"{label} cannot be resolved inside {allowed_dir}: {error}") from None
+    if resolved == allowed_dir or not resolved.is_relative_to(allowed_dir):
+        raise CheckpointError(f"{label} resolves outside {allowed_dir}")
+    return resolved
+
+
+def _resolve_shard_path(
+    index_dir: Path,
+    shard_name: str,
+    *,
+    allow_external_symlinks: bool = True,
+) -> Path:
+    last_segment = shard_name.rsplit("/", 1)[-1].rsplit("\\", 1)[-1]
+    if not shard_name or "\x00" in shard_name or last_segment in ("", "."):
         raise CheckpointError(f"invalid shard path {shard_name!r} in sharded index")
     posix_rel = PurePosixPath(shard_name)
     win_rel = PureWindowsPath(shard_name)
@@ -716,9 +842,15 @@ def _resolve_shard_path(index_dir: Path, shard_name: str) -> Path:
         or ".." in win_rel.parts
     ):
         raise CheckpointError(f"shard path {shard_name!r} must be a relative path inside {index_dir}")
+    if posix_rel.suffix.lower() != ".safetensors" or win_rel.suffix.lower() != ".safetensors":
+        raise CheckpointError(
+            f"shard path {shard_name!r} in sharded index must be a '.safetensors' file"
+        )
     candidate = index_dir / Path(shard_name)
     if candidate == index_dir or not candidate.is_relative_to(index_dir):
         raise CheckpointError(f"shard path {shard_name!r} escapes index directory {index_dir}")
+    if not allow_external_symlinks:
+        return _resolve_contained_path(candidate, index_dir, label=f"shard path {shard_name!r}")
     return candidate
 
 
@@ -730,7 +862,9 @@ def _read_header(file: io.BufferedReader, size: int) -> tuple[dict[str, _TensorL
         raise CheckpointError("not a safetensors file: shorter than its 8-byte header length")
     (header_size,) = struct.unpack("<Q", prefix)
     if header_size > _HEADER_LIMIT or 8 + header_size > size:
-        raise CheckpointError(f"header length {header_size} exceeds the file or the {_HEADER_LIMIT}-byte limit")
+        raise CheckpointError(
+            f"safetensors header length exceeds the file or the {_HEADER_LIMIT}-byte limit"
+        )
     raw = file.read(header_size)
     if len(raw) != header_size:
         raise CheckpointError("safetensors header truncated before expected length")
@@ -738,10 +872,9 @@ def _read_header(file: io.BufferedReader, size: int) -> tuple[dict[str, _TensorL
     # leading whitespace, no other encoding json.loads would guess.
     if not raw.startswith(b"{"):
         raise CheckpointError("header must begin with '{'")
-    try:
-        header = json.loads(raw.decode(), object_pairs_hook=_reject_duplicates, parse_constant=_reject_constant)
-    except (UnicodeDecodeError, ValueError) as error:
-        raise CheckpointError(f"header is not valid JSON: {error}") from None
+    header = _load_json_bytes(raw, label="header")
+    if not isinstance(header, dict):
+        raise CheckpointError("header must be a JSON object")
     metadata = header.pop("__metadata__", None)
     if metadata is not None and not (
         isinstance(metadata, dict) and all(isinstance(k, str) and isinstance(v, str) for k, v in metadata.items())

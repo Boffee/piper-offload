@@ -18,8 +18,9 @@ Design highlights
   value supports overlapping use is a separate policy owned by that resource.
 - **Transactional budgeted admission, with one caveat.** Eviction is just a
   reference drop (no failure path) — host memory is freed when GC runs
-  on the dropped store. **Store factory failure**
-  preserves the registration but leaves any pre-eviction *committed*
+  on the dropped store. **Store factory failure** preserves explicit (and
+  previously built) registrations, rolls back failed initial auto-registrations
+  from :meth:`ResourceCache.lease`, and leaves any pre-eviction *committed*
   — the cache evicts inactive entries to give the factory a
   predictable host-memory budget for capture, and those evictions
   are not rolled back if the factory raises (rolling back would
@@ -401,11 +402,25 @@ class ResourceCache:
 
         A lease protects the store from eviction for the duration of the
         context. Runtime binding and device activation are caller-owned.
-        Passing a spec auto-registers it when its key is not yet known.
+        Passing a spec auto-registers it when its key is not yet known; if the
+        initial build fails, that auto-registration is rolled back so a
+        transient failure does not pin a stale spec under ``spec.key``.
+        Explicit registrations via :meth:`register` are preserved on build
+        failure.
         """
         with self._lock:
-            entry = self._get_entry(resource)
-            self._ensure_store(entry)
+            entry, auto_registered = self._get_entry(resource)
+            try:
+                self._ensure_store(entry)
+            except BaseException:
+                if (
+                    auto_registered
+                    and self._entries.get(entry.spec.key) is entry
+                    and entry.store is None
+                    and not entry.in_use
+                ):
+                    del self._entries[entry.spec.key]
+                raise
             store = entry.store
             assert store is not None
             entry.caller_leases += 1
@@ -508,21 +523,20 @@ class ResourceCache:
     # Lease lifecycle
     # ------------------------------------------------------------------
 
-    def _get_entry(self, resource: str | ResourceSpec[Any]) -> _Entry:
-        """Resolve a resource key/spec to its cache entry, auto-registering
-        specs that are not known yet."""
+    def _get_entry(self, resource: str | ResourceSpec[Any]) -> tuple[_Entry, bool]:
+        """Resolve a resource key/spec to ``(entry, auto_registered)``."""
         spec = None if isinstance(resource, str) else resource
         key = resource if isinstance(resource, str) else resource.key
 
         entry = self._entries.get(key)
         if entry is not None:
-            return entry
+            return entry, False
         if spec is None:
             raise ResourceNotRegisteredError(
                 f"{key!r} is not registered; pass a ResourceSpec to lease() or call register() first"
             )
         self.register(spec)
-        return self._entries[key]
+        return self._entries[key], True
 
     def _ensure_store(self, entry: _Entry) -> None:
         """Build and cache the store if this is a cache miss."""
